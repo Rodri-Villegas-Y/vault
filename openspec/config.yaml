@@ -1,0 +1,66 @@
+# openspec/config.yaml
+# SDD configuration for the `vault` project.
+# Initialized via sdd-init on a GREENFIELD repo: stack detection was
+# PROJECTION-BASED (no source files on disk yet). Update this file as the
+# real stack is scaffolded (Cargo.toml, package.json, tauri.conf.json).
+
+schema: spec-driven
+project: vault
+artifact_store: hybrid   # openspec files + engram copy (user chose "both")
+
+context: |
+  Greenfield desktop app built with Tauri (Rust backend + web frontend, TypeScript).
+  Local-first secure vault: SQLite with app-level per-field encryption
+  (AES-GCM or ChaCha20-Poly1305); master key derived from user password via Argon2id.
+  Frontend framework: TBD (Svelte recommended for bundle size/DX, React as ecosystem fallback) - NOT locked.
+  Detection: projection-based for a greenfield project (no Cargo.toml/package.json on disk yet).
+
+strict_tdd: false   # greenfield: no test harness wired yet. Enable once cargo test + vitest are scaffolded.
+
+testing:
+  rust:
+    runner: cargo test
+    doc_tests: cargo test --doc
+    coverage: cargo-llvm-cov (alternative: cargo-tarpaulin)
+    linter: cargo clippy -- -D warnings
+    formatter: cargo fmt -- --check
+    type_checker: cargo check
+  frontend:
+    runner: npm test           # vitest (recommended)
+    coverage: vitest run --coverage
+    component: "@testing-library/svelte or @testing-library/react (depends on framework choice)"
+    linter: eslint
+    formatter: prettier --check
+    type_checker: tsc --noEmit
+  e2e:
+    tool: tauri-driver (WebDriver) + Playwright/WebDriverIO client
+    notes: Tauri-specific E2E through the native webview; not a pure browser runner.
+  note: All entries are PROJECTED, not detected from disk.
+
+rules:
+  proposal:
+    - Include a rollback plan for risky changes (encryption and DB schema migrations are high-risk).
+    - State security and crypto assumptions explicitly; reference the threat model.
+  specs:
+    - Use Given/When/Then for scenarios.
+    - Use RFC 2119 keywords (MUST, SHALL, SHOULD, MAY).
+    - Crypto requirements MUST name the algorithm, key derivation, and threat model.
+  design:
+    - Include sequence diagrams for crypto and Tauri IPC flows.
+    - Document architecture decisions with rationale (ADR style).
+    - Make the Rust<->frontend boundary explicit (Tauri commands and events).
+  tasks:
+    - Group by phase, use hierarchical numbering.
+    - Keep tasks completable in one session.
+    - Separate crypto and DB-schema tasks into their own work units.
+  apply:
+    - Follow existing code patterns once scaffolded.
+    tdd: false
+    test_command: "cargo test && npm test"
+  verify:
+    test_command: "cargo test && npm test"
+    build_command: "cargo tauri build"
+    coverage_threshold: 0
+  archive:
+    - Warn before merging destructive deltas.
+    - Verify crypto-spec deltas against the threat model before archiving.

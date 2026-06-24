@@ -1,0 +1,47 @@
+# ===== Rust / Cargo =====
+# NOTE: Cargo.lock IS committed (src-tauri is a binary app → reproducible builds)
+target/
+**/*.rs.bk
+
+# ===== Node / npm / Vite =====
+node_modules/
+dist/
+dist-ssr/
+*.local
+.npm
+.eslintcache
+
+# ===== Tauri =====
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# ===== Vault runtime artifacts (NEVER commit vault data) =====
+*.vault
+active.db
+backup.db
+registry.json
+
+# ===== OS-specific =====
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+ehthumbs.db
+
+# ===== Editor / local tooling state =====
+.atl/
+.idea/
+*.swp
+*.swo
+*~
+# keep shared VS Code extension recommendations, ignore the rest
+.vscode/*
+!.vscode/extensions.json
+
+# ===== Logs / tmp =====
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.tmp/
+tmp/
