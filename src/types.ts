@@ -1,0 +1,94 @@
+// TypeScript mirror of the Rust IPC DTOs in `src-tauri/src/commands.rs` and
+// `src-tauri/src/session.rs`. Tauri serializes with serde JSON by default, so
+// field names here MUST match the (snake_case) Rust struct field names.
+//
+// Only the shapes needed for Unit 5 (setup + session) are declared here.
+// Item / portability DTOs will be added in Units 6-7 when the screens that
+// consume them land.
+
+/** `commands::SessionStatus` — returned by `session_status` and `unlock_vault`. */
+export interface SessionStatus {
+  /** `true` when the vault is currently locked (no DEK in memory). */
+  locked: boolean;
+  /** `true` when a vault database exists on this device. */
+  setup: boolean;
+  /** Current idle-timeout setting (seconds). */
+  timeout_secs: number;
+  /** Current clipboard auto-clear setting (seconds). */
+  clipboard_clear_secs: number;
+}
+
+/** `commands::SetupResult` — returned by `setup_vault`. */
+export interface SetupResult {
+  db_path: string;
+  /** 24-word BIP39 recovery phrase. Shown ONCE, never persisted or re-shown. */
+  mnemonic: string[];
+}
+
+/** `commands::IdlingPayload` — emitted on `vault://idling`. */
+export interface IdlingPayload {
+  idle_secs: number;
+  timeout_secs: number;
+}
+
+// ---------------------------------------------------------------------------
+// Item + generator DTOs (Unit 6). Field names match the snake_case Rust
+// structs in `commands.rs` / `crypto.rs` exactly — single-word names are
+// unchanged under Tauri's serde camelCase bridge, so the JS-side keys are
+// identical to the Rust field names.
+// ---------------------------------------------------------------------------
+
+/** The three fixed item categories. No tags, no custom folders (item-management spec). */
+export type Category = "login" | "card" | "note";
+
+/**
+ * `commands::ItemSummary` — per-category list/search result. The backend
+ * decrypts the title in session so the list/search UI can show it without a
+ * per-item `get_item` round-trip. Non-title sensitive fields are NOT included
+ * (spec: "Non-title sensitive fields MUST NOT be searchable").
+ */
+export interface ItemSummary {
+  id: string;
+  category: string;
+  /** Decrypted title (in session). Drives the list display + search. */
+  title: string;
+  created_at: number;
+  updated_at: number;
+}
+
+/**
+ * `commands::ItemDetailDto` — full item with every field decrypted in
+ * session, returned by `get_item`. `fields` is a flat name→value map; the
+ * backend has already decrypted each value with the session DEK, so the
+ * frontend never handles ciphertext.
+ */
+export interface ItemDetailDto {
+  id: string;
+  category: string;
+  created_at: number;
+  updated_at: number;
+  icon_key: string | null;
+  /** Field name → decrypted plaintext value. */
+  fields: Record<string, string>;
+}
+
+/**
+ * `crypto::PasswordGenOptions` — generator input. Defaults: length 20, all
+ * four character classes enabled (spec: "sensible defaults").
+ */
+export interface PasswordGenOptions {
+  length: number;
+  lower: boolean;
+  upper: boolean;
+  digits: boolean;
+  symbols: boolean;
+}
+
+/**
+ * `commands::BackupInfo` — backup slot descriptor returned by `list_backups`.
+ * The one-backup-max invariant guarantees at most one entry.
+ */
+export interface BackupInfo {
+  id: string;
+  path: string;
+}

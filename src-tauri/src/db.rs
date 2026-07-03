@@ -1,0 +1,1779 @@
+//! SQLite schema + repository for the vault.
+//!
+//! Three tables (format version 1):
+//! - [`vault_meta`](#schema): key-value store for `db_id`, per-vault salts
+//!   (`pw_salt`, `mnem_salt`), Argon2id params (`m`, `t`, `p`), wrapped DEKs
+//!   (`pw_wrap`, `mnem_wrap`), mnemonic acknowledgement, timestamps, format
+//!   version, and session config (idle timeout, clipboard clear seconds).
+//! - [`items`](#schema): plaintext item metadata — `id` (UUIDv4), `category`
+//!   (`login` | `card` | `note`), `created_at`, `updated_at`, `icon_key`.
+//! - [`item_fields`](#schema): per-field encrypted values. Each row stores the
+//!   `nonce || ciphertext || tag` blob produced by [`crate::crypto::seal`],
+//!   plus a `field_order` hint for display.
+//!
+//! All sensitive field values — **including titles** — are encrypted
+//! per-field with ChaCha20-Poly1305 under the session DEK. The DB layer
+//! receives the DEK by reference and never manages key lifecycle; the caller
+//! (session layer) owns the key. Schema versioning is a single `fmt_version=1`
+//! check — no migration framework in MVP. Future schema breaks bump the
+//! `.vault` format version instead, which the importer rejects explicitly.
+//!
+//! Backup model: two physical DB files (`active.db`, optional `backup.db`)
+//! live alongside a [`registry.json`](Registry) that maps each slot to its
+//! file path and `db_id`. At most one backup is kept at any time.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rand::{rngs::OsRng, RngCore};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::crypto;
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// On-disk vault format version. MVP ships version 1 only; the importer
+/// rejects any other value with a named unsupported version.
+pub const FMT_VERSION: u32 = 1;
+
+/// Fixed item categories. The MVP MUST NOT support user-defined categories.
+pub const CATEGORY_LOGIN: &str = "login";
+pub const CATEGORY_CARD: &str = "card";
+pub const CATEGORY_NOTE: &str = "note";
+
+/// Default session idle timeout in seconds (5 minutes).
+pub const DEFAULT_SESSION_TIMEOUT_SEC: u32 = 300;
+/// Default clipboard auto-clear delay in seconds.
+pub const DEFAULT_CLIPBOARD_CLEAR_SEC: u32 = 30;
+
+/// Associated-data prefix bound to every per-field ciphertext. Each blob's AAD
+/// is `vault::field::<item_id>::<field_name>`, binding the ciphertext to its
+/// (item, field) location. This prevents field-swap attacks (an attacker
+/// moving a username ciphertext into the password slot) — the AEAD tag would
+/// fail to verify under the wrong AAD.
+const FIELD_AAD_PREFIX: &[u8] = b"vault::field::";
+
+// vault_meta keys
+const META_DB_ID: &str = "db_id";
+const META_PW_SALT: &str = "pw_salt";
+const META_MNEM_SALT: &str = "mnem_salt";
+const META_ARGON2_M: &str = "argon2_m";
+const META_ARGON2_T: &str = "argon2_t";
+const META_ARGON2_P: &str = "argon2_p";
+const META_CIPHER: &str = "cipher";
+const META_PW_WRAP: &str = "pw_wrap";
+const META_MNEM_WRAP: &str = "mnem_wrap";
+const META_MNEMONIC_ACK: &str = "mnemonic_ack";
+const META_CREATED_AT: &str = "created_at";
+const META_FMT_VERSION: &str = "fmt_version";
+const META_SESSION_TIMEOUT: &str = "session_timeout_sec";
+const META_CLIPBOARD_CLEAR: &str = "clipboard_clear_sec";
+
+/// Cipher identifier persisted in `vault_meta` for forward compatibility.
+const CIPHER_ID: &str = "chacha20poly1305";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Errors returned by the database layer.
+#[derive(Debug)]
+pub enum DbError {
+    /// Underlying SQLite failure.
+    Sqlite(rusqlite::Error),
+    /// Filesystem I/O failure (registry moves, DB file open, etc.).
+    Io(std::io::Error),
+    /// registry.json serialization failure.
+    Json(serde_json::Error),
+    /// A crypto operation failed during field encryption/decryption.
+    Crypto(crate::crypto::CryptoError),
+    /// The on-disk `fmt_version` does not match [`FMT_VERSION`].
+    UnsupportedFmtVersion { got: u32, want: u32 },
+    /// `read_vault_meta` was called on a DB that has not been initialized.
+    VaultNotInitialized,
+    /// An operation requiring an active vault found none.
+    NoActiveVault,
+    /// `switch_to_backup` was called with no backup present.
+    NoBackupVault,
+    /// Item ID does not exist in the `items` table.
+    ItemNotFound { id: String },
+    /// Category is not one of `login` | `card` | `note`.
+    InvalidCategory { got: String },
+    /// A field name was empty.
+    EmptyFieldName,
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(e) => write!(f, "sqlite error: {e}"),
+            Self::Io(e) => write!(f, "io error: {e}"),
+            Self::Json(e) => write!(f, "registry json error: {e}"),
+            Self::Crypto(e) => write!(f, "crypto error: {e}"),
+            Self::UnsupportedFmtVersion { got, want } => {
+                write!(
+                    f,
+                    "unsupported vault format version: got {got}, want {want}"
+                )
+            }
+            Self::VaultNotInitialized => write!(f, "vault not initialized"),
+            Self::NoActiveVault => write!(f, "no active vault present"),
+            Self::NoBackupVault => write!(f, "no backup vault present to switch to"),
+            Self::ItemNotFound { id } => write!(f, "item not found: {id}"),
+            Self::InvalidCategory { got } => {
+                write!(
+                    f,
+                    "invalid category '{got}' (expected login, card, or note)"
+                )
+            }
+            Self::EmptyFieldName => write!(f, "field name must not be empty"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+impl From<std::io::Error> for DbError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for DbError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Json(e)
+    }
+}
+
+impl From<crate::crypto::CryptoError> for DbError {
+    fn from(e: crate::crypto::CryptoError) -> Self {
+        Self::Crypto(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema + migrations  (task 2.1)
+// ---------------------------------------------------------------------------
+
+/// SQL to create all three tables. `IF NOT EXISTS` makes this idempotent —
+/// safe to run on every open.
+const SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS vault_meta (\
+  key TEXT PRIMARY KEY,\
+  value BLOB NOT NULL\
+);\
+CREATE TABLE IF NOT EXISTS items (\
+  id TEXT PRIMARY KEY,\
+  category TEXT NOT NULL,\
+  created_at INTEGER NOT NULL,\
+  updated_at INTEGER NOT NULL,\
+  icon_key TEXT\
+);\
+CREATE TABLE IF NOT EXISTS item_fields (\
+  item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,\
+  name TEXT NOT NULL,\
+  ciphertext BLOB NOT NULL,\
+  field_order INTEGER NOT NULL,\
+  PRIMARY KEY (item_id, name)\
+);\
+";
+
+/// Open the vault DB at `path`, enable foreign keys, create tables if missing,
+/// and verify the format version if the DB is already initialized.
+///
+/// The parent directory must exist; this function does not create it.
+pub fn open(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open(path)?;
+    init_connection(&conn)?;
+    Ok(conn)
+}
+
+/// Open an in-memory vault DB. Useful for unit tests; the schema is identical
+/// to the on-disk version.
+pub fn open_in_memory() -> Result<Connection, DbError> {
+    let conn = Connection::open_in_memory()?;
+    init_connection(&conn)?;
+    Ok(conn)
+}
+
+fn init_connection(conn: &Connection) -> Result<(), DbError> {
+    // Foreign keys must be ON so `ON DELETE CASCADE` drops item_fields when an
+    // item is deleted.
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(SCHEMA_SQL)?;
+    ensure_fmt_version(conn)?;
+    Ok(())
+}
+
+/// If `vault_meta` already holds a `fmt_version`, verify it matches
+/// [`FMT_VERSION`]. A fresh DB (no `fmt_version` yet) is allowed — the caller
+/// initializes it via [`write_vault_meta`] during setup.
+fn ensure_fmt_version(conn: &Connection) -> Result<(), DbError> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM vault_meta WHERE key = ?1",
+            params![META_FMT_VERSION],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing {
+        None => Ok(()),
+        Some(v) if v == FMT_VERSION as i64 => Ok(()),
+        Some(v) => Err(DbError::UnsupportedFmtVersion {
+            got: v as u32,
+            want: FMT_VERSION,
+        }),
+    }
+}
+
+/// Current Unix timestamp in seconds. Used for `created_at` / `updated_at`.
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Generate a random UUIDv4 string (lowercase, hyphenated) using [`OsRng`].
+///
+/// The vault uses UUIDv4 for item IDs so they are stable across export/import
+/// without coordinating with an external authority. Also used by thecommand
+/// layer (Unit 3) to mint `vault_meta.db_id` at setup.
+pub fn gen_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant 10xx (RFC 4122)
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// vault_meta key-value put/get  (task 2.2)
+// ---------------------------------------------------------------------------
+
+/// Store a text value under `key` in `vault_meta` (upsert).
+pub fn meta_put_text(conn: &Connection, key: &str, value: &str) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Store an integer value under `key` in `vault_meta` (upsert).
+pub fn meta_put_i64(conn: &Connection, key: &str, value: i64) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Store a blob value under `key` in `vault_meta` (upsert).
+pub fn meta_put_blob(conn: &Connection, key: &str, value: &[u8]) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Read a text value from `vault_meta`, or `None` if the key is absent.
+pub fn meta_get_text(conn: &Connection, key: &str) -> Result<Option<String>, DbError> {
+    conn.query_row(
+        "SELECT value FROM vault_meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// Read an integer value from `vault_meta`, or `None` if the key is absent.
+pub fn meta_get_i64(conn: &Connection, key: &str) -> Result<Option<i64>, DbError> {
+    conn.query_row(
+        "SELECT value FROM vault_meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// Read a blob value from `vault_meta`, or `None` if the key is absent.
+pub fn meta_get_blob(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>, DbError> {
+    conn.query_row(
+        "SELECT value FROM vault_meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// All persisted vault metadata, read as a batch. Used at unlock to load
+/// salts, params, wrapped DEKs, and session config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultMeta {
+    pub db_id: String,
+    pub pw_salt: Vec<u8>,
+    pub mnem_salt: Vec<u8>,
+    pub argon2_m: u32,
+    pub argon2_t: u32,
+    pub argon2_p: u32,
+    pub pw_wrap: Vec<u8>,
+    pub mnem_wrap: Vec<u8>,
+    pub mnemonic_ack: bool,
+    pub created_at: i64,
+    pub fmt_version: u32,
+    pub session_timeout_sec: u32,
+    pub clipboard_clear_sec: u32,
+}
+
+/// Write the full [`VaultMeta`] batch atomically (single transaction).
+///
+/// Called once during `setup_vault`. Subsequent updates to individual keys
+/// (e.g. session config) use [`meta_put_i64`] directly.
+pub fn write_vault_meta(conn: &Connection, meta: &VaultMeta) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction()?;
+    meta_put_text(&tx, META_DB_ID, &meta.db_id)?;
+    meta_put_blob(&tx, META_PW_SALT, &meta.pw_salt)?;
+    meta_put_blob(&tx, META_MNEM_SALT, &meta.mnem_salt)?;
+    meta_put_i64(&tx, META_ARGON2_M, meta.argon2_m as i64)?;
+    meta_put_i64(&tx, META_ARGON2_T, meta.argon2_t as i64)?;
+    meta_put_i64(&tx, META_ARGON2_P, meta.argon2_p as i64)?;
+    meta_put_text(&tx, META_CIPHER, CIPHER_ID)?;
+    meta_put_blob(&tx, META_PW_WRAP, &meta.pw_wrap)?;
+    meta_put_blob(&tx, META_MNEM_WRAP, &meta.mnem_wrap)?;
+    meta_put_i64(
+        &tx,
+        META_MNEMONIC_ACK,
+        if meta.mnemonic_ack { 1 } else { 0 },
+    )?;
+    meta_put_i64(&tx, META_CREATED_AT, meta.created_at)?;
+    meta_put_i64(&tx, META_FMT_VERSION, meta.fmt_version as i64)?;
+    meta_put_i64(&tx, META_SESSION_TIMEOUT, meta.session_timeout_sec as i64)?;
+    meta_put_i64(&tx, META_CLIPBOARD_CLEAR, meta.clipboard_clear_sec as i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Read the full [`VaultMeta`] batch. Returns [`DbError::VaultNotInitialized`]
+/// if the required keys are missing (the DB has not been set up yet).
+///
+/// Session config keys default to [`DEFAULT_SESSION_TIMEOUT_SEC`] /
+/// [`DEFAULT_CLIPBOARD_CLEAR_SEC`] when absent, so older vaults that predate
+/// session config still load.
+pub fn read_vault_meta(conn: &Connection) -> Result<VaultMeta, DbError> {
+    let db_id = meta_get_text(conn, META_DB_ID)?.ok_or(DbError::VaultNotInitialized)?;
+    let pw_salt = meta_get_blob(conn, META_PW_SALT)?.ok_or(DbError::VaultNotInitialized)?;
+    let mnem_salt = meta_get_blob(conn, META_MNEM_SALT)?.ok_or(DbError::VaultNotInitialized)?;
+    let argon2_m = meta_get_i64(conn, META_ARGON2_M)?.ok_or(DbError::VaultNotInitialized)? as u32;
+    let argon2_t = meta_get_i64(conn, META_ARGON2_T)?.ok_or(DbError::VaultNotInitialized)? as u32;
+    let argon2_p = meta_get_i64(conn, META_ARGON2_P)?.ok_or(DbError::VaultNotInitialized)? as u32;
+    let pw_wrap = meta_get_blob(conn, META_PW_WRAP)?.ok_or(DbError::VaultNotInitialized)?;
+    let mnem_wrap = meta_get_blob(conn, META_MNEM_WRAP)?.ok_or(DbError::VaultNotInitialized)?;
+    let mnemonic_ack = meta_get_i64(conn, META_MNEMONIC_ACK)?.unwrap_or(0) != 0;
+    let created_at = meta_get_i64(conn, META_CREATED_AT)?.ok_or(DbError::VaultNotInitialized)?;
+    let fmt_version =
+        meta_get_i64(conn, META_FMT_VERSION)?.ok_or(DbError::VaultNotInitialized)? as u32;
+    let session_timeout_sec = meta_get_i64(conn, META_SESSION_TIMEOUT)?
+        .map(|v| v as u32)
+        .unwrap_or(DEFAULT_SESSION_TIMEOUT_SEC);
+    let clipboard_clear_sec = meta_get_i64(conn, META_CLIPBOARD_CLEAR)?
+        .map(|v| v as u32)
+        .unwrap_or(DEFAULT_CLIPBOARD_CLEAR_SEC);
+
+    Ok(VaultMeta {
+        db_id,
+        pw_salt,
+        mnem_salt,
+        argon2_m,
+        argon2_t,
+        argon2_p,
+        pw_wrap,
+        mnem_wrap,
+        mnemonic_ack,
+        created_at,
+        fmt_version,
+        session_timeout_sec,
+        clipboard_clear_sec,
+    })
+}
+
+/// Update session config keys individually. `None` fields are left unchanged.
+///
+/// Used by the `set_session_config` command (Unit 3).
+pub fn update_session_config(
+    conn: &Connection,
+    timeout_sec: Option<u32>,
+    clipboard_clear_sec: Option<u32>,
+) -> Result<(), DbError> {
+    if let Some(t) = timeout_sec {
+        meta_put_i64(conn, META_SESSION_TIMEOUT, t as i64)?;
+    }
+    if let Some(c) = clipboard_clear_sec {
+        meta_put_i64(conn, META_CLIPBOARD_CLEAR, c as i64)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Per-field CRUD  (task 2.3)
+// ---------------------------------------------------------------------------
+
+/// Plaintext item metadata plus the decrypted title (decrypted in session for
+/// list/search display). Non-title field values are NOT included here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemMeta {
+    pub id: String,
+    pub category: String,
+    /// Decrypted title. Empty string if the item has no `title` field row.
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub icon_key: Option<String>,
+}
+
+/// Full item detail: metadata plus every field decrypted, ordered by
+/// `field_order`. Returned by [`get_item`] when the session is unlocked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemDetail {
+    pub id: String,
+    pub category: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub icon_key: Option<String>,
+    /// `(field_name, decrypted_value)` ordered by `field_order`.
+    pub fields: Vec<(String, String)>,
+}
+
+/// Build the AAD for a per-field ciphertext: `vault::field::<item>::<field>`.
+fn field_aad(item_id: &str, field_name: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(FIELD_AAD_PREFIX.len() + item_id.len() + 1 + field_name.len());
+    aad.extend_from_slice(FIELD_AAD_PREFIX);
+    aad.extend_from_slice(item_id.as_bytes());
+    aad.push(b':');
+    aad.push(b':');
+    aad.extend_from_slice(field_name.as_bytes());
+    aad
+}
+
+/// Validate that `category` is one of the three fixed categories.
+fn validate_category(category: &str) -> Result<(), DbError> {
+    match category {
+        CATEGORY_LOGIN | CATEGORY_CARD | CATEGORY_NOTE => Ok(()),
+        other => Err(DbError::InvalidCategory {
+            got: other.to_string(),
+        }),
+    }
+}
+
+/// Create a new item with per-field encrypted values.
+///
+/// `fields` is a slice of `(name, plaintext_value)` pairs. Each value is
+/// sealed with [`crypto::seal`] under `dek` with AAD bound to
+/// `(item_id, field_name)`. `field_order` follows the slice index.
+///
+/// Returns the generated UUIDv4 item ID.
+pub fn create_item(
+    conn: &Connection,
+    dek: &[u8],
+    category: &str,
+    fields: &[(String, String)],
+    icon_key: Option<&str>,
+) -> Result<String, DbError> {
+    validate_category(category)?;
+    for (name, _) in fields {
+        if name.is_empty() {
+            return Err(DbError::EmptyFieldName);
+        }
+    }
+    let id = gen_uuid_v4();
+    let now = now_secs();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO items (id, category, created_at, updated_at, icon_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, category, now, now, icon_key],
+    )?;
+    for (order, (name, value)) in fields.iter().enumerate() {
+        let aad = field_aad(&id, name);
+        let blob = crypto::seal(dek, value.as_bytes(), &aad)?;
+        tx.execute(
+            "INSERT INTO item_fields (item_id, name, ciphertext, field_order) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, blob, order as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Partially update an item's fields. Only the supplied fields are upserted;
+/// other fields keep their existing ciphertext. `updated_at` is bumped.
+///
+/// Confirmation/delete is handled at the command layer, not here.
+pub fn update_item(
+    conn: &Connection,
+    dek: &[u8],
+    id: &str,
+    fields: &[(String, String)],
+) -> Result<(), DbError> {
+    let exists: Option<i64> = conn
+        .query_row("SELECT 1 FROM items WHERE id = ?1", params![id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if exists.is_none() {
+        return Err(DbError::ItemNotFound { id: id.to_string() });
+    }
+    for (name, _) in fields {
+        if name.is_empty() {
+            return Err(DbError::EmptyFieldName);
+        }
+    }
+    let now = now_secs();
+    let tx = conn.unchecked_transaction()?;
+    for (order, (name, value)) in fields.iter().enumerate() {
+        let aad = field_aad(id, name);
+        let blob = crypto::seal(dek, value.as_bytes(), &aad)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO item_fields \
+             (item_id, name, ciphertext, field_order) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, blob, order as i64],
+        )?;
+    }
+    tx.execute(
+        "UPDATE items SET updated_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Delete an item and (via `ON DELETE CASCADE`) all of its encrypted fields.
+///
+/// Returns [`DbError::ItemNotFound`] if `id` does not exist. Confirmation is
+/// handled at the command layer.
+pub fn delete_item(conn: &Connection, id: &str) -> Result<(), DbError> {
+    let affected = conn.execute("DELETE FROM items WHERE id = ?1", params![id])?;
+    if affected == 0 {
+        return Err(DbError::ItemNotFound { id: id.to_string() });
+    }
+    Ok(())
+}
+
+/// Decrypt the `title` field for one item. Returns an empty string if the
+/// item has no `title` row. Used by [`list_items`] and [`search_items`].
+fn decrypt_title(conn: &Connection, dek: &[u8], item_id: &str) -> Result<String, DbError> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT ciphertext FROM item_fields WHERE item_id = ?1 AND name = 'title'",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match blob {
+        Some(b) => {
+            let aad = field_aad(item_id, "title");
+            let pt = crypto::open(dek, &b, &aad)?;
+            Ok(String::from_utf8(pt).unwrap_or_default())
+        }
+        None => Ok(String::new()),
+    }
+}
+
+/// List items in a category with the title decrypted in session.
+///
+/// Returns IDs, category, decrypted title, timestamps, and icon_key. Non-title
+/// sensitive fields are NOT decrypted here — use [`get_item`] for full detail.
+pub fn list_items(conn: &Connection, dek: &[u8], category: &str) -> Result<Vec<ItemMeta>, DbError> {
+    validate_category(category)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, category, created_at, updated_at, icon_key \
+         FROM items WHERE category = ?1 ORDER BY created_at",
+    )?;
+    let rows = stmt.query_map(params![category], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (id, cat, created, updated, icon) = row?;
+        let title = decrypt_title(conn, dek, &id)?;
+        items.push(ItemMeta {
+            id,
+            category: cat,
+            title,
+            created_at: created,
+            updated_at: updated,
+            icon_key: icon,
+        });
+    }
+    Ok(items)
+}
+
+/// Fetch one item with all fields decrypted, ordered by `field_order`.
+pub fn get_item(conn: &Connection, dek: &[u8], id: &str) -> Result<ItemDetail, DbError> {
+    let row: Option<(String, String, i64, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT id, category, created_at, updated_at, icon_key \
+             FROM items WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (id, category, created_at, updated_at, icon_key) =
+        row.ok_or(DbError::ItemNotFound { id: id.to_string() })?;
+
+    let mut stmt = conn.prepare(
+        "SELECT name, ciphertext FROM item_fields \
+         WHERE item_id = ?1 ORDER BY field_order",
+    )?;
+    let rows = stmt.query_map(params![id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut fields = Vec::new();
+    for row in rows {
+        let (name, blob) = row?;
+        let aad = field_aad(&id, &name);
+        let pt = crypto::open(dek, &blob, &aad)?;
+        let value = String::from_utf8(pt).unwrap_or_default();
+        fields.push((name, value));
+    }
+    Ok(ItemDetail {
+        id,
+        category,
+        created_at,
+        updated_at,
+        icon_key,
+        fields,
+    })
+}
+
+/// Search items by title within a category. Titles are decrypted in memory
+/// during the session; the match is a case-insensitive substring check. Only
+/// the `title` field is searched — non-title sensitive fields are never
+/// decrypted for search.
+pub fn search_items(
+    conn: &Connection,
+    dek: &[u8],
+    category: &str,
+    query: &str,
+) -> Result<Vec<ItemMeta>, DbError> {
+    let items = list_items(conn, dek, category)?;
+    let q = query.to_ascii_lowercase();
+    Ok(items
+        .into_iter()
+        .filter(|item| item.title.to_ascii_lowercase().contains(&q))
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Raw item access — pre-decrypt export/import helpers  (task 4.5 — Unit 4)
+// ---------------------------------------------------------------------------
+
+/// One item paired with its raw (still-encrypted) per-field blobs, exactly as
+/// they sit on disk. Used by the `.vault` export flow (task 4.3) which ships
+/// the per-field ciphertext verbatim into the envelope — the in-app DEK never
+/// leaves the device, so the field ciphertext must stay sealed under the
+/// original DEK for the imported vault to decrypt it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawField {
+    pub name: String,
+    /// `nonce || ciphertext || tag` blob produced by [`crypto::seal`].
+    pub ciphertext: Vec<u8>,
+    pub field_order: i32,
+}
+
+/// One raw item (no decryption performed) for the export payload. The `id`,
+/// `category`, timestamps, and `icon_key` are plaintext metadata; the `fields`
+/// carry their sealed ciphertext blobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawItem {
+    pub id: String,
+    pub category: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub icon_key: Option<String>,
+    pub fields: Vec<RawField>,
+}
+
+/// List every item across all three fixed categories together with the raw
+/// per-field ciphertext blobs, ordered by `created_at` then `field_order`.
+/// Decrypts nothing — no DEK is taken.
+pub fn list_all_items_raw(conn: &Connection) -> Result<Vec<RawItem>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, category, created_at, updated_at, icon_key \
+         FROM items ORDER BY created_at, id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (id, category, created_at, updated_at, icon_key) = r?;
+        // Load this item's raw field rows ordered by field_order.
+        let mut fstmt = conn.prepare(
+            "SELECT name, ciphertext, field_order \
+             FROM item_fields WHERE item_id = ?1 ORDER BY field_order, name",
+        )?;
+        let fields = fstmt
+            .query_map(params![id], |row| {
+                Ok(RawField {
+                    name: row.get(0)?,
+                    ciphertext: row.get(1)?,
+                    field_order: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out.push(RawItem {
+            id,
+            category,
+            created_at,
+            updated_at,
+            icon_key,
+            fields,
+        });
+    }
+    Ok(out)
+}
+
+/// Insert one item with pre-encrypted field blobs — the import flow's DB
+/// writer. The DEK that sealed `fields` is the SAME one wrapped in the
+/// `pw_wrap`/`mnem_wrap` carried in the `.vault` payload, so the imported
+/// ciphertext decrypts correctly under the imported DEK.
+///
+/// Unlike [`create_item`], this accepts a caller-chosen `id`, copies
+/// `created_at`/`updated_at` verbatim, and writes ciphertext blobs as-is
+/// (no re-seal, no DEK needed here). The foreign-key cascade from `items` to
+/// `item_fields` is enforced by the schema.
+pub fn import_item_raw(conn: &Connection, item: &RawItem) -> Result<(), DbError> {
+    validate_category(&item.category)?;
+    let tx = conn.unchecked_transaction()?;
+    let affected = tx.execute(
+        "INSERT INTO items (id, category, created_at, updated_at, icon_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            item.id,
+            item.category,
+            item.created_at,
+            item.updated_at,
+            item.icon_key,
+        ],
+    )?;
+    if affected == 0 {
+        return Err(DbError::ItemNotFound {
+            id: item.id.clone(),
+        });
+    }
+    for f in &item.fields {
+        if f.name.is_empty() {
+            return Err(DbError::EmptyFieldName);
+        }
+        tx.execute(
+            "INSERT INTO item_fields (item_id, name, ciphertext, field_order) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![item.id, f.name, f.ciphertext, f.field_order],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Backup registry  (task 2.4)
+// ---------------------------------------------------------------------------
+
+/// One vault slot (active or backup): the DB file path and the vault's
+/// `db_id`, so a slot can be identified without opening the DB.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slot {
+    pub path: PathBuf,
+    pub db_id: String,
+}
+
+/// The backup registry persisted as `registry.json` alongside the DB files.
+///
+/// `active` is `None` only in the transient window after
+/// [`demote_current_to_backup`] and before the caller writes the new active
+/// vault (e.g. during import). `backup` is `None` when no backup exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registry {
+    pub active: Option<Slot>,
+    pub backup: Option<Slot>,
+}
+
+/// Path of the registry file inside `dir`.
+pub fn registry_path(dir: &Path) -> PathBuf {
+    dir.join("registry.json")
+}
+
+/// Read the registry from `dir`. If `registry.json` does not exist, returns an
+/// empty registry (both slots `None`).
+pub fn read_registry(dir: &Path) -> Result<Registry, DbError> {
+    let path = registry_path(dir);
+    if !path.exists() {
+        return Ok(Registry {
+            active: None,
+            backup: None,
+        });
+    }
+    let data = std::fs::read(&path)?;
+    let reg: Registry = serde_json::from_slice(&data)?;
+    Ok(reg)
+}
+
+/// Write the registry to `dir/registry.json` (pretty-printed for diffability).
+pub fn write_registry(dir: &Path, reg: &Registry) -> Result<(), DbError> {
+    let path = registry_path(dir);
+    let data = serde_json::to_vec_pretty(reg)?;
+    std::fs::write(&path, data)?;
+    Ok(())
+}
+
+/// Return `true` if a backup slot is present in the registry.
+pub fn backup_exists(dir: &Path) -> Result<bool, DbError> {
+    Ok(read_registry(dir)?.backup.is_some())
+}
+
+/// Set the active slot. Used by the import flow after
+/// [`demote_current_to_backup`] to record the newly imported active vault.
+pub fn set_active(dir: &Path, path: PathBuf, db_id: String) -> Result<Registry, DbError> {
+    let mut reg = read_registry(dir)?;
+    reg.active = Some(Slot { path, db_id });
+    write_registry(dir, &reg)?;
+    Ok(reg)
+}
+
+// ---------------------------------------------------------------------------
+// Backup demote / switch  (task 2.5)
+// ---------------------------------------------------------------------------
+
+/// Canonical active/backup filenames inside a vault directory. The command
+/// layer (Unit 3/4) uses these to construct slot paths; the registry stores
+/// the resolved absolute paths.
+pub const ACTIVE_FILE: &str = "active.db";
+pub const BACKUP_FILE: &str = "backup.db";
+
+/// Demote the current active vault to the backup slot, enforcing the
+/// one-backup-max invariant.
+///
+/// Steps:
+/// 1. If a backup file already exists, **discard** it (delete the file) — the
+///    new demote replaces the prior backup.
+/// 2. Move `active.db` → `backup.db`.
+/// 3. Update the registry: `backup` = old active, `active` = `None`. The
+///    caller writes the new active (e.g. the imported vault) and calls
+///    [`set_active`].
+///
+/// Returns the updated registry.
+pub fn demote_current_to_backup(dir: &Path) -> Result<Registry, DbError> {
+    let mut reg = read_registry(dir)?;
+    let active = reg.active.clone().ok_or(DbError::NoActiveVault)?;
+    let backup_path = dir.join(BACKUP_FILE);
+
+    // 1. Discard any existing backup (one-backup-max).
+    if backup_path.exists() {
+        std::fs::remove_file(&backup_path)?;
+    }
+
+    // 2. Move active → backup.
+    if !active.path.exists() {
+        return Err(DbError::NoActiveVault);
+    }
+    std::fs::rename(&active.path, &backup_path)?;
+
+    // 3. Update registry.
+    reg.backup = Some(Slot {
+        path: backup_path,
+        db_id: active.db_id,
+    });
+    reg.active = None;
+    write_registry(dir, &reg)?;
+    Ok(reg)
+}
+
+/// Switch the active and backup vaults (swap), enforcing the one-backup-max
+/// invariant.
+///
+/// Steps:
+/// 1. Require both an active and a backup slot (error if no backup).
+/// 2. Atomically swap the files via a temp rename:
+///    `active → tmp`, `backup → active`, `tmp → backup`.
+/// 3. Swap the registry entries: old backup becomes active, old active becomes
+///    backup.
+///
+/// Returns the updated registry.
+pub fn switch_to_backup(dir: &Path) -> Result<Registry, DbError> {
+    let mut reg = read_registry(dir)?;
+    let active = reg.active.clone().ok_or(DbError::NoActiveVault)?;
+    let backup = reg.backup.clone().ok_or(DbError::NoBackupVault)?;
+
+    let active_path = active.path.clone();
+    let backup_path = backup.path.clone();
+    let tmp_path = dir.join("active.db.swap-tmp");
+
+    if !active_path.exists() || !backup_path.exists() {
+        return Err(DbError::NoBackupVault);
+    }
+
+    // Atomic swap via temp file (same directory => same volume => rename is
+    // atomic on both Windows and Unix).
+    std::fs::rename(&active_path, &tmp_path)?;
+    std::fs::rename(&backup_path, &active_path)?;
+    std::fs::rename(&tmp_path, &backup_path)?;
+
+    // Swap registry entries: old backup is now active, old active is now backup.
+    reg.active = Some(Slot {
+        path: active_path,
+        db_id: backup.db_id,
+    });
+    reg.backup = Some(Slot {
+        path: backup_path,
+        db_id: active.db_id,
+    });
+    write_registry(dir, &reg)?;
+    Ok(reg)
+}
+
+// ===========================================================================
+// Tests  (task 2.6)
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory that removes itself on drop. Each test gets a
+    /// unique dir so parallel tests never collide.
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("vault-test-{}", gen_uuid_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            // Best-effort cleanup; ignore failures (Windows file locks).
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Close a connection explicitly so Windows releases the file lock before
+    /// the test renames the DB.
+    fn close_db(conn: Connection) {
+        if let Err((_, e)) = conn.close() {
+            eprintln!("warning: db close failed: {e}");
+        }
+    }
+
+    /// A 32-byte test DEK (deterministic so tests are reproducible).
+    fn test_dek() -> [u8; 32] {
+        [0x42u8; 32]
+    }
+
+    /// Build a sample `VaultMeta` for tests.
+    fn sample_meta(db_id: &str) -> VaultMeta {
+        VaultMeta {
+            db_id: db_id.to_string(),
+            pw_salt: vec![0x11u8; 32],
+            mnem_salt: vec![0x22u8; 32],
+            argon2_m: 65_536,
+            argon2_t: 3,
+            argon2_p: 4,
+            pw_wrap: vec![0xaau8; 60],
+            mnem_wrap: vec![0xbbu8; 60],
+            mnemonic_ack: true,
+            created_at: 1_700_000_000,
+            fmt_version: FMT_VERSION,
+            session_timeout_sec: 300,
+            clipboard_clear_sec: 30,
+        }
+    }
+
+    /// Create a vault DB file at `path` with initialized meta and close it.
+    fn write_vault_file(path: &Path, db_id: &str) {
+        let conn = open(path).unwrap();
+        write_vault_meta(&conn, &sample_meta(db_id)).unwrap();
+        close_db(conn);
+    }
+
+    // --- Schema + migrations (task 2.1) ---
+
+    #[test]
+    fn open_in_memory_creates_all_tables() {
+        let conn = open_in_memory().unwrap();
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('vault_meta','items','item_fields')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 3, "all three tables must exist");
+    }
+
+    #[test]
+    fn open_is_idempotent_schema() {
+        let conn = open_in_memory().unwrap();
+        // Re-running init must not error (IF NOT EXISTS).
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+    }
+
+    #[test]
+    fn fresh_db_has_no_fmt_version_and_does_not_error() {
+        let conn = open_in_memory().unwrap();
+        let v: Option<i64> = meta_get_i64(&conn, META_FMT_VERSION).unwrap();
+        assert!(v.is_none(), "fresh DB should not have a fmt_version yet");
+    }
+
+    #[test]
+    fn mismatched_fmt_version_is_rejected() {
+        let conn = open_in_memory().unwrap();
+        // Simulate a future version written directly.
+        meta_put_i64(&conn, META_FMT_VERSION, 99).unwrap();
+        let err = ensure_fmt_version(&conn).unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::UnsupportedFmtVersion { got: 99, want: 1 }
+        ));
+    }
+
+    #[test]
+    fn foreign_keys_are_enabled() {
+        let conn = open_in_memory().unwrap();
+        let fk_on: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fk_on, 1);
+    }
+
+    #[test]
+    fn uuid_v4_is_well_formed_and_unique() {
+        let a = gen_uuid_v4();
+        let b = gen_uuid_v4();
+        assert_ne!(a, b);
+        // 8-4-4-4-12 hex layout.
+        assert_eq!(a.len(), 36);
+        assert_eq!(a.chars().filter(|c| *c == '-').count(), 4);
+        // Version 4 nibble at position 14.
+        assert_eq!(&a[14..15], "4");
+        // Variant nibble (8/9/a/b) at position 19.
+        let variant = a.chars().nth(19).unwrap();
+        assert!(matches!(variant, '8' | '9' | 'a' | 'b'));
+    }
+
+    // --- vault_meta KV (task 2.2) ---
+
+    #[test]
+    fn meta_put_get_text_round_trip() {
+        let conn = open_in_memory().unwrap();
+        meta_put_text(&conn, "k", "hello").unwrap();
+        assert_eq!(
+            meta_get_text(&conn, "k").unwrap(),
+            Some("hello".to_string())
+        );
+        assert_eq!(meta_get_text(&conn, "missing").unwrap(), None);
+    }
+
+    #[test]
+    fn meta_put_get_i64_round_trip() {
+        let conn = open_in_memory().unwrap();
+        meta_put_i64(&conn, "n", 123_456).unwrap();
+        assert_eq!(meta_get_i64(&conn, "n").unwrap(), Some(123_456));
+    }
+
+    #[test]
+    fn meta_put_get_blob_round_trip() {
+        let conn = open_in_memory().unwrap();
+        let blob = vec![0u8, 1, 2, 3, 255, 254];
+        meta_put_blob(&conn, "b", &blob).unwrap();
+        assert_eq!(meta_get_blob(&conn, "b").unwrap(), Some(blob));
+    }
+
+    #[test]
+    fn meta_put_is_upsert() {
+        let conn = open_in_memory().unwrap();
+        meta_put_text(&conn, "k", "first").unwrap();
+        meta_put_text(&conn, "k", "second").unwrap();
+        assert_eq!(
+            meta_get_text(&conn, "k").unwrap(),
+            Some("second".to_string())
+        );
+    }
+
+    #[test]
+    fn write_read_vault_meta_round_trip() {
+        let conn = open_in_memory().unwrap();
+        let meta = sample_meta("db-abc");
+        write_vault_meta(&conn, &meta).unwrap();
+        let read = read_vault_meta(&conn).unwrap();
+        assert_eq!(read, meta);
+    }
+
+    #[test]
+    fn read_vault_meta_errors_on_uninitialized_db() {
+        let conn = open_in_memory().unwrap();
+        let err = read_vault_meta(&conn).unwrap_err();
+        assert!(matches!(err, DbError::VaultNotInitialized));
+    }
+
+    #[test]
+    fn read_vault_meta_defaults_session_config_when_missing() {
+        let conn = open_in_memory().unwrap();
+        // Write only the required keys, omit session config.
+        let meta = sample_meta("db-partial");
+        let tx = conn.unchecked_transaction().unwrap();
+        meta_put_text(&tx, META_DB_ID, &meta.db_id).unwrap();
+        meta_put_blob(&tx, META_PW_SALT, &meta.pw_salt).unwrap();
+        meta_put_blob(&tx, META_MNEM_SALT, &meta.mnem_salt).unwrap();
+        meta_put_i64(&tx, META_ARGON2_M, meta.argon2_m as i64).unwrap();
+        meta_put_i64(&tx, META_ARGON2_T, meta.argon2_t as i64).unwrap();
+        meta_put_i64(&tx, META_ARGON2_P, meta.argon2_p as i64).unwrap();
+        meta_put_blob(&tx, META_PW_WRAP, &meta.pw_wrap).unwrap();
+        meta_put_blob(&tx, META_MNEM_WRAP, &meta.mnem_wrap).unwrap();
+        meta_put_i64(&tx, META_MNEMONIC_ACK, 1).unwrap();
+        meta_put_i64(&tx, META_CREATED_AT, meta.created_at).unwrap();
+        meta_put_i64(&tx, META_FMT_VERSION, meta.fmt_version as i64).unwrap();
+        tx.commit().unwrap();
+        let read = read_vault_meta(&conn).unwrap();
+        assert_eq!(read.session_timeout_sec, DEFAULT_SESSION_TIMEOUT_SEC);
+        assert_eq!(read.clipboard_clear_sec, DEFAULT_CLIPBOARD_CLEAR_SEC);
+    }
+
+    #[test]
+    fn update_session_config_persists_changes() {
+        let conn = open_in_memory().unwrap();
+        write_vault_meta(&conn, &sample_meta("db-cfg")).unwrap();
+        update_session_config(&conn, Some(600), Some(15)).unwrap();
+        let read = read_vault_meta(&conn).unwrap();
+        assert_eq!(read.session_timeout_sec, 600);
+        assert_eq!(read.clipboard_clear_sec, 15);
+    }
+
+    #[test]
+    fn update_session_config_none_leaves_unchanged() {
+        let conn = open_in_memory().unwrap();
+        let meta = sample_meta("db-cfg2");
+        write_vault_meta(&conn, &meta).unwrap();
+        update_session_config(&conn, Some(120), None).unwrap();
+        let read = read_vault_meta(&conn).unwrap();
+        assert_eq!(read.session_timeout_sec, 120);
+        assert_eq!(read.clipboard_clear_sec, meta.clipboard_clear_sec);
+    }
+
+    // --- Per-field CRUD (task 2.3) ---
+
+    #[test]
+    fn create_item_returns_id_and_persists() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "GitHub".to_string()),
+                ("username".to_string(), "octocat".to_string()),
+                ("password".to_string(), "p@ss".to_string()),
+            ],
+            Some("github.com"),
+        )
+        .unwrap();
+        assert!(!id.is_empty());
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let fields: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM item_fields WHERE item_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fields, 3);
+    }
+
+    #[test]
+    fn create_item_rejects_invalid_category() {
+        let conn = open_in_memory().unwrap();
+        let err = create_item(&conn, &test_dek(), "passwords", &[], None).unwrap_err();
+        assert!(matches!(err, DbError::InvalidCategory { .. }));
+    }
+
+    #[test]
+    fn create_item_rejects_empty_field_name() {
+        let conn = open_in_memory().unwrap();
+        let err = create_item(
+            &conn,
+            &test_dek(),
+            CATEGORY_LOGIN,
+            &[("".to_string(), "v".to_string())],
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DbError::EmptyFieldName));
+    }
+
+    #[test]
+    fn get_item_decrypts_all_fields() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "My Bank".to_string()),
+                ("username".to_string(), "user@bank".to_string()),
+                ("password".to_string(), "s3cret".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        let detail = get_item(&conn, &dek, &id).unwrap();
+        assert_eq!(detail.id, id);
+        assert_eq!(detail.category, CATEGORY_LOGIN);
+        let map: std::collections::HashMap<&str, &str> = detail
+            .fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(map.get("title"), Some(&"My Bank"));
+        assert_eq!(map.get("username"), Some(&"user@bank"));
+        assert_eq!(map.get("password"), Some(&"s3cret"));
+    }
+
+    #[test]
+    fn get_item_unknown_id_errors() {
+        let conn = open_in_memory().unwrap();
+        let err = get_item(&conn, &test_dek(), "nope").unwrap_err();
+        assert!(matches!(err, DbError::ItemNotFound { .. }));
+    }
+
+    #[test]
+    fn update_item_changes_fields_and_bumps_timestamp() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_CARD,
+            &[
+                ("title".to_string(), "Visa".to_string()),
+                ("cardholder".to_string(), "Old Name".to_string()),
+                ("number".to_string(), "1111".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        let before = get_item(&conn, &dek, &id).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        update_item(
+            &conn,
+            &dek,
+            &id,
+            &[
+                ("cardholder".to_string(), "New Name".to_string()),
+                ("number".to_string(), "2222".to_string()),
+            ],
+        )
+        .unwrap();
+        let after = get_item(&conn, &dek, &id).unwrap();
+        assert_eq!(after.updated_at, before.updated_at + 1);
+        let map: std::collections::HashMap<&str, &str> = after
+            .fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(map.get("cardholder"), Some(&"New Name"));
+        assert_eq!(map.get("number"), Some(&"2222"));
+        // Untouched field preserved.
+        assert_eq!(map.get("title"), Some(&"Visa"));
+    }
+
+    #[test]
+    fn update_item_unknown_id_errors() {
+        let conn = open_in_memory().unwrap();
+        let err = update_item(&conn, &test_dek(), "nope", &[]).unwrap_err();
+        assert!(matches!(err, DbError::ItemNotFound { .. }));
+    }
+
+    #[test]
+    fn delete_item_removes_item_and_cascades_fields() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[
+                ("title".to_string(), "Secret".to_string()),
+                ("content".to_string(), "body".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        delete_item(&conn, &id).unwrap();
+        let items: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fields: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM item_fields WHERE item_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(items, 0);
+        assert_eq!(fields, 0, "CASCADE must delete fields");
+    }
+
+    #[test]
+    fn delete_item_unknown_id_errors() {
+        let conn = open_in_memory().unwrap();
+        let err = delete_item(&conn, "nope").unwrap_err();
+        assert!(matches!(err, DbError::ItemNotFound { .. }));
+    }
+
+    #[test]
+    fn list_items_decrypts_titles_only() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "GitHub".to_string()),
+                ("password".to_string(), "hidden".to_string()),
+            ],
+            Some("github.com"),
+        )
+        .unwrap();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "GitLab".to_string())],
+            None,
+        )
+        .unwrap();
+        // Different category must not appear.
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[("title".to_string(), "Note title".to_string())],
+            None,
+        )
+        .unwrap();
+
+        let logins = list_items(&conn, &dek, CATEGORY_LOGIN).unwrap();
+        assert_eq!(logins.len(), 2);
+        let titles: Vec<&str> = logins.iter().map(|i| i.title.as_str()).collect();
+        assert!(titles.contains(&"GitHub"));
+        assert!(titles.contains(&"GitLab"));
+        // icon_key preserved.
+        let gh = logins.iter().find(|i| i.title == "GitHub").unwrap();
+        assert_eq!(gh.icon_key.as_deref(), Some("github.com"));
+    }
+
+    #[test]
+    fn search_items_filters_by_title_case_insensitive() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "GitHub Login".to_string()),
+                ("username".to_string(), "octouser".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "AWS Console".to_string())],
+            None,
+        )
+        .unwrap();
+
+        let hits = search_items(&conn, &dek, CATEGORY_LOGIN, "git").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "GitHub Login");
+
+        let hits_upper = search_items(&conn, &dek, CATEGORY_LOGIN, "GIT").unwrap();
+        assert_eq!(hits_upper.len(), 1);
+
+        let no_hits = search_items(&conn, &dek, CATEGORY_LOGIN, "nonexistent").unwrap();
+        assert!(no_hits.is_empty());
+    }
+
+    #[test]
+    fn search_items_does_not_search_non_title_fields() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "My Bank".to_string()),
+                ("username".to_string(), "secretuser".to_string()),
+                ("password".to_string(), "secretpass".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        // Searching for a value that exists only in username/password must
+        // return nothing.
+        let hits = search_items(&conn, &dek, CATEGORY_LOGIN, "secretuser").unwrap();
+        assert!(hits.is_empty(), "non-title fields must not be searchable");
+        let hits2 = search_items(&conn, &dek, CATEGORY_LOGIN, "secretpass").unwrap();
+        assert!(hits2.is_empty());
+    }
+
+    #[test]
+    fn get_item_wrong_dek_fails_to_decrypt() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Encrypted".to_string())],
+            None,
+        )
+        .unwrap();
+        let wrong_dek = [0x99u8; 32];
+        let err = get_item(&conn, &wrong_dek, &id).unwrap_err();
+        assert!(matches!(err, DbError::Crypto(_)));
+    }
+
+    // --- Ciphertext-at-rest (task 2.6 scenario) ---
+
+    #[test]
+    fn ciphertext_at_rest_no_plaintext_leak() {
+        // Scenario: DB inspected at rest — all field values are ciphertext,
+        // no plaintext leaks.
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let plaintexts = [
+            ("title", "My Bank"),
+            ("username", "user@example.com"),
+            ("password", "s3cret-pw"),
+            ("url", "https://bank.example.com/login"),
+        ];
+        let fields: Vec<(String, String)> = plaintexts
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let id = create_item(&conn, &dek, CATEGORY_LOGIN, &fields, None).unwrap();
+
+        // Inspect the raw item_fields rows directly (simulating an attacker
+        // reading the SQLite file).
+        let mut stmt = conn
+            .prepare("SELECT name, ciphertext FROM item_fields WHERE item_id = ?1")
+            .unwrap();
+        let rows = stmt
+            .query_map(params![id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .unwrap();
+        let mut checked = 0;
+        for row in rows {
+            let (name, ct) = row.unwrap();
+            let expected_pt = plaintexts.iter().find(|(n, _)| *n == name).unwrap().1;
+            let pt_bytes = expected_pt.as_bytes();
+
+            // The plaintext string MUST NOT appear anywhere in the ciphertext
+            // blob.
+            assert!(
+                !ct.windows(pt_bytes.len()).any(|w| w == pt_bytes),
+                "plaintext for field '{name}' leaked in ciphertext at rest"
+            );
+            // Ciphertext layout: nonce(12) || ct(len=pt) || tag(16).
+            assert_eq!(
+                ct.len(),
+                12 + pt_bytes.len() + 16,
+                "field '{name}' ciphertext length mismatch"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, plaintexts.len(), "all fields must be inspected");
+
+        // The items table must store only metadata, no field values.
+        let row_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 1);
+    }
+
+    // --- Registry (task 2.4) ---
+
+    #[test]
+    fn read_registry_missing_file_returns_empty() {
+        let dir = TestDir::new();
+        let reg = read_registry(dir.path()).unwrap();
+        assert!(reg.active.is_none());
+        assert!(reg.backup.is_none());
+    }
+
+    #[test]
+    fn write_read_registry_round_trip() {
+        let dir = TestDir::new();
+        let reg = Registry {
+            active: Some(Slot {
+                path: dir.path().join(ACTIVE_FILE),
+                db_id: "db-1".to_string(),
+            }),
+            backup: Some(Slot {
+                path: dir.path().join(BACKUP_FILE),
+                db_id: "db-2".to_string(),
+            }),
+        };
+        write_registry(dir.path(), &reg).unwrap();
+        let read = read_registry(dir.path()).unwrap();
+        assert_eq!(read, reg);
+    }
+
+    #[test]
+    fn backup_exists_reflects_registry() {
+        let dir = TestDir::new();
+        assert!(!backup_exists(dir.path()).unwrap());
+        write_registry(
+            dir.path(),
+            &Registry {
+                active: Some(Slot {
+                    path: dir.path().join(ACTIVE_FILE),
+                    db_id: "db-1".to_string(),
+                }),
+                backup: Some(Slot {
+                    path: dir.path().join(BACKUP_FILE),
+                    db_id: "db-2".to_string(),
+                }),
+            },
+        )
+        .unwrap();
+        assert!(backup_exists(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn set_active_updates_registry() {
+        let dir = TestDir::new();
+        let reg = set_active(
+            dir.path(),
+            dir.path().join(ACTIVE_FILE),
+            "db-new".to_string(),
+        )
+        .unwrap();
+        assert_eq!(reg.active.as_ref().unwrap().db_id, "db-new");
+    }
+
+    // --- Backup demote / switch (task 2.5) ---
+
+    #[test]
+    fn demote_moves_active_to_backup_and_clears_active() {
+        let dir = TestDir::new();
+        let active_path = dir.path().join(ACTIVE_FILE);
+        write_vault_file(&active_path, "db-active");
+        set_active(dir.path(), active_path.clone(), "db-active".to_string()).unwrap();
+
+        let reg = demote_current_to_backup(dir.path()).unwrap();
+        assert!(reg.active.is_none(), "active must be cleared after demote");
+        let backup = reg.backup.as_ref().unwrap();
+        assert_eq!(backup.db_id, "db-active");
+        assert_eq!(backup.path, dir.path().join(BACKUP_FILE));
+        assert!(dir.path().join(BACKUP_FILE).exists());
+        assert!(
+            !active_path.exists(),
+            "old active file must have been moved"
+        );
+    }
+
+    #[test]
+    fn demote_without_active_errors() {
+        let dir = TestDir::new();
+        let err = demote_current_to_backup(dir.path()).unwrap_err();
+        assert!(matches!(err, DbError::NoActiveVault));
+    }
+
+    #[test]
+    fn demote_discards_existing_backup_then_demotes() {
+        // one-backup-max: existing backup is deleted, current active takes its
+        // place.
+        let dir = TestDir::new();
+        let active_path = dir.path().join(ACTIVE_FILE);
+        let backup_path = dir.path().join(BACKUP_FILE);
+        write_vault_file(&active_path, "db-active");
+        write_vault_file(&backup_path, "db-old-backup");
+        write_registry(
+            dir.path(),
+            &Registry {
+                active: Some(Slot {
+                    path: active_path.clone(),
+                    db_id: "db-active".to_string(),
+                }),
+                backup: Some(Slot {
+                    path: backup_path.clone(),
+                    db_id: "db-old-backup".to_string(),
+                }),
+            },
+        )
+        .unwrap();
+
+        let reg = demote_current_to_backup(dir.path()).unwrap();
+        // The old backup's db_id must be gone; backup now holds the old active.
+        assert_eq!(reg.backup.as_ref().unwrap().db_id, "db-active");
+        assert!(reg.active.is_none());
+
+        // Verify the backup file on disk is the demoted active (db-active),
+        // not the old backup (db-old-backup).
+        let conn = open(&dir.path().join(BACKUP_FILE)).unwrap();
+        let read = read_vault_meta(&conn).unwrap();
+        assert_eq!(read.db_id, "db-active");
+        close_db(conn);
+    }
+
+    #[test]
+    fn switch_to_backup_swaps_active_and_backup() {
+        let dir = TestDir::new();
+        let active_path = dir.path().join(ACTIVE_FILE);
+        let backup_path = dir.path().join(BACKUP_FILE);
+        write_vault_file(&active_path, "db-A");
+        write_vault_file(&backup_path, "db-B");
+        write_registry(
+            dir.path(),
+            &Registry {
+                active: Some(Slot {
+                    path: active_path.clone(),
+                    db_id: "db-A".to_string(),
+                }),
+                backup: Some(Slot {
+                    path: backup_path.clone(),
+                    db_id: "db-B".to_string(),
+                }),
+            },
+        )
+        .unwrap();
+
+        let reg = switch_to_backup(dir.path()).unwrap();
+        // Old backup (db-B) is now active; old active (db-A) is now backup.
+        assert_eq!(reg.active.as_ref().unwrap().db_id, "db-B");
+        assert_eq!(reg.backup.as_ref().unwrap().db_id, "db-A");
+
+        // Verify file contents swapped on disk.
+        let conn_a = open(&dir.path().join(ACTIVE_FILE)).unwrap();
+        assert_eq!(read_vault_meta(&conn_a).unwrap().db_id, "db-B");
+        close_db(conn_a);
+        let conn_b = open(&dir.path().join(BACKUP_FILE)).unwrap();
+        assert_eq!(read_vault_meta(&conn_b).unwrap().db_id, "db-A");
+        close_db(conn_b);
+    }
+
+    #[test]
+    fn switch_without_backup_errors() {
+        let dir = TestDir::new();
+        let active_path = dir.path().join(ACTIVE_FILE);
+        write_vault_file(&active_path, "db-A");
+        set_active(dir.path(), active_path, "db-A".to_string()).unwrap();
+        let err = switch_to_backup(dir.path()).unwrap_err();
+        assert!(matches!(err, DbError::NoBackupVault));
+    }
+
+    #[test]
+    fn switch_without_active_errors() {
+        let dir = TestDir::new();
+        let err = switch_to_backup(dir.path()).unwrap_err();
+        assert!(matches!(err, DbError::NoActiveVault));
+    }
+
+    #[test]
+    fn demote_then_set_active_simulates_import_flow() {
+        // Full import-with-backup sequence: demote current, write new active,
+        // set the active slot. At most one backup must remain.
+        let dir = TestDir::new();
+        let active_path = dir.path().join(ACTIVE_FILE);
+        write_vault_file(&active_path, "db-old");
+        set_active(dir.path(), active_path.clone(), "db-old".to_string()).unwrap();
+
+        // Import: demote current active → backup.
+        let reg = demote_current_to_backup(dir.path()).unwrap();
+        assert!(reg.active.is_none());
+        assert_eq!(reg.backup.as_ref().unwrap().db_id, "db-old");
+
+        // Write the imported vault as the new active.
+        write_vault_file(&active_path, "db-new");
+        let reg = set_active(dir.path(), active_path.clone(), "db-new".to_string()).unwrap();
+        assert_eq!(reg.active.as_ref().unwrap().db_id, "db-new");
+        assert_eq!(reg.backup.as_ref().unwrap().db_id, "db-old");
+        assert!(backup_exists(dir.path()).unwrap());
+
+        // A second import demotes db-new and discards db-old backup.
+        let reg = demote_current_to_backup(dir.path()).unwrap();
+        assert_eq!(reg.backup.as_ref().unwrap().db_id, "db-new");
+        assert!(reg.active.is_none());
+        // Old backup (db-old) must have been discarded.
+        write_vault_file(&active_path, "db-newer");
+        let reg = set_active(dir.path(), active_path, "db-newer".to_string()).unwrap();
+        assert_eq!(reg.active.as_ref().unwrap().db_id, "db-newer");
+        assert_eq!(reg.backup.as_ref().unwrap().db_id, "db-new");
+    }
+}

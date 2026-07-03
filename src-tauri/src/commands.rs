@@ -1,0 +1,754 @@
+//! Pure command logic + IPC DTOs for the 18 Tauri commands.
+//!
+//! Every command's logic lives in a `*_inner` function operating on
+//! `&mut VaultState` plus plain input types — with no Tauri types — so the
+//! integration tests can drive the full setup→unlock→create→lock round-trip
+//! against a mock clipboard without spinning up a webview. `lib.rs` contains
+//! the thin `#[tauri::command]` wrappers that pull `tauri::State` and
+//! `AppHandle`, delegate here, then emit the three `vault://` events.
+//!
+//! Portability commands (`export_vault`, `import_vault`, `switch_to_backup`,
+//! `list_backups`) are stubs that return [`VaultError::Stub`]; Unit 4 replaces
+//! them with real implementations (design file-changes table: `format.rs`).
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::bip39;
+use crate::clipboard::guarded_copy;
+use crate::crypto::{self, Argon2Params, PasswordGenOptions};
+use crate::db::{self, ItemDetail, VaultMeta};
+use crate::format;
+use crate::session::{
+    config_from_meta, now_unix_secs, params_from_meta, AppSession, VaultError, VaultState,
+    MAX_CLIPBOARD_CLEAR_SEC, MIN_CLIPBOARD_CLEAR_SEC, MIN_MASTER_PW_LEN, MIN_TIMEOUT_SEC,
+};
+
+// ===========================================================================
+// IPC DTOs
+// ===========================================================================
+
+/// Result of `setup_vault`: the vault's DB path and the one-time BIP39
+/// recovery mnemonic. The mnemonic is shown to the user exactly ONCE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupResult {
+    pub db_path: String,
+    /// 24-word BIP39 recovery phrase. Never persisted or re-displayed.
+    pub mnemonic: Vec<String>,
+}
+
+/// Snapshot of session state returned by `session_status` and `unlock_vault`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatus {
+    /// `true` when the vault is currently locked (no DEK in memory).
+    pub locked: bool,
+    /// `true` when a vault database exists on this device.
+    pub setup: bool,
+    /// Current idle-timeout setting (seconds).
+    pub timeout_secs: u32,
+    /// Current clipboard auto-clear setting (seconds).
+    pub clipboard_clear_secs: u32,
+}
+
+/// Per-category list/search result. Title is decrypted in session; non-title
+/// sensitive fields are NOT included here (per the item-management spec).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSummary {
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Full item detail with every field decrypted in session, ordered by
+/// `field_order`. Returned by `get_item`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemDetailDto {
+    pub id: String,
+    pub category: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub icon_key: Option<String>,
+    /// Field name → decrypted value.
+    #[serde(default)]
+    pub fields: HashMap<String, String>,
+}
+
+/// Backup slot descriptor returned by `list_backups` (stub for now).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub id: String,
+    pub path: String,
+}
+
+/// Payload emitted periodically by the idle watcher on `vault://idling` so the
+/// frontend can show an inactivity countdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdlingPayload {
+    pub idle_secs: u64,
+    pub timeout_secs: u32,
+}
+
+/// Outcome of [`copy_field_inner`]: the shared clipboard-ownership handle plus
+/// the auto-clear delay, so the command wrapper can spawn an asynchronous
+/// auto-clear timer without holding the `VaultState` lock.
+#[derive(Clone)]
+pub struct CopyOutcome {
+    /// Shared handle to the bytes the vault just placed on the clipboard.
+    pub owner: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    /// Seconds to wait before guarded-clearing the clipboard.
+    pub clear_after_secs: u32,
+}
+
+// ===========================================================================
+// Session commands
+// ===========================================================================
+
+/// Validate the master password length against the spec minimum (vault-setup).
+fn validate_master_pw(pw: &str) -> Result<(), VaultError> {
+    if pw.len() < MIN_MASTER_PW_LEN {
+        return Err(VaultError::MasterTooShort {
+            min: MIN_MASTER_PW_LEN,
+            got: pw.len(),
+        });
+    }
+    Ok(())
+}
+
+/// `setup_vault` at production default Argon2id parameters.
+pub fn setup_vault_inner(
+    state: &mut VaultState,
+    master_password: &str,
+) -> Result<SetupResult, VaultError> {
+    setup_vault_with_params(state, master_password, &Argon2Params::default())
+}
+
+/// First-run vault setup with explicit Argon2id parameters. Tests pass reduced
+/// `params` so the integration suite runs in seconds; production always uses
+/// [`Argon2Params::default`].
+///
+/// Steps: validate password, ensure no existing vault, gen salts + DEK + BIP39
+/// mnemonic, derive both KEKs, dual-wrap the DEK, write `vault_meta`, open the
+/// session. Validates the vault-setup spec scenarios.
+pub fn setup_vault_with_params(
+    state: &mut VaultState,
+    master_password: &str,
+    params: &Argon2Params,
+) -> Result<SetupResult, VaultError> {
+    validate_master_pw(master_password)?;
+    state.ensure_vault_dir()?;
+    let active = state.active_db_path();
+    if active.exists() {
+        return Err(VaultError::AlreadySetup);
+    }
+    let conn = db::open(&active)?;
+
+    let pw_salt = crypto::generate_salt();
+    let mnem_salt = crypto::generate_salt();
+    let dek = crypto::generate_dek();
+
+    let mnemonic = bip39::generate_mnemonic()?;
+    let entropy = bip39::mnemonic_to_entropy(&mnemonic)?;
+    let pw_kek = crypto::derive_key(master_password.as_bytes(), &pw_salt, params)?;
+    let mnem_kek = crypto::derive_key(entropy.as_slice(), &mnem_salt, params)?;
+    let pw_wrap = crypto::wrap_dek(dek.as_slice(), pw_kek.as_slice())?;
+    let mnem_wrap = crypto::wrap_dek(dek.as_slice(), mnem_kek.as_slice())?;
+
+    let now = now_unix_secs() as i64;
+    let meta = VaultMeta {
+        db_id: db::gen_uuid_v4(),
+        pw_salt: pw_salt.to_vec(),
+        mnem_salt: mnem_salt.to_vec(),
+        argon2_m: params.m_cost,
+        argon2_t: params.t_cost,
+        argon2_p: params.p_cost,
+        pw_wrap,
+        mnem_wrap,
+        mnemonic_ack: true,
+        created_at: now,
+        fmt_version: db::FMT_VERSION,
+        session_timeout_sec: state.config.timeout_sec,
+        clipboard_clear_sec: state.config.clipboard_clear_sec,
+    };
+    db::write_vault_meta(&conn, &meta)?;
+    // Register the freshly-created active vault in the slot registry. Without
+    // this entry, the Unit 4 portability commands (`switch_to_backup`,
+    // `list_backups`, and the `demote_current_to_backup` leg of
+    // `import_vault`) would raise `NoActiveVault` even though `active.db`
+    // exists on disk — registry and file are tracked independently on
+    // purpose, so setup is responsible for keeping them in sync.
+    db::set_active(&state.vault_dir, active.clone(), meta.db_id.clone())?;
+
+    let words = bip39::mnemonic_words(&mnemonic);
+
+    let now_u = now_unix_secs();
+    state.session = Some(AppSession::new(dek, now_u));
+    state.conn = Some(conn);
+    state.failure.reset();
+
+    Ok(SetupResult {
+        db_path: active.to_string_lossy().to_string(),
+        mnemonic: words,
+    })
+}
+
+/// Open the active DB connection into `state.conn` if not already open.
+fn open_active_conn(state: &mut VaultState) -> Result<(), VaultError> {
+    if state.conn.is_none() {
+        let path = state.active_db_path();
+        if !path.exists() {
+            return Err(VaultError::NotSetup);
+        }
+        state.conn = Some(db::open(&path)?);
+    }
+    Ok(())
+}
+
+/// Read persisted vault meta, refreshing `state.config` from disk.
+fn load_meta_and_config(state: &mut VaultState) -> Result<VaultMeta, VaultError> {
+    open_active_conn(state)?;
+    let conn = state
+        .conn
+        .as_ref()
+        .expect("conn open after open_active_conn");
+    let meta = db::read_vault_meta(conn).map_err(|e| match e {
+        db::DbError::VaultNotInitialized => VaultError::NotSetup,
+        other => VaultError::Db(other),
+    })?;
+    state.config = config_from_meta(&meta);
+    Ok(meta)
+}
+
+/// Build a [`SessionStatus`] snapshot from current state.
+pub fn session_status_inner(state: &mut VaultState) -> Result<SessionStatus, VaultError> {
+    let setup = state.is_setup();
+    let config = state.config;
+    Ok(SessionStatus {
+        locked: state.session.is_none(),
+        setup,
+        timeout_secs: config.timeout_sec,
+        clipboard_clear_secs: config.clipboard_clear_sec,
+    })
+}
+
+/// Unlock the vault with the master password. On wrong password, increments the
+/// rate-limit counter and returns [`VaultError::RateLimited`] carrying the
+/// delay to apply before another attempt (vault-session spec).
+pub fn unlock_vault_inner(
+    state: &mut VaultState,
+    master_password: &str,
+) -> Result<SessionStatus, VaultError> {
+    let meta = load_meta_and_config(state)?;
+    let params = params_from_meta(&meta);
+    let pw_kek = crypto::derive_key(master_password.as_bytes(), &meta.pw_salt, &params)?;
+    match crypto::unwrap_dek(&meta.pw_wrap, pw_kek.as_slice()) {
+        Ok(dek) => {
+            state.session = Some(AppSession::new(dek, now_unix_secs()));
+            state.failure.reset();
+            Ok(SessionStatus {
+                locked: false,
+                setup: true,
+                timeout_secs: state.config.timeout_sec,
+                clipboard_clear_secs: state.config.clipboard_clear_sec,
+            })
+        }
+        Err(_) => {
+            let delay = state.failure.record_failure();
+            Err(VaultError::RateLimited { delay_ms: delay })
+        }
+    }
+}
+
+/// Unlock the vault via the BIP39 recovery mnemonic (recovery-only path per
+/// design — never used for daily unlock). Parses the words to entropy,
+/// derives the mnemonic KEK, and unwraps the mnemonic-wrapped DEK.
+pub fn recover_with_mnemonic_inner(
+    state: &mut VaultState,
+    mnemonic_words: &[String],
+) -> Result<SessionStatus, VaultError> {
+    let meta = load_meta_and_config(state)?;
+    let mnemonic = bip39::parse_mnemonic_words(mnemonic_words)?;
+    let entropy = bip39::mnemonic_to_entropy(&mnemonic)?;
+    let params = params_from_meta(&meta);
+    let mnem_kek = crypto::derive_key(entropy.as_slice(), &meta.mnem_salt, &params)?;
+    let dek = crypto::unwrap_dek(&meta.mnem_wrap, mnem_kek.as_slice())?;
+    state.session = Some(AppSession::new(dek, now_unix_secs()));
+    state.failure.reset();
+    Ok(SessionStatus {
+        locked: false,
+        setup: true,
+        timeout_secs: state.config.timeout_sec,
+        clipboard_clear_secs: state.config.clipboard_clear_sec,
+    })
+}
+
+/// Manual lock. Same state changes as inactivity-timeout lock: zeroize DEK,
+/// guarded-clear the vault-owned clipboard. Returns whether the clipboard was
+/// cleared (for shared event-emission logic).
+pub fn lock_vault_inner(state: &mut VaultState) -> Result<bool, VaultError> {
+    crate::session::lock_session(state)
+}
+
+/// Apply the idle-watcher tick. Locks the session if the inactivity timeout has
+/// elapsed.
+pub fn idle_tick_inner(
+    state: &mut VaultState,
+    now: u64,
+) -> Result<crate::session::IdleActionResult, VaultError> {
+    crate::session::check_idle_and_lock(state, now)
+}
+
+/// `set_session_config`. Validates ranges (clipboard clear within 10-30s per
+/// the clipboard-security spec) and persists to `vault_meta` so the values
+/// survive a lock/unlock cycle. A locked session still accepts config changes.
+pub fn set_session_config_inner(
+    state: &mut VaultState,
+    timeout_secs: Option<u32>,
+    clipboard_clear_secs: Option<u32>,
+) -> Result<(), VaultError> {
+    if let Some(t) = timeout_secs {
+        if t < MIN_TIMEOUT_SEC {
+            return Err(VaultError::InvalidConfig(format!(
+                "timeout must be at least {MIN_TIMEOUT_SEC} seconds"
+            )));
+        }
+    }
+    if let Some(c) = clipboard_clear_secs {
+        if !(MIN_CLIPBOARD_CLEAR_SEC..=MAX_CLIPBOARD_CLEAR_SEC).contains(&c) {
+            return Err(VaultError::InvalidConfig(format!(
+                "clipboard clear must be in {MIN_CLIPBOARD_CLEAR_SEC}..={MAX_CLIPBOARD_CLEAR_SEC} seconds"
+            )));
+        }
+    }
+    if let Some(t) = timeout_secs {
+        state.config.timeout_sec = t;
+    }
+    if let Some(c) = clipboard_clear_secs {
+        state.config.clipboard_clear_sec = c;
+    }
+    if state.is_setup() {
+        open_active_conn(state)?;
+        let conn = state
+            .conn
+            .as_ref()
+            .expect("conn open after open_active_conn");
+        db::update_session_config(conn, timeout_secs, clipboard_clear_secs)?;
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// Item + generator commands
+// ===========================================================================
+
+fn map_summary(meta: db::ItemMeta) -> ItemSummary {
+    ItemSummary {
+        id: meta.id,
+        category: meta.category,
+        title: meta.title,
+        created_at: meta.created_at,
+        updated_at: meta.updated_at,
+    }
+}
+
+fn map_detail(d: ItemDetail) -> ItemDetailDto {
+    let fields = d.fields.into_iter().collect();
+    ItemDetailDto {
+        id: d.id,
+        category: d.category,
+        created_at: d.created_at,
+        updated_at: d.updated_at,
+        icon_key: d.icon_key,
+        fields,
+    }
+}
+
+/// Record user activity on the active session (bumps the idle timer).
+fn bump_activity(state: &VaultState, now: u64) {
+    if let Some(sess) = &state.session {
+        sess.bump_activity(now);
+    }
+}
+
+/// `list_items`. `category = None` unions all three fixed categories.
+pub fn list_items_inner(
+    state: &mut VaultState,
+    category: Option<String>,
+) -> Result<Vec<ItemSummary>, VaultError> {
+    let now = now_unix_secs();
+    // Disjoint borrow of two struct fields at once: `session` and `conn`.
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let mut out = Vec::new();
+    match &category {
+        Some(c) => out.extend(db::list_items(conn, dek, c)?),
+        None => {
+            for c in [db::CATEGORY_LOGIN, db::CATEGORY_CARD, db::CATEGORY_NOTE] {
+                out.extend(db::list_items(conn, dek, c)?);
+            }
+        }
+    }
+    bump_activity(state, now);
+    Ok(out.into_iter().map(map_summary).collect())
+}
+
+/// `search_items`. Title-only match within a category (or across all three
+/// when `category` is `None`). Non-title sensitive fields are never decrypted
+/// for search (item-management spec).
+pub fn search_items_inner(
+    state: &mut VaultState,
+    category: Option<String>,
+    query: String,
+) -> Result<Vec<ItemSummary>, VaultError> {
+    let now = now_unix_secs();
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let mut out = Vec::new();
+    match &category {
+        Some(c) => out.extend(db::search_items(conn, &dek, c, &query)?),
+        None => {
+            for c in [db::CATEGORY_LOGIN, db::CATEGORY_CARD, db::CATEGORY_NOTE] {
+                out.extend(db::search_items(conn, &dek, c, &query)?);
+            }
+        }
+    }
+    bump_activity(state, now);
+    Ok(out.into_iter().map(map_summary).collect())
+}
+
+/// `get_item`. Decrypts ALL fields in session for display.
+pub fn get_item_inner(state: &mut VaultState, id: String) -> Result<ItemDetailDto, VaultError> {
+    let now = now_unix_secs();
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let detail = db::get_item(conn, &dek, &id)?;
+    bump_activity(state, now);
+    Ok(map_detail(detail))
+}
+
+/// Convert a `HashMap<String, String>` to a sorted `(name, value)` slice for
+/// deterministic `field_order`.
+fn fields_vec(fields: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = fields
+        .iter()
+        .map(|(k, val)| (k.clone(), val.clone()))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// `create_item`. Per-field encrypts every value under the session DEK.
+/// Returns the new item's UUID id.
+pub fn create_item_inner(
+    state: &mut VaultState,
+    category: String,
+    fields: HashMap<String, String>,
+) -> Result<String, VaultError> {
+    let now = now_unix_secs();
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let pairs = fields_vec(&fields);
+    let id = db::create_item(conn, &dek, &category, &pairs, None)?;
+    bump_activity(state, now);
+    Ok(id)
+}
+
+/// `update_item`. Partial upsert of the supplied fields; other fields keep
+/// their existing ciphertext. `updated_at` is bumped.
+pub fn update_item_inner(
+    state: &mut VaultState,
+    id: String,
+    fields: HashMap<String, String>,
+) -> Result<(), VaultError> {
+    let now = now_unix_secs();
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let pairs = fields_vec(&fields);
+    db::update_item(conn, &dek, &id, &pairs)?;
+    bump_activity(state, now);
+    Ok(())
+}
+
+/// `delete_item`. Cascade removes the item's encrypted fields. Although the
+/// DB call needs no DEK, the session MUST be unlocked — items are only mutable
+/// while the vault is open.
+pub fn delete_item_inner(state: &mut VaultState, id: String) -> Result<(), VaultError> {
+    if state.session.is_none() {
+        return Err(VaultError::Locked);
+    }
+    let now = now_unix_secs();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    db::delete_item(conn, &id)?;
+    bump_activity(state, now);
+    Ok(())
+}
+
+/// `generate_password`. Stateless — works whether the vault is locked or not;
+/// the spec uses it when creating/updating login items but generation itself
+/// needs no session key.
+pub fn generate_password_inner(options: PasswordGenOptions) -> Result<String, VaultError> {
+    Ok(crypto::generate_password(&options)?)
+}
+
+/// `copy_field`. Decrypts the requested field in session and places the value
+/// on the clipboard via the vault's [`ClipboardBackend`], recording ownership
+/// in the session so a later guarded clear can verify it.
+///
+/// Returns a [`CopyOutcome`] so the command wrapper can asynchronously clear
+/// the clipboard after the configured delay WITHOUT holding the `VaultState`
+/// lock across the delay.
+pub fn copy_field_inner(
+    state: &mut VaultState,
+    item_id: String,
+    field_name: String,
+) -> Result<CopyOutcome, VaultError> {
+    let now = now_unix_secs();
+    // Disjoint borrow: session (dek + owner) and conn.
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let detail = db::get_item(conn, &dek, &item_id)?;
+    let value = detail
+        .fields
+        .into_iter()
+        .find(|(name, _)| name == &field_name)
+        .map(|(_, v)| v)
+        .ok_or_else(|| VaultError::ItemNotFound {
+            id: format!("{item_id}::{field_name}"),
+        })?;
+    guarded_copy(state.clipboard.as_ref(), &sess.clipboard_owner, &value)?;
+    let outcome = CopyOutcome {
+        owner: sess.clipboard_owner.clone(),
+        clear_after_secs: state.config.clipboard_clear_sec,
+    };
+    bump_activity(state, now);
+    Ok(outcome)
+}
+
+// ===========================================================================
+// Portability commands (Unit 4 — tasks 4.3, 4.4, 4.5)
+// ===========================================================================
+
+/// `export_vault`. Requires an unlocked session AND the live master password
+/// (the data-portability spec wants explicit consent + proof-of-knowledge to
+/// produce a decryptable file). The envelope KEK is re-derived from the
+/// master password and the persisted `pw_salt` (it is NOT the in-app DEK),
+/// so the file is decryptable on a fresh machine with only the master
+/// password. Per-field ciphertext and the source `pw_wrap`/`mnem_wrap` are
+/// shipped verbatim so the imported vault keeps the same DEK + recovery path.
+pub fn export_vault_inner(
+    state: &mut VaultState,
+    path: String,
+    master_password: String,
+) -> Result<(), VaultError> {
+    // Spec: the session MUST be unlocked before export is permitted. (We need
+    // both the unlocked-session precondition and a master password re-entry;
+    // the master pw re-derives the envelope KEK, decrypting the DB itself is
+    // not required for export because per-field ciphertext is shipped raw.)
+    if state.session.is_none() {
+        return Err(VaultError::Locked);
+    }
+    let meta = load_meta_and_config(state)?;
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let raw_items = db::list_all_items_raw(conn)?;
+
+    // Build the Borsh payload with the same salts/wraps persisted in
+    // vault_meta, so the imported vault unlocks with the same master password
+    // AND recovers with the same BIP39 phrase.
+    let payload = format::VaultPayload {
+        db_id: meta.db_id.clone(),
+        created_at: meta.created_at,
+        items: raw_items
+            .iter()
+            .map(|it| format::ItemDto {
+                id: it.id.clone(),
+                category: it.category.clone(),
+                created_at: it.created_at,
+                updated_at: it.updated_at,
+                icon_key: it.icon_key.clone(),
+                fields: it
+                    .fields
+                    .iter()
+                    .map(|f| format::FieldDto {
+                        field_name: f.name.clone(),
+                        ciphertext: f.ciphertext.clone(),
+                        field_order: f.field_order,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        argon2_m: meta.argon2_m,
+        argon2_t: meta.argon2_t,
+        argon2_p: meta.argon2_p,
+        pw_wrap: meta.pw_wrap.clone(),
+        mnem_wrap: meta.mnem_wrap.clone(),
+        mnemonic_ack: meta.mnemonic_ack,
+        session_timeout_sec: meta.session_timeout_sec,
+        clipboard_clear_sec: meta.clipboard_clear_sec,
+    };
+
+    let mut pw_salt = [0u8; crypto::ARGON2_SALT_LEN];
+    pw_salt.copy_from_slice(&meta.pw_salt);
+    let mut mnem_salt = [0u8; crypto::ARGON2_SALT_LEN];
+    mnem_salt.copy_from_slice(&meta.mnem_salt);
+    let params = params_from_meta(&meta);
+
+    let bytes =
+        format::export_vault_to_bytes(&master_password, &pw_salt, &mnem_salt, &params, &payload)?;
+    std::fs::write(&path, bytes)?;
+    bump_activity(state, now_unix_secs());
+    Ok(())
+}
+
+/// `import_vault`. Parses + decrypts the `.vault` envelope with the supplied
+/// master password (the file is self-contained — its own Argon2id salt + params
+/// ride in the header). Then either:
+/// - writes the imported vault as the new `active.db` if no active exists
+///   (import-into-empty scenario), OR
+/// - demotes the current `active.db` to `backup.db` first, enforcing the
+///   one-backup-max rule (discard any existing backup), then writes the new
+///   active (import-creates-backup + import-discards-old-backup scenarios).
+///
+/// After a successful import the session is auto-unlocked with the master
+/// password that just decrypted the file — the imported vault is left in the
+/// usable "active" state the spec scenario describes ("loaded as the active
+/// vault"). Reusing the imported pw is free: we already have it, the new salts
+/// and `pw_wrap` are sitting in the freshly-written `vault_meta`, and forcing a
+/// separate `unlock_vault` round-trip would teach the user nothing.
+pub fn import_vault_inner(
+    state: &mut VaultState,
+    path: String,
+    master_password: String,
+) -> Result<(), VaultError> {
+    let bytes = std::fs::read(&path)?;
+    // Parse the header twice here (once for the salts, once inside
+    // `import_vault_from_bytes` for the payload). Header parsing is cheap and
+    // decoupling keeps the format layer free of any state-shaped surface.
+    let parsed = format::decode(&bytes)?;
+    let payload = format::import_vault_from_bytes(&bytes, &master_password)?;
+
+    // We are about to overwrite/rename `active.db` — release any held SQLite
+    // handle first so Windows does not refuse the rename with a sharing
+    // violation. The connection is reopened against the newly-imported DB
+    // below.
+    state.conn = None;
+    // The imported master-pw KEK derivation may have already left some
+    // session; do not silently keep a stale session against a soon-to-be-
+    // replaced vault. Lock first.
+    if state.session.is_some() {
+        let _ = crate::session::lock_session(state);
+    }
+
+    state.ensure_vault_dir()?;
+    let dir = state.vault_dir.clone();
+    let active_path = state.active_db_path();
+
+    if active_path.exists() {
+        // Demote the current active to backup, enforcing one-backup-max
+        // (discards any existing backup first).
+        let reg = db::demote_current_to_backup(&dir)?;
+        debug_assert!(reg.active.is_none());
+    }
+
+    // Write the freshly imported active DB.
+    // `db::open` creates the file if missing and initialises the schema +
+    // verifies the format version. We then overwrite vault_meta and replay the
+    // items with their original per-field ciphertext (no re-seal).
+    let conn = db::open(&active_path)?;
+    let pw_salt = parsed.pw_salt;
+    let mnem_salt = parsed.mnem_salt;
+
+    let meta = VaultMeta {
+        db_id: payload.db_id.clone(),
+        pw_salt: pw_salt.to_vec(),
+        mnem_salt: mnem_salt.to_vec(),
+        argon2_m: payload.argon2_m,
+        argon2_t: payload.argon2_t,
+        argon2_p: payload.argon2_p,
+        pw_wrap: payload.pw_wrap.clone(),
+        mnem_wrap: payload.mnem_wrap.clone(),
+        mnemonic_ack: payload.mnemonic_ack,
+        created_at: payload.created_at,
+        fmt_version: db::FMT_VERSION,
+        session_timeout_sec: payload.session_timeout_sec,
+        clipboard_clear_sec: payload.clipboard_clear_sec,
+    };
+    db::write_vault_meta(&conn, &meta)?;
+    for item in &payload.items {
+        let raw = db::RawItem {
+            id: item.id.clone(),
+            category: item.category.clone(),
+            created_at: item.created_at,
+            updated_at: item.updated_at,
+            icon_key: item.icon_key.clone(),
+            fields: item
+                .fields
+                .iter()
+                .map(|f| db::RawField {
+                    name: f.field_name.clone(),
+                    ciphertext: f.ciphertext.clone(),
+                    field_order: f.field_order,
+                })
+                .collect(),
+        };
+        db::import_item_raw(&conn, &raw)?;
+    }
+
+    db::set_active(&dir, active_path.clone(), payload.db_id.clone())?;
+
+    state.conn = Some(conn);
+    state.config = config_from_meta(&meta);
+
+    // Auto-unlock the freshly-imported vault with the master password that
+    // just decrypted the file. We reopen via the live conn so the rate-limit
+    // counter never sees a failure.
+    unlock_vault_inner(state, &master_password)?;
+    Ok(())
+}
+
+/// `switch_to_backup`. Swaps the active and backup DB files via the
+/// one-backup-max swap primitive in `db.rs` (Unit 2), reloads the vault meta
+/// and config off the now-active (former backup) DB, and locks the session —
+/// the swapped-in vault may have a different DEK, so the user must re-unlock
+/// it with its own master password.
+pub fn switch_to_backup_inner(state: &mut VaultState) -> Result<(), VaultError> {
+    // Release any held SQLite handle before the file swap; on Windows a held
+    // handle would block the rename with a sharing violation.
+    state.conn = None;
+    if state.session.is_some() {
+        let _ = crate::session::lock_session(state);
+    }
+    let dir = state.vault_dir.clone();
+    // One-backup-max swap primitive (Unit 2). The slot DB ids move: old backup
+    // becomes active, old active becomes backup.
+    let _ = db::switch_to_backup(&dir)?;
+    // Reopen the now-active (former backup) DB. Leave the session locked — the
+    // swapped-in vault's DEK differs from the swapped-out one, so the user
+    // must unlock it with that vault's own master password. The next unlock
+    // call refreshes `state.config` from the reopened vault_meta via
+    // `load_meta_and_config`.
+    open_active_conn(state)?;
+    Ok(())
+}
+
+/// `list_backups`. Returns the backup slot descriptor (zero or one entry —
+/// the one-backup-max invariant permits at most one backup).
+pub fn list_backups_inner(state: &mut VaultState) -> Result<Vec<BackupInfo>, VaultError> {
+    let dir = state.vault_dir.clone();
+    let reg = db::read_registry(&dir)?;
+    let out = match reg.backup {
+        Some(slot) => vec![BackupInfo {
+            id: slot.db_id,
+            path: slot.path.to_string_lossy().to_string(),
+        }],
+        None => Vec::new(),
+    };
+    Ok(out)
+}

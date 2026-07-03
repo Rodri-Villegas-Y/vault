@@ -1,0 +1,208 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+// Mock the Tauri wrappers so the store's async actions don't touch IPC.
+// vi.mock hoists; factory returns mock functions the store imports.
+vi.mock("../../lib/tauri", () => ({
+  setupVault: vi.fn(),
+  unlockVault: vi.fn(),
+  recoverWithMnemonic: vi.fn(),
+  lockVault: vi.fn(),
+  sessionStatus: vi.fn(),
+  setSessionConfig: vi.fn(),
+  onVaultLocked: vi.fn(() => Promise.resolve(vi.fn())),
+  onVaultIdling: vi.fn(() => Promise.resolve(vi.fn())),
+  onVaultClipboardCleared: vi.fn(() => Promise.resolve(vi.fn())),
+  parseRateLimitDelay: vi.fn(),
+  VAULT_EVENTS: { locked: "vault://locked", idling: "vault://idling", clipboardCleared: "vault://clipboard-cleared" },
+  copyField: vi.fn(),
+  exportVault: vi.fn(),
+  importVault: vi.fn(),
+  switchToBackup: vi.fn(),
+  listBackups: vi.fn(),
+}));
+
+import {
+  lockVault,
+  recoverWithMnemonic,
+  sessionStatus,
+  setupVault,
+  unlockVault,
+} from "../../lib/tauri";
+import { useSessionStore } from "../session";
+
+const MNEMONIC = [
+  "abandon", "ability", "able", "about", "above", "absent",
+  "absorb", "abstract", "absurd", "abuse", "access", "accident",
+  "account", "accuse", "achieve", "acid", "acoustic", "acquire",
+  "across", "act", "action", "actor", "actress", "actual",
+];
+
+function resetStore() {
+  useSessionStore.setState({
+    phase: "unknown",
+    config: { timeout_secs: 300, clipboard_clear_secs: 20 },
+    loading: false,
+    error: null,
+    mnemonic: null,
+  });
+}
+
+describe("session store", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetStore();
+  });
+
+  describe("checkStatus", () => {
+    it("derives setup-needed when no vault exists", async () => {
+      vi.mocked(sessionStatus).mockResolvedValueOnce({
+        locked: true,
+        setup: false,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+      });
+      await useSessionStore.getState().checkStatus();
+      expect(useSessionStore.getState().phase).toBe("setup-needed");
+      expect(useSessionStore.getState().config.timeout_secs).toBe(300);
+    });
+
+    it("derives locked when vault exists but session is locked", async () => {
+      vi.mocked(sessionStatus).mockResolvedValueOnce({
+        locked: true,
+        setup: true,
+        timeout_secs: 600,
+        clipboard_clear_secs: 15,
+      });
+      await useSessionStore.getState().checkStatus();
+      const s = useSessionStore.getState();
+      expect(s.phase).toBe("locked");
+      expect(s.config.clipboard_clear_secs).toBe(15);
+    });
+
+    it("derives unlocked when session is active", async () => {
+      vi.mocked(sessionStatus).mockResolvedValueOnce({
+        locked: false,
+        setup: true,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+      });
+      await useSessionStore.getState().checkStatus();
+      expect(useSessionStore.getState().phase).toBe("unlocked");
+    });
+
+    it("surfaces an error when sessionStatus rejects", async () => {
+      vi.mocked(sessionStatus).mockRejectedValueOnce(new Error("ipc down"));
+      await useSessionStore.getState().checkStatus();
+      const s = useSessionStore.getState();
+      expect(s.error).toContain("ipc down");
+      expect(s.loading).toBe(false);
+    });
+  });
+
+  describe("setup", () => {
+    it("stores the mnemonic and flips to unlocked on success", async () => {
+      vi.mocked(setupVault).mockResolvedValueOnce({
+        db_path: "/tmp/active.db",
+        mnemonic: MNEMONIC,
+      });
+      const result = await useSessionStore.getState().setup("super-secret-pw-12");
+      expect(setupVault).toHaveBeenCalledWith("super-secret-pw-12");
+      expect(result?.mnemonic).toHaveLength(24);
+      const s = useSessionStore.getState();
+      expect(s.phase).toBe("unlocked");
+      expect(s.mnemonic).toEqual(MNEMONIC);
+    });
+
+    it("records the error and stays unchanged on failure", async () => {
+      vi.mocked(setupVault).mockRejectedValueOnce(new Error("already set up"));
+      const result = await useSessionStore.getState().setup("super-secret-pw-12");
+      expect(result).toBeNull();
+      expect(useSessionStore.getState().error).toContain("already set up");
+      expect(useSessionStore.getState().mnemonic).toBeNull();
+    });
+  });
+
+  describe("unlock", () => {
+    it("returns true and flips to unlocked on correct password", async () => {
+      vi.mocked(unlockVault).mockResolvedValueOnce({
+        locked: false,
+        setup: true,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+      });
+      const ok = await useSessionStore.getState().unlock("super-secret-pw-12");
+      expect(ok).toBe(true);
+      expect(useSessionStore.getState().phase).toBe("unlocked");
+    });
+
+    it("returns false and records the error string on wrong password", async () => {
+      vi.mocked(unlockVault).mockRejectedValueOnce(
+        "unlock failed; rate-limited, retry after 500 ms",
+      );
+      const ok = await useSessionStore.getState().unlock("wrong-pw-xxxxx");
+      expect(ok).toBe(false);
+      expect(useSessionStore.getState().error).toContain("rate-limited");
+      expect(useSessionStore.getState().phase).toBe("unknown");
+    });
+  });
+
+  describe("recover", () => {
+    it("returns true on successful mnemonic recovery", async () => {
+      vi.mocked(recoverWithMnemonic).mockResolvedValueOnce({
+        locked: false,
+        setup: true,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+      });
+      const ok = await useSessionStore.getState().recover(MNEMONIC);
+      expect(recoverWithMnemonic).toHaveBeenCalledWith(MNEMONIC);
+      expect(ok).toBe(true);
+      expect(useSessionStore.getState().phase).toBe("unlocked");
+    });
+
+    it("returns false on invalid mnemonic", async () => {
+      vi.mocked(recoverWithMnemonic).mockRejectedValueOnce(
+        "invalid mnemonic (cannot unlock)",
+      );
+      const ok = await useSessionStore.getState().recover(["bad", "words"]);
+      expect(ok).toBe(false);
+      expect(useSessionStore.getState().error).toContain("invalid mnemonic");
+    });
+  });
+
+  describe("lock", () => {
+    it("calls lock_vault and flips to locked", async () => {
+      vi.mocked(lockVault).mockResolvedValueOnce(undefined);
+      await useSessionStore.getState().lock();
+      expect(lockVault).toHaveBeenCalled();
+      expect(useSessionStore.getState().phase).toBe("locked");
+    });
+
+    it("still flips to locked locally even if IPC fails (fail-closed)", async () => {
+      vi.mocked(lockVault).mockRejectedValueOnce(new Error("ipc down"));
+      await useSessionStore.getState().lock();
+      const s = useSessionStore.getState();
+      expect(s.phase).toBe("locked");
+      expect(s.error).toContain("ipc down");
+    });
+  });
+
+  describe("markLocked / clearMnemonic / clearError", () => {
+    it("markLocked synchronously sets phase to locked", () => {
+      useSessionStore.getState().markLocked();
+      expect(useSessionStore.getState().phase).toBe("locked");
+    });
+
+    it("clearMnemonic nulls the mnemonic", () => {
+      useSessionStore.setState({ mnemonic: MNEMONIC });
+      useSessionStore.getState().clearMnemonic();
+      expect(useSessionStore.getState().mnemonic).toBeNull();
+    });
+
+    it("clearError nulls the error", () => {
+      useSessionStore.setState({ error: "boom" });
+      useSessionStore.getState().clearError();
+      expect(useSessionStore.getState().error).toBeNull();
+    });
+  });
+});

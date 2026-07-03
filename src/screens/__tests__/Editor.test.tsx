@@ -1,0 +1,164 @@
+import { describe, expect, it, vi, beforeEach } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+vi.mock("../../lib/tauri", () => ({
+  setupVault: vi.fn(),
+  unlockVault: vi.fn(),
+  recoverWithMnemonic: vi.fn(),
+  lockVault: vi.fn(),
+  sessionStatus: vi.fn(),
+  setSessionConfig: vi.fn(),
+  onVaultLocked: vi.fn(() => Promise.resolve(vi.fn())),
+  onVaultIdling: vi.fn(() => Promise.resolve(vi.fn())),
+  onVaultClipboardCleared: vi.fn(() => Promise.resolve(vi.fn())),
+  parseRateLimitDelay: vi.fn(),
+  VAULT_EVENTS: {
+    locked: "vault://locked",
+    idling: "vault://idling",
+    clipboardCleared: "vault://clipboard-cleared",
+  },
+  listItems: vi.fn(),
+  searchItems: vi.fn(),
+  getItem: vi.fn(),
+  createItem: vi.fn(),
+  updateItem: vi.fn(),
+  deleteItem: vi.fn(),
+  generatePassword: vi.fn(),
+  copyField: vi.fn(),
+  exportVault: vi.fn(),
+  importVault: vi.fn(),
+  switchToBackup: vi.fn(),
+  listBackups: vi.fn(),
+}));
+
+import { createItem, deleteItem, getItem, updateItem } from "../../lib/tauri";
+import { useViewStore } from "../../store/view";
+import { Editor } from "../Editor";
+
+function resetStores(ctx: { id?: string; category?: "login" | "card" | "note" } = {}) {
+  useViewStore.setState({ current: "Editor", editorContext: ctx });
+}
+
+const LOGIN_DETAIL = {
+  id: "abc",
+  category: "login",
+  created_at: 1_700_000_000,
+  updated_at: 1_700_000_000,
+  icon_key: null,
+  fields: {
+    title: "GitHub",
+    url: "https://github.com",
+    username: "me",
+    password: "secret",
+    notes: "old notes",
+  },
+};
+
+describe("Editor screen", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("rejects an empty title without calling create_item", async () => {
+    resetStores({ category: "login" });
+    vi.mocked(createItem).mockResolvedValue("new-id");
+    const user = userEvent.setup();
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Nuevo elemento")).toBeInTheDocument());
+    await user.click(screen.getByText("Guardar"));
+    await waitFor(() =>
+      expect(screen.getByText("El título es obligatorio.")).toBeInTheDocument(),
+    );
+    expect(createItem).not.toHaveBeenCalled();
+  });
+
+  it("creates a new login item on valid input and returns to List", async () => {
+    resetStores({ category: "login" });
+    vi.mocked(createItem).mockResolvedValue("new-id");
+    const user = userEvent.setup();
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByLabelText("Título")).toBeInTheDocument());
+    await user.type(screen.getByLabelText("Título"), "GitHub");
+    await user.click(screen.getByText("Guardar"));
+    await waitFor(() => expect(createItem).toHaveBeenCalled());
+    expect(createItem).toHaveBeenCalledWith(
+      "login",
+      expect.objectContaining({ title: "GitHub" }),
+    );
+    expect(useViewStore.getState().current).toBe("List");
+  });
+
+  it("loads an existing item and updates it on save", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    vi.mocked(updateItem).mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    render(<Editor />);
+    // Prefilled title appears once getItem resolves.
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("GitHub")).toBeInTheDocument(),
+    );
+    // Change the username.
+    await user.clear(screen.getByLabelText("Usuario"));
+    await user.type(screen.getByLabelText("Usuario"), "newuser");
+    await user.click(screen.getByText("Guardar"));
+    await waitFor(() => expect(updateItem).toHaveBeenCalled());
+    expect(updateItem).toHaveBeenCalledWith(
+      "abc",
+      expect.objectContaining({ username: "newuser" }),
+    );
+    expect(useViewStore.getState().current).toBe("List");
+  });
+
+  it("deletes an existing item after confirmation", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    vi.mocked(deleteItem).mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    render(<Editor />);
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("GitHub")).toBeInTheDocument(),
+    );
+    await user.click(screen.getByText("Eliminar"));
+    // Confirm dialog appears.
+    await waitFor(() =>
+      expect(screen.getByText("¿Eliminar este item? Esta acción no se puede deshacer.")).toBeInTheDocument(),
+    );
+    // Two "Eliminar" buttons exist (toolbar + dialog); click the dialog one
+    // by scoping to the dialog role.
+    const dialog = screen.getByRole("dialog");
+    const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (b) => b.textContent === "Eliminar",
+    )!;
+    await user.click(confirmBtn);
+    await waitFor(() => expect(deleteItem).toHaveBeenCalledWith("abc"));
+    expect(useViewStore.getState().current).toBe("List");
+  });
+
+  it("allows changing the category for a new item before first save", async () => {
+    resetStores({ category: "login" });
+    const user = userEvent.setup();
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByLabelText("URL")).toBeInTheDocument());
+    // Switch to Card — login-only fields disappear, card fields appear.
+    await user.click(screen.getByText("Tarjeta"));
+    await waitFor(() => expect(screen.getByLabelText("Titular")).toBeInTheDocument());
+    expect(screen.queryByLabelText("URL")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Número")).toBeInTheDocument();
+  });
+
+  it("locks the category selector for an existing item", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    render(<Editor />);
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("GitHub")).toBeInTheDocument(),
+    );
+    // All three category buttons are disabled for an existing item.
+    const tabs = screen
+    .getAllByRole("button")
+    .filter((b) => ["Login", "Tarjeta", "Nota"].includes(b.textContent ?? ""));
+    expect(tabs.every((t) => (t as HTMLButtonElement).disabled)).toBe(true);
+  });
+});

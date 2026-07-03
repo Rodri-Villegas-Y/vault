@@ -1,0 +1,84 @@
+import { describe, expect, it, vi, beforeEach } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+vi.mock("../../lib/tauri", () => ({
+  listBackups: vi.fn(),
+  switchToBackup: vi.fn(),
+}));
+
+vi.mock("../../store/view", () => ({
+  useViewStore: vi.fn((selector: (s: unknown) => unknown) =>
+    selector({
+      navigate: (v: string) => {
+        currentView = v;
+      },
+    }),
+  ),
+}));
+
+import { listBackups, switchToBackup } from "../../lib/tauri";
+import { Settings } from "../Settings";
+
+let currentView = "";
+
+describe("Settings screen", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    currentView = "";
+  });
+
+  it("lists backups and offers a switch button", async () => {
+    vi.mocked(listBackups).mockResolvedValue([
+      { id: "backup-1", path: "C:\\temp\\backup.db" },
+    ]);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(screen.getByText("backup-1")).toBeInTheDocument(),
+    );
+    expect(
+      screen.getByText("C:\\temp\\backup.db"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Volver al backup")).toBeEnabled();
+  });
+
+  it("shows empty state when no backups exist", async () => {
+    vi.mocked(listBackups).mockResolvedValue([]);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText("No hay backups disponibles."),
+      ).toBeInTheDocument(),
+    );
+  });
+
+  it("calls switch_to_backup after confirmation and routes to Unlock", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([
+      { id: "backup-1", path: "C:\\temp\\backup.db" },
+    ]);
+    vi.mocked(switchToBackup).mockResolvedValue(undefined);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Volver al backup")).toBeInTheDocument(),
+    );
+    await user.click(screen.getByText("Volver al backup"));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/¿Cambiar la bóveda activa por el backup\?/),
+      ).toBeInTheDocument(),
+    );
+    const dialog = screen.getByRole("dialog");
+    const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (b) => b.textContent === "Volver al backup",
+    )!;
+    await user.click(confirmBtn);
+
+    await waitFor(() => expect(switchToBackup).toHaveBeenCalled());
+    expect(currentView).toBe("Unlock");
+  });
+});

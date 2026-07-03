@@ -1,0 +1,192 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ===== Cyberpunk design tokens (design.md) ===== */
+:root {
+  --bg: #05060f;
+  --panel: #0a0f1c;
+  --neon-cyan: #00f0ff;
+  --neon-magenta: #ff00aa;
+  --neon-purple: #a855f7;
+  --glow-cyan: 0 0 5px var(--neon-cyan), 0 0 20px rgba(0, 240, 255, 0.35);
+  --glow-magenta: 0 0 5px var(--neon-magenta), 0 0 20px rgba(255, 0, 170, 0.35);
+  --glow-purple: 0 0 5px var(--neon-purple), 0 0 20px rgba(168, 85, 247, 0.35);
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo,
+    monospace;
+}
+
+/* ===== Keyframes (top-level so utilities always resolve) ===== */
+@keyframes glitch {
+  0%,
+  100% {
+    transform: translate(0);
+    clip-path: inset(0 0 0 0);
+  }
+  20% {
+    transform: translate(-2px, 1px);
+    clip-path: inset(20% 0 40% 0);
+  }
+  40% {
+    transform: translate(2px, -1px);
+    clip-path: inset(60% 0 10% 0);
+  }
+  60% {
+    transform: translate(-1px, 2px);
+    clip-path: inset(10% 0 70% 0);
+  }
+  80% {
+    transform: translate(1px, -2px);
+    clip-path: inset(40% 0 30% 0);
+  }
+}
+
+@keyframes scan {
+  0% {
+    transform: translateY(-120%);
+  }
+  100% {
+    transform: translateY(120%);
+  }
+}
+
+@keyframes flicker {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.82;
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    color: #c8d3e6;
+    font-family: var(--font-mono);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Neon focus ring for keyboard accessibility */
+  :focus-visible {
+    outline: 2px solid var(--neon-cyan);
+    outline-offset: 2px;
+    box-shadow: var(--glow-cyan);
+  }
+
+  /* Custom scrollbar to match the theme */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--bg);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(0, 240, 255, 0.25);
+    border-radius: 0;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(0, 240, 255, 0.45);
+  }
+}
+
+@layer utilities {
+  /* Scanline overlay — apply .scanlines to a container element */
+  .scanlines {
+    position: relative;
+  }
+  .scanlines::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: repeating-linear-gradient(
+      to bottom,
+      rgba(0, 240, 255, 0.04) 0px,
+      rgba(0, 240, 255, 0.04) 1px,
+      transparent 1px,
+      transparent 3px
+    );
+    mix-blend-mode: screen;
+    z-index: 1;
+  }
+
+  /* Moving scan beam — place inside a positioned .scanlines container */
+  .scan-beam {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 45%;
+    background: linear-gradient(
+      to bottom,
+      transparent,
+      rgba(0, 240, 255, 0.08),
+      transparent
+    );
+    pointer-events: none;
+    z-index: 2;
+    animation: scan 6s linear infinite;
+  }
+
+  /* Glitch text effect — apply .glitch and set data-text="..." */
+  .glitch {
+    position: relative;
+    color: var(--neon-cyan);
+    text-shadow: var(--glow-cyan);
+  }
+  .glitch::before,
+  .glitch::after {
+    content: attr(data-text);
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+  }
+  .glitch::before {
+    color: var(--neon-magenta);
+    transform: translate(-2px, 0);
+    clip-path: inset(0 0 60% 0);
+    animation: glitch 0.4s infinite steps(2);
+  }
+  .glitch::after {
+    color: var(--neon-purple);
+    transform: translate(2px, 0);
+    clip-path: inset(60% 0 0 0);
+    animation: glitch 0.4s infinite reverse steps(2);
+  }
+
+  /* Neon glow text helpers */
+  .text-glow-cyan {
+    color: var(--neon-cyan);
+    text-shadow: var(--glow-cyan);
+  }
+  .text-glow-magenta {
+    color: var(--neon-magenta);
+    text-shadow: var(--glow-magenta);
+  }
+  .text-glow-purple {
+    color: var(--neon-purple);
+    text-shadow: var(--glow-purple);
+  }
+
+  /* Neon panel surface */
+  .panel {
+    background-color: var(--panel);
+    border: 1px solid rgba(0, 240, 255, 0.2);
+    box-shadow: 0 0 20px rgba(0, 240, 255, 0.1);
+  }
+
+  /* Subtle flicker animation helper */
+  .flicker {
+    animation: flicker 3s linear infinite;
+  }
+}

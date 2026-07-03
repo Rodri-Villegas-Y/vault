@@ -1,0 +1,116 @@
+import { useState } from "react";
+
+import { ItemListContainer } from "../containers/ItemListContainer";
+import { NeonButton } from "../components/NeonButton";
+import { NeonInput } from "../components/NeonInput";
+import { strings } from "../strings";
+import { useSessionStore } from "../store/session";
+import { useViewStore } from "../store/view";
+import type { Category, ItemSummary } from "../types";
+
+// List screen — main screen after unlock (item-management spec).
+//
+// Replaces the Unit 5 stub. Shows the three fixed category filters
+// (Login / Tarjeta / Nota), a title-search input, the item list for the
+// selected category, and a "Nuevo" button that opens the Editor for a new
+// item in the currently selected category. Clicking an item opens the
+// Editor on that item's id.
+//
+// Data fetching + loading/error/empty states live in <ItemListContainer>;
+// this screen owns layout, the category state, the query state, and
+// navigation. The lock button from the stub is kept so the user can still
+// manually end the session.
+
+const CATEGORIES: ReadonlyArray<{ key: Category; label: string }> = [
+  { key: "login", label: strings.list.categoryLogin },
+  { key: "card", label: strings.list.categoryCard },
+  { key: "note", label: strings.list.categoryNote },
+];
+
+export function List() {
+  const lock = useSessionStore((s) => s.lock);
+  const navigate = useViewStore((s) => s.navigate);
+  const [category, setCategory] = useState<Category>("login");
+  const [query, setQuery] = useState("");
+
+  function handleSelect(item: ItemSummary) {
+    navigate("Editor", { id: item.id });
+  }
+
+  function handleNew() {
+    // "Nuevo" seeds the new item with the currently selected category so the
+    // user doesn't have to re-pick it in the Editor.
+    navigate("Editor", { category });
+  }
+
+  return (
+    <main className="scanlines relative flex min-h-screen flex-col bg-cyber-bg px-6 py-8 font-mono">
+      <div className="scan-beam" aria-hidden="true" />
+      <header className="relative z-10 mb-6 flex flex-wrap items-center justify-between gap-3">
+        <h1
+          className="glitch text-3xl font-bold tracking-widest"
+          data-text={strings.app.title}
+        >
+          {strings.app.title}
+        </h1>
+        <div className="flex flex-wrap gap-2">
+          <NeonButton variant="ghost" onClick={() => navigate("Import")}>
+            {strings.list.import}
+          </NeonButton>
+          <NeonButton variant="ghost" onClick={() => navigate("Settings")}>
+            {strings.list.settings}
+          </NeonButton>
+          <NeonButton variant="ghost" onClick={() => navigate("Export")}>
+            {strings.list.export}
+          </NeonButton>
+          <NeonButton variant="danger" onClick={() => void lock()}>
+            {strings.list.lock}
+          </NeonButton>
+        </div>
+      </header>
+
+      <div className="panel relative z-10 mx-auto flex w-full max-w-2xl flex-col gap-4 p-6">
+        <div className="flex gap-2">
+          {CATEGORIES.map((c) => (
+            <button
+              key={c.key}
+              type="button"
+              onClick={() => setCategory(c.key)}
+              aria-pressed={category === c.key}
+              className={
+                "flex-1 border px-3 py-2 text-xs uppercase tracking-widest transition-all " +
+                (category === c.key
+                  ? "border-cyber-neon text-cyber-neon shadow-neon"
+                  : "border-cyber-neon/20 text-cyber-neon/50 hover:border-cyber-neon/50")
+              }
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+
+        <NeonInput
+          type="search"
+          value={query}
+          placeholder={strings.list.searchPlaceholder}
+          onChange={(e) => setQuery(e.target.value)}
+          aria-label={strings.list.searchPlaceholder}
+        />
+
+        <div className="flex justify-end">
+          <NeonButton variant="primary" onClick={handleNew}>
+            {strings.list.new}
+          </NeonButton>
+        </div>
+
+        <ItemListContainer
+          category={category}
+          query={query}
+          onSelect={handleSelect}
+        />
+      </div>
+    </main>
+  );
+}
+
+export default List;
