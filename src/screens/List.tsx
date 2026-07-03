@@ -30,7 +30,8 @@ const CATEGORIES: ReadonlyArray<{ key: Category; label: string }> = [
 export function List() {
   const lock = useSessionStore((s) => s.lock);
   const navigate = useViewStore((s) => s.navigate);
-  const [category, setCategory] = useState<Category>("login");
+  const category = useViewStore((s) => s.category);
+  const setCategory = useViewStore((s) => s.setCategory);
   const [query, setQuery] = useState("");
 
   function handleSelect(item: ItemSummary) {
@@ -45,12 +46,8 @@ export function List() {
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col bg-cyber-bg px-6 py-8 font-mono">
-      <div className="scan-beam" aria-hidden="true" />
       <header className="relative z-10 mb-6 flex flex-wrap items-center justify-between gap-3">
-        <h1
-          className="glitch text-3xl font-bold tracking-widest"
-          data-text={strings.app.title}
-        >
+        <h1 className="text-glow-cyan text-3xl font-bold tracking-widest">
           {strings.app.title}
         </h1>
         <div className="flex flex-wrap gap-2">

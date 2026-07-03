@@ -174,7 +174,6 @@ export function Editor() {
   if (loading) {
     return (
       <main className="scanlines relative flex min-h-screen items-center justify-center bg-cyber-bg font-mono">
-        <div className="scan-beam" aria-hidden="true" />
         <p className="relative z-10 text-glow-cyan text-sm uppercase tracking-[0.4em]">
           {strings.app.loading}
         </p>
@@ -186,12 +185,8 @@ export function Editor() {
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col bg-cyber-bg px-6 py-8 font-mono">
-      <div className="scan-beam" aria-hidden="true" />
       <div className="panel relative z-10 mx-auto flex w-full max-w-2xl flex-col gap-5 p-6">
-        <h1
-          className="glitch text-2xl font-bold tracking-widest"
-          data-text={isNew ? strings.editor.titleNew : strings.editor.titleEdit}
-        >
+        <h1 className="text-glow-cyan text-2xl font-bold tracking-widest">
           {isNew ? strings.editor.titleNew : strings.editor.titleEdit}
         </h1>
 

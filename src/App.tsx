@@ -98,7 +98,6 @@ function App() {
   if (phase === "unknown") {
     return (
       <main className="scanlines relative flex min-h-screen items-center justify-center bg-cyber-bg font-mono">
-        <div className="scan-beam" aria-hidden="true" />
         <p className="relative z-10 text-glow-cyan text-sm uppercase tracking-[0.4em]">
           Cargando…
         </p>

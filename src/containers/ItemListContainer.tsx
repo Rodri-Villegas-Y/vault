@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { ItemCard } from "../components/ItemCard";
 import { listItems, searchItems } from "../lib/tauri";
 import { strings } from "../strings";
+import { useViewStore } from "../store/view";
 import type { Category, ItemSummary } from "../types";
 
 // ItemListContainer — data-fetching container for the List screen.
@@ -33,6 +34,7 @@ export function ItemListContainer({
   const [items, setItems] = useState<ItemSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const listRevision = useViewStore((s) => s.listRevision);
 
   useEffect(() => {
     let cancelled = false;
@@ -55,7 +57,7 @@ export function ItemListContainer({
     return () => {
       cancelled = true;
     };
-  }, [category, query]);
+  }, [category, query, listRevision]);
 
   if (loading) {
     return <p className="text-sm text-cyber-neon/60">{strings.list.loading}</p>;

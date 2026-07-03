@@ -38,6 +38,7 @@ vi.mock("../../lib/tauri", () => ({
 import { listItems, searchItems } from "../../lib/tauri";
 import { useSessionStore } from "../../store/session";
 import { useViewStore } from "../../store/view";
+import { strings } from "../../strings";
 import { List } from "../List";
 
 function makeItem(id: string, category: string, title: string) {
@@ -58,7 +59,12 @@ function resetStores() {
     error: null,
     mnemonic: null,
   });
-  useViewStore.setState({ current: "List", editorContext: null });
+  useViewStore.setState({
+    current: "List",
+    category: "login",
+    listRevision: 0,
+    editorContext: null,
+  });
 }
 
 describe("List screen", () => {
@@ -108,6 +114,16 @@ describe("List screen", () => {
         screen.getByText("No hay items. Creá uno nuevo."),
       ).toBeInTheDocument();
     });
+  });
+
+  it("renders a static neon title without glitch or scan-beam animations", async () => {
+    vi.mocked(listItems).mockResolvedValue([]);
+    render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+    const title = screen.getByText(strings.app.title);
+    expect(title).toBeInTheDocument();
+    expect(title.className).not.toContain("glitch");
+    expect(document.querySelector(".scan-beam")).not.toBeInTheDocument();
   });
 
   it("navigates to the editor with the item id on item click", async () => {

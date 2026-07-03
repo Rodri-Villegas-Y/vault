@@ -17,39 +17,6 @@
 }
 
 /* ===== Keyframes (top-level so utilities always resolve) ===== */
-@keyframes glitch {
-  0%,
-  100% {
-    transform: translate(0);
-    clip-path: inset(0 0 0 0);
-  }
-  20% {
-    transform: translate(-2px, 1px);
-    clip-path: inset(20% 0 40% 0);
-  }
-  40% {
-    transform: translate(2px, -1px);
-    clip-path: inset(60% 0 10% 0);
-  }
-  60% {
-    transform: translate(-1px, 2px);
-    clip-path: inset(10% 0 70% 0);
-  }
-  80% {
-    transform: translate(1px, -2px);
-    clip-path: inset(40% 0 30% 0);
-  }
-}
-
-@keyframes scan {
-  0% {
-    transform: translateY(-120%);
-  }
-  100% {
-    transform: translateY(120%);
-  }
-}
-
 @keyframes flicker {
   0%,
   100% {
@@ -119,49 +86,6 @@
     );
     mix-blend-mode: screen;
     z-index: 1;
-  }
-
-  /* Moving scan beam — place inside a positioned .scanlines container */
-  .scan-beam {
-    position: absolute;
-    left: 0;
-    right: 0;
-    height: 45%;
-    background: linear-gradient(
-      to bottom,
-      transparent,
-      rgba(0, 240, 255, 0.08),
-      transparent
-    );
-    pointer-events: none;
-    z-index: 2;
-    animation: scan 6s linear infinite;
-  }
-
-  /* Glitch text effect — apply .glitch and set data-text="..." */
-  .glitch {
-    position: relative;
-    color: var(--neon-cyan);
-    text-shadow: var(--glow-cyan);
-  }
-  .glitch::before,
-  .glitch::after {
-    content: attr(data-text);
-    position: absolute;
-    inset: 0;
-    overflow: hidden;
-  }
-  .glitch::before {
-    color: var(--neon-magenta);
-    transform: translate(-2px, 0);
-    clip-path: inset(0 0 60% 0);
-    animation: glitch 0.4s infinite steps(2);
-  }
-  .glitch::after {
-    color: var(--neon-purple);
-    transform: translate(2px, 0);
-    clip-path: inset(60% 0 0 0);
-    animation: glitch 0.4s infinite reverse steps(2);
   }
 
   /* Neon glow text helpers */

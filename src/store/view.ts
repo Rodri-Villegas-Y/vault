@@ -39,10 +39,18 @@ export interface EditorContext {
 
 interface ViewState {
   current: View;
+  /** Currently selected item category tab (lived in <List> local state before Slice A). */
+  category: Category;
+  /** Monotonic refresh signal; <ItemListContainer> refetches when it changes. */
+  listRevision: number;
   /** Editor payload; only meaningful when `current === "Editor"`. */
   editorContext: EditorContext | null;
   /** Replace the current view. `ctx` is stored only when navigating to Editor. */
   navigate: (view: View, ctx?: EditorContext) => void;
+  /** Update the selected category tab. */
+  setCategory: (category: Category) => void;
+  /** Trigger a list refetch without changing category or query. */
+  refreshList: () => void;
   /** Convenience for the auto-lock path: forces back to Lock view. */
   forceLock: () => void;
 }
@@ -51,6 +59,8 @@ export const useViewStore = create<ViewState>((set) => ({
   // Initial view is overwritten by <App /> after it checks session_status on
   // mount. Setup is the safest default — a brand-new device has no vault.
   current: "Setup",
+  category: "login",
+  listRevision: 0,
   editorContext: null,
   navigate: (view, ctx) =>
     set(
@@ -58,5 +68,7 @@ export const useViewStore = create<ViewState>((set) => ({
         ? { current: view, editorContext: ctx ?? null }
         : { current: view, editorContext: null },
     ),
+  setCategory: (category) => set({ category }),
+  refreshList: () => set((s) => ({ listRevision: s.listRevision + 1 })),
   forceLock: () => set({ current: "Lock", editorContext: null }),
 }));

@@ -16,6 +16,7 @@ import { useViewStore } from "../store/view";
 
 export function Import() {
   const navigate = useViewStore((s) => s.navigate);
+  const refreshList = useViewStore((s) => s.refreshList);
   const [path, setPath] = useState<string | null>(null);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -42,6 +43,7 @@ export function Import() {
     try {
       await importVault(path, password);
       navigate("List");
+      refreshList();
     } catch {
       setError(strings.import.error);
     } finally {
@@ -51,12 +53,8 @@ export function Import() {
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col items-center justify-center bg-cyber-bg px-6 font-mono">
-      <div className="scan-beam" aria-hidden="true" />
       <div className="panel relative z-10 w-full max-w-md p-8">
-        <h1
-          className="glitch text-3xl font-bold tracking-widest"
-          data-text={strings.import.title}
-        >
+        <h1 className="text-glow-cyan text-3xl font-bold tracking-widest">
           {strings.import.title}
         </h1>
 

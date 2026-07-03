@@ -47,6 +47,11 @@ describe("Unlock screen", () => {
     resetStore();
   });
 
+  it("does not render the dead new-vault recovery link", () => {
+    render(<Unlock />);
+    expect(screen.queryByText(/¿Sin bóveda?/)).not.toBeInTheDocument();
+  });
+
   it("submits the master password and clears the error on success", async () => {
     vi.mocked(unlockVault).mockResolvedValueOnce({
       locked: false,

@@ -5,7 +5,6 @@ import { NeonInput } from "../components/NeonInput";
 import { parseRateLimitDelay } from "../lib/tauri";
 import { strings } from "../strings";
 import { useSessionStore } from "../store/session";
-import { useViewStore } from "../store/view";
 // Unlock screen (vault-session: Unlock requirement).
 //
 // Two modes:
@@ -26,7 +25,6 @@ export function Unlock() {
   const loading = useSessionStore((s) => s.loading);
   const storeError = useSessionStore((s) => s.error);
   const clearError = useSessionStore((s) => s.clearError);
-  const navigate = useViewStore((s) => s.navigate);
 
   const [pw, setPw] = useState("");
   const [recoverMode, setRecoverMode] = useState(false);
@@ -70,12 +68,8 @@ export function Unlock() {
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col items-center justify-center gap-6 bg-cyber-bg px-6 font-mono">
-      <div className="scan-beam" aria-hidden="true" />
       <div className="panel relative z-10 w-full max-w-md p-8">
-        <h1
-          className="glitch text-4xl font-bold tracking-widest"
-          data-text={recoverMode ? strings.unlock.recoverTitle : strings.unlock.title}
-        >
+        <h1 className="text-glow-cyan text-4xl font-bold tracking-widest">
           {recoverMode ? strings.unlock.recoverTitle : strings.unlock.title}
         </h1>
 
@@ -155,13 +149,6 @@ export function Unlock() {
           </section>
         )}
       </div>
-      <button
-        type="button"
-        onClick={() => navigate("Setup")}
-        className="text-xs text-cyber-neon/30 hover:text-cyber-neon/60"
-      >
-        ¿Sin bóveda? Configurar una nueva
-      </button>
     </main>
   );
 }

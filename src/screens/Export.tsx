@@ -52,12 +52,8 @@ export function Export() {
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col items-center justify-center bg-cyber-bg px-6 font-mono">
-      <div className="scan-beam" aria-hidden="true" />
       <div className="panel relative z-10 w-full max-w-md p-8">
-        <h1
-          className="glitch text-3xl font-bold tracking-widest"
-          data-text={strings.export.title}
-        >
+        <h1 className="text-glow-cyan text-3xl font-bold tracking-widest">
           {strings.export.title}
         </h1>
 

@@ -17,12 +17,8 @@ export function Lock() {
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col items-center justify-center gap-6 bg-cyber-bg px-6 font-mono">
-      <div className="scan-beam" aria-hidden="true" />
       <div className="panel relative z-10 flex w-full max-w-md flex-col items-center gap-6 p-10 text-center">
-        <h1
-          className="glitch text-4xl font-bold tracking-widest"
-          data-text={strings.lock.title}
-        >
+        <h1 className="text-glow-cyan text-4xl font-bold tracking-widest">
           {strings.lock.title}
         </h1>
         <p className="text-sm text-cyber-neon/70">{strings.lock.message}</p>
