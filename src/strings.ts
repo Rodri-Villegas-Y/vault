@@ -170,6 +170,12 @@ export const strings = {
 
   settings: {
     title: "Configuración y backups",
+    idleTimeoutLabel: "Bloqueo por inactividad",
+    idleTimeoutValue: (sec: number) => `${sec} s`,
+    clipboardClearLabel: "Limpiar portapapeles",
+    clipboardClearValue: (sec: number) => `${sec} s`,
+    disableLockLabel: "Deshabilitar bloqueo por inactividad",
+    disableLockHint: "Esta opción se habilitará en la siguiente entrega.",
     noBackups: "No hay backups disponibles.",
     backupLabel: "Backup",
     switch: "Volver al backup",

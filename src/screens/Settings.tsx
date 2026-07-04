@@ -2,38 +2,52 @@ import { useEffect, useState } from "react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { NeonButton } from "../components/NeonButton";
-import { listBackups, switchToBackup } from "../lib/tauri";
+import { listBackups, setSessionConfig, switchToBackup } from "../lib/tauri";
 import { strings } from "../strings";
+import { useSessionStore } from "../store/session";
 import { useViewStore } from "../store/view";
 import type { BackupInfo } from "../types";
 
-// Settings screen — backup management UI (data-portability spec).
+// Settings screen — session config surface + backup management UI.
 //
-// Lists the at-most-one backup slot and allows the user to swap it with the
-// active vault. The backend locks the session after a switch because the
-// swapped-in vault may have a different DEK, so on success we route to Unlock.
+// Exposes the idle-timeout slider and clipboard-clear slider (both wired to
+// set_session_config) and a placeholder disable-idle-lock toggle. The backup
+// list/switch from Unit 7 is preserved below the config section.
 
 export function Settings() {
   const navigate = useViewStore((s) => s.navigate);
+  const config = useSessionStore((s) => s.config);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [backupsLoading, setBackupsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
 
+  // Local mirrors of persisted session config so the controls feel instant.
+  const [timeoutSecs, setTimeoutSecs] = useState(config.timeout_secs);
+  const [clipboardClearSecs, setClipboardClearSecs] = useState(
+    config.clipboard_clear_secs,
+  );
+  const [idleLockEnabled] = useState(true);
+
+  useEffect(() => {
+    setTimeoutSecs(config.timeout_secs);
+    setClipboardClearSecs(config.clipboard_clear_secs);
+  }, [config]);
+
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    setBackupsLoading(true);
     setError(null);
     listBackups()
       .then((b) => {
         if (cancelled) return;
         setBackups(b);
-        setLoading(false);
+        setBackupsLoading(false);
       })
       .catch(() => {
         if (cancelled) return;
         setError(strings.settings.error);
-        setLoading(false);
+        setBackupsLoading(false);
       });
     return () => {
       cancelled = true;
@@ -50,15 +64,84 @@ export function Settings() {
     }
   }
 
+  function updateTimeout(next: number) {
+    setTimeoutSecs(next);
+    void setSessionConfig({ timeoutSecs: next });
+  }
+
+  function updateClipboardClear(next: number) {
+    setClipboardClearSecs(next);
+    void setSessionConfig({ clipboardClearSecs: next });
+  }
+
   return (
-    <main className="scanlines relative flex min-h-screen flex-col items-center justify-center bg-cyber-bg px-6 font-mono">
-      <div className="panel relative z-10 w-full max-w-md p-8">
+    <main className="scanlines relative flex min-h-screen flex-col items-center justify-center bg-cyber-bg px-6 py-8 font-mono">
+      <div className="panel relative z-10 w-full max-w-full p-8 md:max-w-2xl">
         <h1 className="text-glow-cyan text-3xl font-bold tracking-widest">
           {strings.settings.title}
         </h1>
 
-        <section className="mt-6 flex flex-col gap-4">
-          {loading ? (
+        <section className="mt-6 flex flex-col gap-6">
+          <div className="flex flex-col gap-4 border border-cyber-neon/20 bg-cyber-panel/60 p-4">
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="idle-timeout"
+                className="flex items-center justify-between text-xs uppercase tracking-widest text-cyber-neon/70"
+              >
+                <span>{strings.settings.idleTimeoutLabel}</span>
+                <span className="text-cyber-neon">
+                  {strings.settings.idleTimeoutValue(timeoutSecs)}
+                </span>
+              </label>
+              <input
+                id="idle-timeout"
+                type="range"
+                min={5}
+                max={600}
+                step={5}
+                value={timeoutSecs}
+                onChange={(e) => updateTimeout(Number(e.target.value))}
+                className="w-full accent-cyber-neon"
+              />
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="clipboard-clear"
+                className="flex items-center justify-between text-xs uppercase tracking-widest text-cyber-neon/70"
+              >
+                <span>{strings.settings.clipboardClearLabel}</span>
+                <span className="text-cyber-neon">
+                  {strings.settings.clipboardClearValue(clipboardClearSecs)}
+                </span>
+              </label>
+              <input
+                id="clipboard-clear"
+                type="range"
+                min={10}
+                max={30}
+                step={1}
+                value={clipboardClearSecs}
+                onChange={(e) => updateClipboardClear(Number(e.target.value))}
+                className="w-full accent-cyber-neon"
+              />
+            </div>
+
+            <label className="flex cursor-not-allowed items-center gap-3 text-xs uppercase tracking-widest text-cyber-neon/70">
+              <input
+                type="checkbox"
+                checked={!idleLockEnabled}
+                disabled
+                className="accent-cyber-neon"
+              />
+              <span>{strings.settings.disableLockLabel}</span>
+            </label>
+            <p className="text-xs text-cyber-neon/50">
+              {strings.settings.disableLockHint}
+            </p>
+          </div>
+
+          {backupsLoading ? (
             <p className="text-sm text-cyber-neon/60">{strings.app.loading}</p>
           ) : backups.length === 0 ? (
             <p className="text-sm text-cyber-neon/60">

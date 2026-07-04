@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 vi.mock("../../lib/tauri", () => ({
   listBackups: vi.fn(),
   switchToBackup: vi.fn(),
+  setSessionConfig: vi.fn(),
 }));
 
 vi.mock("../../store/view", () => ({
@@ -17,15 +18,27 @@ vi.mock("../../store/view", () => ({
   ),
 }));
 
-import { listBackups, switchToBackup } from "../../lib/tauri";
+import { listBackups, setSessionConfig, switchToBackup } from "../../lib/tauri";
+import { useSessionStore } from "../../store/session";
 import { Settings } from "../Settings";
 
 let currentView = "";
+
+function resetSessionStore() {
+  useSessionStore.setState({
+    phase: "unlocked",
+    config: { timeout_secs: 300, clipboard_clear_secs: 20 },
+    loading: false,
+    error: null,
+    mnemonic: null,
+  });
+}
 
 describe("Settings screen", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     currentView = "";
+    resetSessionStore();
   });
 
   it("lists backups and offers a switch button", async () => {
@@ -52,6 +65,31 @@ describe("Settings screen", () => {
         screen.getByText("No hay backups disponibles."),
       ).toBeInTheDocument(),
     );
+  });
+
+  it("renders idle-timeout slider + disable-lock toggle", async () => {
+    vi.mocked(listBackups).mockResolvedValue([]);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText(/Bloqueo por inactividad/),
+      ).toBeInTheDocument(),
+    );
+
+    const idleSlider = screen.getByLabelText(
+      /Bloqueo por inactividad/,
+    ) as HTMLInputElement;
+    expect(idleSlider.type).toBe("range");
+    expect(idleSlider.value).toBe("300");
+
+    expect(
+      screen.getByLabelText(/Limpiar portapapeles/),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByLabelText(/Deshabilitar bloqueo por inactividad/),
+    ).toBeInTheDocument();
   });
 
   it("calls switch_to_backup after confirmation and routes to Unlock", async () => {
