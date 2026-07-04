@@ -40,9 +40,9 @@ Chain strategy: pending
 
 ## Phase 2: Slice B — Responsive + Settings foundation (impl-only/config surface)
 
-- [ ] 2.1 Add `tauri-plugin-window-state` to `src-tauri/Cargo.toml` + `capabilities/` + register in `lib.rs`. RED e2e "window position restored after restart". Covers req 1.4 (window-state). Effort M, risk low.
-- [ ] 2.2 Drop fixed `max-w-2xl` containers in screens; responsive flex layout; textarea auto-grow. RED component test "layout wraps ≤640px without overflow". Covers req 1.4 (responsive). Effort M, risk low.
-- [ ] 2.3 RED Settings render: "renders idle-timeout slider + disable-lock toggle". GREEN: build `Settings.tsx` surface exposing idle-timeout slider, clipboard-clear control, and disable-lock toggle placeholder; backup list. Locks req 1.3 (Settings controls UI; gate specced in Slice E). Effort M, risk low.
+- [x] 2.1 Add `tauri-plugin-window-state` to `src-tauri/Cargo.toml` + `capabilities/` + register in `lib.rs`. RED e2e "window position restored after restart". Covers req 1.4 (window-state). Effort M, risk low.
+- [x] 2.2 Drop fixed `max-w-2xl` containers in screens; responsive flex layout; textarea auto-grow. RED component test "layout wraps ≤640px without overflow". Covers req 1.4 (responsive). Effort M, risk low.
+- [x] 2.3 RED Settings render: "renders idle-timeout slider + disable-lock toggle". GREEN: build `Settings.tsx` surface exposing idle-timeout slider, clipboard-clear control, and disable-lock toggle placeholder; backup list. Locks req 1.3 (Settings controls UI; gate specced in Slice E). Effort M, risk low.
 
 ## Phase 3: Slice C — Item-row redesign + views/favorites (spec-richest)
 
