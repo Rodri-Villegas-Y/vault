@@ -55,6 +55,18 @@ const LOGIN_DETAIL = {
   },
 };
 
+const NOTE_DETAIL = {
+  id: "note-1",
+  category: "note",
+  created_at: 1_700_000_000,
+  updated_at: 1_700_000_000,
+  icon_key: null,
+  fields: {
+    title: "Deploy notes",
+    content: "// setup\ndocker compose up -d",
+  },
+};
+
 describe("Editor screen", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -160,5 +172,44 @@ describe("Editor screen", () => {
     .getAllByRole("button")
     .filter((b) => ["Login", "Tarjeta", "Nota"].includes(b.textContent ?? ""));
     expect(tabs.every((t) => (t as HTMLButtonElement).disabled)).toBe(true);
+  });
+
+  it("renders Editar then Guardar then read-only on save", async () => {
+    resetStores({ id: "note-1" });
+    vi.mocked(getItem).mockResolvedValue(NOTE_DETAIL);
+    vi.mocked(updateItem).mockResolvedValue(undefined);
+    const user = userEvent.setup();
+
+    render(<Editor />);
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("Note read-only view")).toBeInTheDocument(),
+    );
+    expect(screen.getByText("Editar")).toBeInTheDocument();
+    expect(screen.queryByText("Guardar")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Contenido")).not.toBeInTheDocument();
+
+    await user.click(screen.getByText("Editar"));
+    await waitFor(() => expect(screen.getByText("Guardar")).toBeInTheDocument());
+    const content = screen.getByLabelText("Contenido");
+    await user.clear(content);
+    await user.type(content, "# runbook{enter}npm test");
+
+    await user.click(screen.getByText("Guardar"));
+
+    await waitFor(() =>
+      expect(updateItem).toHaveBeenCalledWith(
+        "note-1",
+        expect.objectContaining({ content: "# runbook\nnpm test" }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Note read-only view")).toBeInTheDocument(),
+    );
+    expect(screen.getByText("# runbook")).toBeInTheDocument();
+    expect(screen.getByText("npm test")).toBeInTheDocument();
+    expect(screen.getByText("Editar")).toBeInTheDocument();
+    expect(screen.queryByText("Guardar")).not.toBeInTheDocument();
+    expect(useViewStore.getState().current).toBe("Editor");
   });
 });

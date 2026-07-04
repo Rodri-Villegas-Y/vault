@@ -97,6 +97,7 @@ export const strings = {
     titleEdit: "Editar elemento",
     categoryLabel: "Categoría",
     save: "Guardar",
+    edit: "Editar",
     cancel: "Cancelar",
     delete: "Eliminar",
     saving: "Guardando…",

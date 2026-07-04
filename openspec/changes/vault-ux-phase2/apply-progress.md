@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: D1 (task 4.1 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1 / 26 total
+**Latest completed slice**: D2 (task 4.2 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2 / 26 total
 
 ## Completed Tasks
 
@@ -20,6 +20,35 @@
 - [x] 3.4 Added Visa/Mastercard/generic card brand detection plus brand SVG assets.
 - [x] 3.5 Added per-row copy controls for card number and login password/url, plus grouped 4×4 card display when raw digits are supplied to the row.
 - [x] 4.1 Added read-only `NoteViewer` with per-line comment/executable/blank classification and copy controls only on executable lines.
+- [x] 4.2 Integrated `NoteViewer` into `Editor.tsx` for existing notes, with `Editar`→editable fields and `Guardar`→persist then return to read-only.
+
+## Slice D2 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src/screens/Editor.tsx` | Modified | Existing Secure Notes open in read mode using `NoteViewer`; `Editar` enters edit mode and focuses the first editable field; `Guardar` persists via `updateItem` and returns to read mode; cancel from note edit restores the last saved values. |
+| `src/screens/__tests__/Editor.test.tsx` | Modified | Added RED anchor `Editor renders Editar then Guardar then read-only on save`, covering the read→edit→save→read note round trip. |
+| `src/strings.ts` | Modified | Added the `Editar` editor action label. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 4.2 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice D2 progress while preserving prior Slice D1/C history. |
+
+## Slice D2 TDD Evidence
+
+- RED: `npm test -- src/screens/__tests__/Editor.test.tsx` failed because existing Note items still rendered editable fields and `Guardar` immediately, with no read-only `NoteViewer` or `Editar` action.
+- GREEN/REFACTOR: targeted Editor tests passed after adding note read/edit state, `NoteViewer` integration, `Editar`/`Guardar` branch behavior, saved-value restoration for cancel, and the `Editar` label.
+
+## Slice D2 Verification
+
+- `npm test -- src/screens/__tests__/Editor.test.tsx` — passed (7 tests).
+- `npm test -- src/screens/__tests__/Editor.test.tsx src/components/__tests__/NoteViewer.test.tsx` — passed (9 tests).
+- `npm test` — passed (78 tests).
+- `npm run test:e2e` — passed (3 tests).
+- `npm run build` — passed.
+- Rust tests were not run; no Rust code was touched in Slice D2.
+
+## Slice D2 Deviations / Notes
+
+- None — implementation matches task 4.2 and the note-viewer Editar/Guardar Toggle + Round-trip requirements. Slice E dual-password/BIP39 removal and Slice F global shortcuts remain untouched.
 
 ## Slice D1 Files Changed
 
@@ -112,4 +141,4 @@
 
 ## Remaining Tasks
 
-- [ ] 4.2-6.4 later slices.
+- [ ] 5.1-6.4 later slices.

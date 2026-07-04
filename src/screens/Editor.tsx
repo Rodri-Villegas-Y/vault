@@ -4,6 +4,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { FieldRow } from "../components/FieldRow";
 import { GeneratorPanel } from "../containers/GeneratorPanel";
 import { NeonButton } from "../components/NeonButton";
+import { NoteViewer } from "../components/NoteViewer";
 import { strings } from "../strings";
 import { useViewStore } from "../store/view";
 import {
@@ -100,6 +101,8 @@ export function Editor() {
 
   const [category, setCategory] = useState<Category>(ctx?.category ?? "login");
   const [values, setValues] = useState<Record<string, string>>({});
+  const [savedValues, setSavedValues] = useState<Record<string, string>>({});
+  const [noteReadMode, setNoteReadMode] = useState<boolean>(!isNew);
   const [loading, setLoading] = useState<boolean>(!!editingId);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -111,6 +114,7 @@ export function Editor() {
   useEffect(() => {
     if (!editingId) {
       setLoading(false);
+      setNoteReadMode(false);
       return;
     }
     let cancelled = false;
@@ -121,6 +125,8 @@ export function Editor() {
         if (cancelled) return;
         setCategory(detail.category as Category);
         setValues(detail.fields);
+        setSavedValues(detail.fields);
+        setNoteReadMode(detail.category === "note");
         setLoading(false);
       })
       .catch(() => {
@@ -132,6 +138,14 @@ export function Editor() {
       cancelled = true;
     };
   }, [editingId]);
+
+  const existingNote = !isNew && category === "note";
+  const editingExistingNote = existingNote && !noteReadMode;
+
+  useEffect(() => {
+    if (!editingExistingNote) return;
+    document.getElementById("title")?.focus();
+  }, [editingExistingNote]);
 
   function setValue(name: string, value: string) {
     setValues((prev) => ({ ...prev, [name]: value }));
@@ -150,6 +164,11 @@ export function Editor() {
         await createItem(category, values);
       } else {
         await updateItem(editingId!, values);
+      }
+      if (editingExistingNote) {
+        setSavedValues(values);
+        setNoteReadMode(true);
+        return;
       }
       navigate("List");
     } catch {
@@ -182,6 +201,7 @@ export function Editor() {
   }
 
   const defs = FIELDS[category];
+  const showNoteReadMode = existingNote && noteReadMode;
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col bg-cyber-bg px-6 py-8 font-mono">
@@ -223,49 +243,64 @@ export function Editor() {
           </div>
         </div>
 
-        {defs.map((def) => (
-          <div key={def.name}>
-            <FieldRow
-              label={def.label}
-              fieldName={def.name}
-              value={values[def.name] ?? ""}
-              onChange={(v) => setValue(def.name, v)}
-              sensitive={def.sensitive}
-              multiline={def.multiline}
-              required={def.required}
-              invalid={
-                !!def.required && !(values[def.name] ?? "").trim() && !!error
-              }
-              placeholder={def.label}
-              onCopy={
-                editingId
-                  ? () => copyField(editingId, def.name)
-                  : undefined
-              }
-              trailing={
-                def.generator ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowGenerator((s) => !s)}
-                    className="shrink-0 border border-cyber-purple/40 bg-cyber-panel/70 px-3 text-xs uppercase tracking-widest text-cyber-purple hover:shadow-purple"
-                    aria-label={strings.editor.generate}
-                  >
-                    {strings.editor.generate}
-                  </button>
-                ) : undefined
-              }
+        {showNoteReadMode ? (
+          <div className="flex flex-col gap-4">
+            <div className="rounded border border-cyber-neon/20 bg-cyber-panel/40 px-4 py-3">
+              <span className="text-xs uppercase tracking-widest text-cyber-neon/60">
+                {strings.editor.fields.title}
+              </span>
+              <p className="mt-2 text-cyber-neon/90">{values.title}</p>
+            </div>
+            <NoteViewer
+              content={values.content ?? ""}
+              onCopyLine={(line) => navigator.clipboard.writeText(line)}
             />
-            {def.generator && showGenerator && (
-              <GeneratorPanel
-                onUse={(pw) => {
-                  setValue("password", pw);
-                  setShowGenerator(false);
-                }}
-                onCopy={(pw) => navigator.clipboard.writeText(pw)}
-              />
-            )}
           </div>
-        ))}
+        ) : (
+          defs.map((def) => (
+            <div key={def.name}>
+              <FieldRow
+                label={def.label}
+                fieldName={def.name}
+                value={values[def.name] ?? ""}
+                onChange={(v) => setValue(def.name, v)}
+                sensitive={def.sensitive}
+                multiline={def.multiline}
+                required={def.required}
+                invalid={
+                  !!def.required && !(values[def.name] ?? "").trim() && !!error
+                }
+                placeholder={def.label}
+                onCopy={
+                  editingId
+                    ? () => copyField(editingId, def.name)
+                    : undefined
+                }
+                trailing={
+                  def.generator ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowGenerator((s) => !s)}
+                      className="shrink-0 border border-cyber-purple/40 bg-cyber-panel/70 px-3 text-xs uppercase tracking-widest text-cyber-purple hover:shadow-purple"
+                      aria-label={strings.editor.generate}
+                    >
+                      {strings.editor.generate}
+                    </button>
+                  ) : undefined
+                }
+              />
+              {def.generator && showGenerator && (
+                <GeneratorPanel
+                  onUse={(pw) => {
+                    setValue("password", pw);
+                    setShowGenerator(false);
+                  }}
+                  onCopy={(pw) => navigator.clipboard.writeText(pw)}
+                />
+              )}
+            </div>
+          ))
+        )}
 
         {error && (
           <p role="alert" className="text-glow-magenta text-sm">
@@ -276,7 +311,14 @@ export function Editor() {
         <div className="flex justify-between gap-3">
           <NeonButton
             variant="ghost"
-            onClick={() => navigate("List")}
+            onClick={() => {
+              if (editingExistingNote) {
+                setValues(savedValues);
+                setNoteReadMode(true);
+                return;
+              }
+              navigate("List");
+            }}
             disabled={saving}
           >
             {strings.editor.cancel}
@@ -291,13 +333,23 @@ export function Editor() {
                 {strings.editor.delete}
               </NeonButton>
             )}
-            <NeonButton
-              variant="primary"
-              onClick={handleSave}
-              disabled={saving}
-            >
-              {saving ? strings.editor.saving : strings.editor.save}
-            </NeonButton>
+            {showNoteReadMode ? (
+              <NeonButton
+                variant="primary"
+                onClick={() => setNoteReadMode(false)}
+                disabled={saving}
+              >
+                {strings.editor.edit}
+              </NeonButton>
+            ) : (
+              <NeonButton
+                variant="primary"
+                onClick={handleSave}
+                disabled={saving}
+              >
+                {saving ? strings.editor.saving : strings.editor.save}
+              </NeonButton>
+            )}
           </div>
         </div>
       </div>
