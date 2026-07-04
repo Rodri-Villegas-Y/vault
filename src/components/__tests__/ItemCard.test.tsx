@@ -51,4 +51,37 @@ describe("ItemCard", () => {
       "true",
     );
   });
+
+  it("renders Visa, Mastercard, and generic card brand icons from supplied card digits", () => {
+    const renderCard = (number: string, title: string) =>
+      render(
+        <ItemCard
+          item={{ ...item, category: "card", title }}
+          cardNumberForBrand={number}
+          viewMode="list"
+          onSelect={vi.fn()}
+          onToggleFavorite={vi.fn()}
+        />,
+      );
+
+    const { unmount: unmountVisa } = renderCard("4111111111111111", "Visa Card");
+    expect(screen.getByRole("img", { name: "Visa" })).toHaveAttribute(
+      "src",
+      expect.stringContaining("brand-visa.svg"),
+    );
+    unmountVisa();
+
+    const { unmount: unmountMc } = renderCard("5555555555554444", "MC Card");
+    expect(screen.getByRole("img", { name: "Mastercard" })).toHaveAttribute(
+      "src",
+      expect.stringContaining("brand-mastercard.svg"),
+    );
+    unmountMc();
+
+    renderCard("340000000000009", "Unknown Card");
+    expect(screen.getByRole("img", { name: "Card" })).toHaveAttribute(
+      "src",
+      expect.stringContaining("brand-card.svg"),
+    );
+  });
 });

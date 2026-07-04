@@ -1,6 +1,7 @@
 import type { ItemSummary } from "../types";
 import { strings } from "../strings";
 import type { ViewMode } from "../store/view";
+import { cardBrandIcon, detectCardBrand } from "../lib/cardBrand";
 
 // ItemCard — presentational row for one item in the list.
 //
@@ -14,6 +15,7 @@ import type { ViewMode } from "../store/view";
 
 export interface ItemCardProps {
   item: ItemSummary;
+  cardNumberForBrand?: string;
   viewMode: ViewMode;
   onSelect: (item: ItemSummary) => void;
   onToggleFavorite: (item: ItemSummary, favorite: boolean) => void;
@@ -31,7 +33,13 @@ function categoryLabel(c: string): string {
   return strings.list.categoryLogin;
 }
 
-export function ItemCard({ item, viewMode, onSelect, onToggleFavorite }: ItemCardProps) {
+export function ItemCard({
+  item,
+  cardNumberForBrand,
+  viewMode,
+  onSelect,
+  onToggleFavorite,
+}: ItemCardProps) {
   const badge = CATEGORY_BADGE[item.category] ?? CATEGORY_BADGE.login;
   const isGrid = viewMode === "grid";
   const rootClass = isGrid
@@ -62,6 +70,9 @@ export function ItemCard({ item, viewMode, onSelect, onToggleFavorite }: ItemCar
         <span className="flex-1 truncate text-sm text-cyber-neon/90 group-hover:text-glow-cyan">
           {item.title}
         </span>
+        {item.category === "card" && cardNumberForBrand ? (
+          <BrandIcon digits={cardNumberForBrand} />
+        ) : null}
         <span
           role="button"
           tabIndex={0}
@@ -92,6 +103,19 @@ export function ItemCard({ item, viewMode, onSelect, onToggleFavorite }: ItemCar
         </span>
       </span>
     </div>
+  );
+}
+
+function BrandIcon({ digits }: { digits: string }) {
+  const brand = detectCardBrand(digits);
+  const label = brand === "visa" ? "Visa" : brand === "mastercard" ? "Mastercard" : "Card";
+
+  return (
+    <img
+      src={cardBrandIcon(brand)}
+      alt={label}
+      className="h-6 w-10 shrink-0 rounded-sm border border-cyber-neon/20 object-contain"
+    />
   );
 }
 
