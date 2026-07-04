@@ -6,6 +6,7 @@ function resetViewStore() {
   useViewStore.setState({
     current: "List",
     category: "login",
+    viewMode: "list",
     listRevision: 0,
     editorContext: null,
   });
@@ -37,5 +38,18 @@ describe("viewStore", () => {
     expect(useViewStore.getState().listRevision).toBe(1);
     store.refreshList();
     expect(useViewStore.getState().listRevision).toBe(2);
+  });
+
+  it("viewMode persists across navigate('Editor') -> navigate('List')", () => {
+    const store = useViewStore.getState() as unknown as {
+      setViewMode: (mode: string) => void;
+      navigate: (view: string, ctx?: { id?: string }) => void;
+    };
+
+    store.setViewMode("grid");
+    store.navigate("Editor", { id: "abc" });
+    store.navigate("List");
+
+    expect(useViewStore.getState().viewMode).toBe("grid");
   });
 });

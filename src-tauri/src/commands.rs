@@ -58,6 +58,7 @@ pub struct ItemSummary {
     pub id: String,
     pub category: String,
     pub title: String,
+    pub favorite: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -348,6 +349,7 @@ fn map_summary(meta: db::ItemMeta) -> ItemSummary {
         id: meta.id,
         category: meta.category,
         title: meta.title,
+        favorite: meta.favorite,
         created_at: meta.created_at,
         updated_at: meta.updated_at,
     }
@@ -429,6 +431,20 @@ pub fn get_item_inner(state: &mut VaultState, id: String) -> Result<ItemDetailDt
     let detail = db::get_item(conn, &dek, &id)?;
     bump_activity(state, now);
     Ok(map_detail(detail))
+}
+
+/// `set_favorite`. Updates an item's favorite flag; list queries apply the sort.
+pub fn set_favorite_inner(
+    state: &mut VaultState,
+    id: &str,
+    favorite: bool,
+) -> Result<(), VaultError> {
+    let now = now_unix_secs();
+    state.session.as_ref().ok_or(VaultError::Locked)?;
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    db::set_favorite(conn, id, favorite)?;
+    bump_activity(state, now);
+    Ok(())
 }
 
 /// Convert a `HashMap<String, String>` to a sorted `(name, value)` slice for

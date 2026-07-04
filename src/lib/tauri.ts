@@ -168,6 +168,11 @@ export function deleteItem(id: string): Promise<void> {
   return invoke<void>("delete_item", { id });
 }
 
+/** `set_favorite(id, favorite)` → `()`. Favorites re-sort within category. */
+export function setFavorite(id: string, favorite: boolean): Promise<void> {
+  return invoke<void>("set_favorite", { id, favorite });
+}
+
 /**
  * `generate_password(options)` → generated password string. Stateless — works
  * whether the vault is locked or not; the spec uses it for Login items.

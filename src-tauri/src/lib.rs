@@ -191,6 +191,16 @@ fn delete_item(id: String, state: State<'_, Mutex<VaultState>>) -> Result<(), St
 }
 
 #[tauri::command]
+fn set_favorite(
+    id: String,
+    favorite: bool,
+    state: State<'_, Mutex<VaultState>>,
+) -> Result<(), String> {
+    let mut s = lock_state(&state);
+    commands::set_favorite_inner(&mut s, &id, favorite).map_err(to_err)
+}
+
+#[tauri::command]
 fn generate_password(options: PasswordGenOptions) -> Result<String, String> {
     commands::generate_password_inner(options).map_err(to_err)
 }
@@ -336,6 +346,7 @@ pub fn run() {
             create_item,
             update_item,
             delete_item,
+            set_favorite,
             generate_password,
             copy_field,
             export_vault,

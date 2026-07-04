@@ -14,7 +14,7 @@ use vault_lib::clipboard::ClipboardBackend;
 use vault_lib::commands::{
     copy_field_inner, create_item_inner, delete_item_inner, export_vault_inner, get_item_inner,
     idle_tick_inner, import_vault_inner, list_backups_inner, list_items_inner, lock_vault_inner,
-    recover_with_mnemonic_inner, search_items_inner, session_status_inner,
+    recover_with_mnemonic_inner, search_items_inner, session_status_inner, set_favorite_inner,
     set_session_config_inner, setup_vault_with_params, switch_to_backup_inner, unlock_vault_inner,
     update_item_inner, IdlingPayload,
 };
@@ -163,6 +163,29 @@ fn setup_unlock_create_get_lock_round_trip() {
     assert!(!st.locked);
     let detail = get_item_inner(&mut state, id.clone()).unwrap();
     assert_eq!(detail.fields.get("password").unwrap(), "s3cret-pw!");
+}
+
+#[test]
+fn set_favorite_command_updates_summary_and_resorts() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+
+    let mut alpha = HashMap::new();
+    alpha.insert("title".to_string(), "Alpha".to_string());
+    let alpha_id = create_item_inner(&mut state, "login".to_string(), alpha).unwrap();
+
+    let mut beta = HashMap::new();
+    beta.insert("title".to_string(), "Beta".to_string());
+    let beta_id = create_item_inner(&mut state, "login".to_string(), beta).unwrap();
+
+    set_favorite_inner(&mut state, &alpha_id, true).unwrap();
+
+    let list = list_items_inner(&mut state, Some("login".to_string())).unwrap();
+    assert_eq!(list[0].id, alpha_id);
+    assert!(list[0].favorite);
+    assert_eq!(list[1].id, beta_id);
+    assert!(!list[1].favorite);
 }
 
 // ---------------------------------------------------------------------------

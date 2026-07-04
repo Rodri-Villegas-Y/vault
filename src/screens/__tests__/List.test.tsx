@@ -27,6 +27,7 @@ vi.mock("../../lib/tauri", () => ({
   createItem: vi.fn(),
   updateItem: vi.fn(),
   deleteItem: vi.fn(),
+  setFavorite: vi.fn(),
   generatePassword: vi.fn(),
   copyField: vi.fn(),
   exportVault: vi.fn(),
@@ -46,6 +47,7 @@ function makeItem(id: string, category: string, title: string) {
     id,
     category,
     title,
+    favorite: false,
     created_at: 1_700_000_000,
     updated_at: 1_700_000_000,
   };
@@ -62,6 +64,7 @@ function resetStores() {
   useViewStore.setState({
     current: "List",
     category: "login",
+    viewMode: "list",
     listRevision: 0,
     editorContext: null,
   });

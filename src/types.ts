@@ -52,6 +52,8 @@ export interface ItemSummary {
   category: string;
   /** Decrypted title (in session). Drives the list display + search. */
   title: string;
+  /** Favorite items float to the top within their fixed category. */
+  favorite: boolean;
   created_at: number;
   updated_at: number;
 }

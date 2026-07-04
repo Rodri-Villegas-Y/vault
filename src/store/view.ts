@@ -2,6 +2,8 @@ import { create } from "zustand";
 
 import type { Category } from "../types";
 
+export type ViewMode = "list" | "grid";
+
 // View state machine for the Vault single-window app.
 //
 // Tauri's webview has no URL routing (design.md rejected react-router hash
@@ -41,6 +43,8 @@ interface ViewState {
   current: View;
   /** Currently selected item category tab (lived in <List> local state before Slice A). */
   category: Category;
+  /** List display density; persists while navigating between List and Editor. */
+  viewMode: ViewMode;
   /** Monotonic refresh signal; <ItemListContainer> refetches when it changes. */
   listRevision: number;
   /** Editor payload; only meaningful when `current === "Editor"`. */
@@ -49,6 +53,8 @@ interface ViewState {
   navigate: (view: View, ctx?: EditorContext) => void;
   /** Update the selected category tab. */
   setCategory: (category: Category) => void;
+  /** Switch between single-column rows and compact grid tiles. */
+  setViewMode: (mode: ViewMode) => void;
   /** Trigger a list refetch without changing category or query. */
   refreshList: () => void;
   /** Convenience for the auto-lock path: forces back to Lock view. */
@@ -60,6 +66,7 @@ export const useViewStore = create<ViewState>((set) => ({
   // mount. Setup is the safest default — a brand-new device has no vault.
   current: "Setup",
   category: "login",
+  viewMode: "list",
   listRevision: 0,
   editorContext: null,
   navigate: (view, ctx) =>
@@ -69,6 +76,7 @@ export const useViewStore = create<ViewState>((set) => ({
         : { current: view, editorContext: null },
     ),
   setCategory: (category) => set({ category }),
+  setViewMode: (viewMode) => set({ viewMode }),
   refreshList: () => set((s) => ({ listRevision: s.listRevision + 1 })),
   forceLock: () => set({ current: "Lock", editorContext: null }),
 }));

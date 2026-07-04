@@ -88,6 +88,8 @@ export const strings = {
     empty: "No hay items. Creá uno nuevo.",
     loading: "Cargando…",
     error: "No se pudieron cargar los elementos.",
+    viewList: "Lista",
+    viewGrid: "Cuadrícula",
   },
 
   editor: {

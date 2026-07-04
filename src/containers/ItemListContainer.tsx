@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { ItemCard } from "../components/ItemCard";
-import { listItems, searchItems } from "../lib/tauri";
+import { listItems, searchItems, setFavorite } from "../lib/tauri";
 import { strings } from "../strings";
 import { useViewStore } from "../store/view";
 import type { Category, ItemSummary } from "../types";
@@ -35,6 +35,8 @@ export function ItemListContainer({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const listRevision = useViewStore((s) => s.listRevision);
+  const viewMode = useViewStore((s) => s.viewMode);
+  const refreshList = useViewStore((s) => s.refreshList);
 
   useEffect(() => {
     let cancelled = false;
@@ -59,6 +61,11 @@ export function ItemListContainer({
     };
   }, [category, query, listRevision]);
 
+  async function handleToggleFavorite(item: ItemSummary, favorite: boolean) {
+    await setFavorite(item.id, favorite);
+    refreshList();
+  }
+
   if (loading) {
     return <p className="text-sm text-cyber-neon/60">{strings.list.loading}</p>;
   }
@@ -73,10 +80,15 @@ export function ItemListContainer({
     return <p className="text-sm text-cyber-neon/60">{strings.list.empty}</p>;
   }
   return (
-    <ul className="flex flex-col gap-2">
+    <ul className={viewMode === "grid" ? "grid gap-3 sm:grid-cols-2" : "flex flex-col gap-2"}>
       {items.map((item) => (
         <li key={item.id}>
-          <ItemCard item={item} onSelect={onSelect} />
+          <ItemCard
+            item={item}
+            viewMode={viewMode}
+            onSelect={onSelect}
+            onToggleFavorite={handleToggleFavorite}
+          />
         </li>
       ))}
     </ul>

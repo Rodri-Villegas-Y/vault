@@ -1,5 +1,6 @@
 import type { ItemSummary } from "../types";
 import { strings } from "../strings";
+import type { ViewMode } from "../store/view";
 
 // ItemCard — presentational row for one item in the list.
 //
@@ -13,7 +14,9 @@ import { strings } from "../strings";
 
 export interface ItemCardProps {
   item: ItemSummary;
+  viewMode: ViewMode;
   onSelect: (item: ItemSummary) => void;
+  onToggleFavorite: (item: ItemSummary, favorite: boolean) => void;
 }
 
 const CATEGORY_BADGE: Record<string, string> = {
@@ -28,24 +31,67 @@ function categoryLabel(c: string): string {
   return strings.list.categoryLogin;
 }
 
-export function ItemCard({ item, onSelect }: ItemCardProps) {
+export function ItemCard({ item, viewMode, onSelect, onToggleFavorite }: ItemCardProps) {
   const badge = CATEGORY_BADGE[item.category] ?? CATEGORY_BADGE.login;
+  const isGrid = viewMode === "grid";
+  const rootClass = isGrid
+    ? "group flex min-h-32 w-full flex-col items-start gap-3 border border-cyber-neon/20 bg-cyber-panel/60 px-4 py-4 text-left font-mono transition-all hover:border-cyber-neon hover:shadow-neon"
+    : "group flex w-full items-center gap-4 border border-cyber-neon/20 bg-cyber-panel/60 px-4 py-3 text-left font-mono transition-all hover:border-cyber-neon hover:shadow-neon";
+
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       onClick={() => onSelect(item)}
-      className="group flex w-full items-center gap-4 border border-cyber-neon/20 bg-cyber-panel/60 px-4 py-3 text-left font-mono transition-all hover:border-cyber-neon hover:shadow-neon"
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        onSelect(item);
+      }}
+      className={rootClass}
       aria-label={`Abrir ${item.title}`}
+      data-testid="item-card"
+      data-view-mode={viewMode}
     >
-      <span
-        className={`shrink-0 border px-2 py-0.5 text-xs uppercase tracking-widest ${badge}`}
-      >
-        {categoryLabel(item.category)}
+      <span className="flex w-full items-center gap-3">
+        <span
+          className={`shrink-0 border px-2 py-0.5 text-xs uppercase tracking-widest ${badge}`}
+        >
+          {categoryLabel(item.category)}
+        </span>
+        <span className="flex-1 truncate text-sm text-cyber-neon/90 group-hover:text-glow-cyan">
+          {item.title}
+        </span>
+        <span
+          role="button"
+          tabIndex={0}
+          aria-label={
+            item.favorite
+              ? `Quitar ${item.title} de favoritos`
+              : `Marcar ${item.title} como favorito`
+          }
+          aria-pressed={item.favorite}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(item, !item.favorite);
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" && e.key !== " ") return;
+            e.preventDefault();
+            e.stopPropagation();
+            onToggleFavorite(item, !item.favorite);
+          }}
+          className={
+            "shrink-0 px-2 text-lg transition-colors " +
+            (item.favorite
+              ? "text-cyber-magenta text-glow-magenta"
+              : "text-cyber-neon/40 hover:text-cyber-magenta")
+          }
+        >
+          ★
+        </span>
       </span>
-      <span className="flex-1 truncate text-sm text-cyber-neon/90 group-hover:text-glow-cyan">
-        {item.title}
-      </span>
-    </button>
+    </div>
   );
 }
 
