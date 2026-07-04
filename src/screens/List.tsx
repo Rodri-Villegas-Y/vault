@@ -66,8 +66,11 @@ export function List() {
         </div>
       </header>
 
-      <div className="panel relative z-10 mx-auto flex w-full max-w-2xl flex-col gap-4 p-6">
-        <div className="flex gap-2">
+      <div
+        data-testid="list-panel"
+        className="panel relative z-10 mx-auto flex w-full max-w-full flex-col gap-4 p-6 md:max-w-2xl"
+      >
+        <div data-testid="category-tabs" className="flex flex-wrap gap-2">
           {CATEGORIES.map((c) => (
             <button
               key={c.key}

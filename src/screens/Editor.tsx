@@ -185,7 +185,10 @@ export function Editor() {
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col bg-cyber-bg px-6 py-8 font-mono">
-      <div className="panel relative z-10 mx-auto flex w-full max-w-2xl flex-col gap-5 p-6">
+      <div
+        data-testid="editor-panel"
+        className="panel relative z-10 mx-auto flex w-full max-w-full flex-col gap-5 p-6 md:max-w-2xl"
+      >
         <h1 className="text-glow-cyan text-2xl font-bold tracking-widest">
           {isNew ? strings.editor.titleNew : strings.editor.titleEdit}
         </h1>
@@ -194,7 +197,7 @@ export function Editor() {
           <span className="text-xs uppercase tracking-widest text-cyber-neon/70">
             {strings.editor.categoryLabel}
           </span>
-          <div className="flex gap-2">
+          <div data-testid="editor-category-tabs" className="flex flex-wrap gap-2">
             {CATEGORY_ORDER.map((c) => {
               // Category is locked for existing items — changing it would
               // orphan the persisted field set. Selectable only for new items.

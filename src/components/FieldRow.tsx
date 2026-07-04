@@ -77,9 +77,9 @@ export function FieldRow({
         {multiline ? (
           <textarea
             {...common}
-            rows={4}
+            rows={Math.max(2, value.split("\n").length)}
             onChange={(e) => onChange(e.target.value)}
-            className="w-full border border-cyber-neon/30 bg-cyber-panel/60 px-4 py-3 font-mono text-sm text-cyber-neon/90 placeholder:text-cyber-neon/30 focus:border-cyber-neon focus:outline-none"
+            className="w-full resize-none border border-cyber-neon/30 bg-cyber-panel/60 px-4 py-3 font-mono text-sm text-cyber-neon/90 placeholder:text-cyber-neon/30 focus:border-cyber-neon focus:outline-none"
           />
         ) : (
           <NeonInput
