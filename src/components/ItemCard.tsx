@@ -2,6 +2,7 @@ import type { ItemSummary } from "../types";
 import { strings } from "../strings";
 import type { ViewMode } from "../store/view";
 import { cardBrandIcon, detectCardBrand } from "../lib/cardBrand";
+import { CopyButton } from "./CopyButton";
 
 // ItemCard — presentational row for one item in the list.
 //
@@ -19,6 +20,7 @@ export interface ItemCardProps {
   viewMode: ViewMode;
   onSelect: (item: ItemSummary) => void;
   onToggleFavorite: (item: ItemSummary, favorite: boolean) => void;
+  onCopyField?: (item: ItemSummary, fieldName: "number" | "password" | "url") => Promise<void> | void;
 }
 
 const CATEGORY_BADGE: Record<string, string> = {
@@ -39,6 +41,7 @@ export function ItemCard({
   viewMode,
   onSelect,
   onToggleFavorite,
+  onCopyField,
 }: ItemCardProps) {
   const badge = CATEGORY_BADGE[item.category] ?? CATEGORY_BADGE.login;
   const isGrid = viewMode === "grid";
@@ -71,7 +74,13 @@ export function ItemCard({
           {item.title}
         </span>
         {item.category === "card" && cardNumberForBrand ? (
-          <BrandIcon digits={cardNumberForBrand} />
+          <span className="flex shrink-0 items-center gap-2 text-xs text-cyber-neon/70">
+            <BrandIcon digits={cardNumberForBrand} />
+            <span>{formatCardGrouped(cardNumberForBrand)}</span>
+          </span>
+        ) : null}
+        {onCopyField ? (
+          <RowCopyActions item={item} onCopyField={onCopyField} />
         ) : null}
         <span
           role="button"
@@ -106,6 +115,42 @@ export function ItemCard({
   );
 }
 
+function RowCopyActions({
+  item,
+  onCopyField,
+}: {
+  item: ItemSummary;
+  onCopyField: NonNullable<ItemCardProps["onCopyField"]>;
+}) {
+  const controls =
+    item.category === "card"
+      ? [{ field: "number" as const, aria: `Copiar número de ${item.title}` }]
+      : item.category === "login"
+        ? [
+            { field: "password" as const, aria: `Copiar contraseña de ${item.title}` },
+            { field: "url" as const, aria: `Copiar URL de ${item.title}` },
+          ]
+        : [];
+
+  if (controls.length === 0) return null;
+
+  return (
+    <span
+      className="flex shrink-0 flex-wrap gap-2"
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+    >
+      {controls.map((control) => (
+        <CopyButton
+          key={control.field}
+          ariaLabel={control.aria}
+          onCopy={() => onCopyField(item, control.field)}
+        />
+      ))}
+    </span>
+  );
+}
+
 function BrandIcon({ digits }: { digits: string }) {
   const brand = detectCardBrand(digits);
   const label = brand === "visa" ? "Visa" : brand === "mastercard" ? "Mastercard" : "Card";
@@ -117,6 +162,10 @@ function BrandIcon({ digits }: { digits: string }) {
       className="h-6 w-10 shrink-0 rounded-sm border border-cyber-neon/20 object-contain"
     />
   );
+}
+
+export function formatCardGrouped(value: string): string {
+  return value.replace(/\D/g, "").replace(/(.{4})(?=.)/g, "$1 ");
 }
 
 export default ItemCard;

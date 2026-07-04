@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { ItemCard } from "../components/ItemCard";
-import { listItems, searchItems, setFavorite } from "../lib/tauri";
+import { copyField, listItems, searchItems, setFavorite } from "../lib/tauri";
 import { strings } from "../strings";
 import { useViewStore } from "../store/view";
 import type { Category, ItemSummary } from "../types";
@@ -88,6 +88,7 @@ export function ItemListContainer({
             viewMode={viewMode}
             onSelect={onSelect}
             onToggleFavorite={handleToggleFavorite}
+            onCopyField={(row, fieldName) => copyField(row.id, fieldName)}
           />
         </li>
       ))}

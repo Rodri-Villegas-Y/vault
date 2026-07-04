@@ -84,4 +84,43 @@ describe("ItemCard", () => {
       expect.stringContaining("brand-card.svg"),
     );
   });
+
+  it("login row copies password and url; card row offers grouped + raw copy", async () => {
+    const user = userEvent.setup();
+    const onCopyField = vi.fn().mockResolvedValue(undefined);
+
+    const { unmount } = render(
+      <ItemCard
+        item={item}
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onCopyField={onCopyField}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Copiar contraseña de GitHub" }));
+    await user.click(screen.getByRole("button", { name: "Copiar URL de GitHub" }));
+
+    expect(onCopyField).toHaveBeenCalledWith(item, "password");
+    expect(onCopyField).toHaveBeenCalledWith(item, "url");
+    unmount();
+
+    const cardItem = { ...item, category: "card", title: "Personal Visa" };
+    render(
+      <ItemCard
+        item={cardItem}
+        cardNumberForBrand="4111111111111111"
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onCopyField={onCopyField}
+      />,
+    );
+
+    expect(screen.getByText("4111 1111 1111 1111")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Copiar número de Personal Visa" }));
+
+    expect(onCopyField).toHaveBeenCalledWith(cardItem, "number");
+  });
 });

@@ -1,9 +1,9 @@
 # Apply Progress: vault-ux-phase2
 
-**Mode**: Strict TDD  
-**Delivery strategy**: chained, stacked-to-main  
-**Latest completed slice**: C4 (task 3.4 only)  
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4 / 26 total
+**Mode**: Strict TDD
+**Delivery strategy**: chained, stacked-to-main
+**Latest completed slice**: C5 (task 3.5 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5 / 26 total
 
 ## Completed Tasks
 
@@ -18,6 +18,37 @@
 - [x] 3.2 Added versioned V0/V1 payload and favorite portability.
 - [x] 3.3 Added favorite command/frontend wiring and list/grid ItemCard modes.
 - [x] 3.4 Added Visa/Mastercard/generic card brand detection plus brand SVG assets.
+- [x] 3.5 Added per-row copy controls for card number and login password/url, plus grouped 4×4 card display when raw digits are supplied to the row.
+
+## Slice C5 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src/components/ItemCard.tsx` | Modified | Added category-aware per-row `CopyButton` controls; card rows copy `number`, login rows copy `password` and `url`; card digits render grouped 4×4 while copy uses `copyField`. |
+| `src/components/__tests__/ItemCard.test.tsx` | Modified | Added RED anchor `login row copies password and url; card row offers grouped + raw copy`. |
+| `src/containers/ItemListContainer.tsx` | Modified | Wired row copy actions to existing backend `copyField(item.id, fieldName)` flow. |
+| `src/containers/__tests__/ItemListContainer.test.tsx` | Modified | Mocked clipboard-clear listener for new row `CopyButton`s and covered container copy routing to `copyField`. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 3.5 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice C5 progress without removing prior Slice C4 history. |
+
+## Slice C5 TDD Evidence
+
+- RED: `npm test -- src/components/__tests__/ItemCard.test.tsx` failed because `ItemCard` had no per-row copy controls and did not render grouped card digits.
+- GREEN/REFACTOR: targeted tests passed after reusing `CopyButton`, adding category-aware copy actions, wiring `ItemListContainer` to `copyField`, and updating the container test mock for the clipboard-clear listener.
+
+## Slice C5 Verification
+
+- `npm test -- src/components/__tests__/ItemCard.test.tsx` — passed.
+- `npm test -- src/components/__tests__/ItemCard.test.tsx src/components/__tests__/CopyButton.test.tsx src/containers/__tests__/ItemListContainer.test.tsx` — passed (10 tests).
+- `npm test` — passed (75 tests).
+- `npm run test:e2e` — passed (3 tests).
+- `npm run build` — passed.
+- Rust tests were not run; no Rust code was touched in Slice C5.
+
+## Slice C5 Deviations / Notes
+
+- Per-row copy follows the security delta by invoking `copyField(item.id, fieldName)`; the list layer still does not fetch decrypted password/url/card values.
+- Grouped 4×4 display is rendered only when raw card digits are supplied to `ItemCard` through the existing optional card-number hook; current list DTOs still intentionally avoid carrying decrypted non-title fields.
 
 ## Slice C4 Files Changed
 
@@ -53,5 +84,4 @@
 
 ## Remaining Tasks
 
-- [ ] 3.5 Card grouped display and per-row copy actions.
 - [ ] 4.1-6.4 later slices.

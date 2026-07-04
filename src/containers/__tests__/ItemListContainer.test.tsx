@@ -3,12 +3,14 @@ import { render, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 vi.mock("../../lib/tauri", () => ({
+  copyField: vi.fn(),
   listItems: vi.fn(),
+  onVaultClipboardCleared: vi.fn(() => Promise.resolve(() => undefined)),
   searchItems: vi.fn(),
   setFavorite: vi.fn(),
 }));
 
-import { listItems, setFavorite } from "../../lib/tauri";
+import { copyField, listItems, setFavorite } from "../../lib/tauri";
 import { useViewStore } from "../../store/view";
 import { ItemListContainer } from "../ItemListContainer";
 
@@ -77,5 +79,23 @@ describe("ItemListContainer", () => {
       expect.stringContaining("Alpha"),
       expect.stringContaining("Beta"),
     ]);
+  });
+
+  it("routes login row copy actions through copyField", async () => {
+    vi.mocked(listItems).mockResolvedValue([
+      { id: "a", category: "login", title: "Alpha", favorite: false, created_at: 1, updated_at: 2 },
+    ]);
+    vi.mocked(copyField).mockResolvedValue(undefined);
+
+    const { getByRole } = render(
+      <ItemListContainer category="login" query="" onSelect={vi.fn()} />,
+    );
+
+    await waitFor(() => expect(getByRole("button", { name: "Copiar contraseña de Alpha" })).toBeInTheDocument());
+    await userEvent.click(getByRole("button", { name: "Copiar contraseña de Alpha" }));
+    await userEvent.click(getByRole("button", { name: "Copiar URL de Alpha" }));
+
+    expect(copyField).toHaveBeenCalledWith("a", "password");
+    expect(copyField).toHaveBeenCalledWith("a", "url");
   });
 });
