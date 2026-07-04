@@ -31,6 +31,12 @@ pub const ARGON2_M_COST: u32 = 65_536;
 pub const ARGON2_T_COST: u32 = 3;
 /// Argon2id parallelism (lanes): 4.
 pub const ARGON2_P_COST: u32 = 4;
+/// Quick-PIN Argon2id memory cost: 65536 KiB == 64 MiB.
+pub const QUICK_ARGON2_M: u32 = 65_536;
+/// Quick-PIN Argon2id time cost (iterations): 6.
+pub const QUICK_ARGON2_T: u32 = 6;
+/// Quick-PIN Argon2id parallelism (lanes): 4.
+pub const QUICK_ARGON2_P: u32 = 4;
 /// Argon2id salt length in bytes (per-vault, cryptographically random).
 pub const ARGON2_SALT_LEN: usize = 32;
 /// KDF output length in bytes (256-bit key).
@@ -151,6 +157,24 @@ pub fn derive_key(
         .hash_password_into(secret, salt, out.as_mut_slice())
         .map_err(|_| CryptoError::KdfFailed)?;
     Ok(out)
+}
+
+/// Derive the ephemeral Quick-PIN KEK from a 4-6 digit PIN and in-memory salt.
+///
+/// The caller validates PIN shape before calling this function. This KDF is
+/// intentionally harder than the master-password default (`t=6` vs `t=3`) to
+/// raise the online cost of low-entropy PIN attempts while keeping the same
+/// 64 MiB memory bound.
+pub fn derive_quick_kek(
+    pin: &[u8],
+    quick_salt: &[u8; ARGON2_SALT_LEN],
+) -> Result<Zeroizing<[u8; KDF_OUTPUT_LEN]>, CryptoError> {
+    let params = Argon2Params {
+        m_cost: QUICK_ARGON2_M,
+        t_cost: QUICK_ARGON2_T,
+        p_cost: QUICK_ARGON2_P,
+    };
+    derive_key(pin, quick_salt, &params)
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +462,18 @@ mod tests {
         let salt = generate_salt();
         let k = derive_key(b"production-check", &salt, &p).unwrap();
         assert_eq!(k.as_slice().len(), KDF_OUTPUT_LEN);
+    }
+
+    #[test]
+    fn derive_quick_kek_uses_argon2id_64mib_6t_4p() {
+        assert_eq!(QUICK_ARGON2_M, 65_536, "quick KEK must use 64 MiB");
+        assert_eq!(QUICK_ARGON2_T, 6, "quick KEK must double master iterations");
+        assert_eq!(QUICK_ARGON2_P, 4, "quick KEK must use 4 lanes");
+
+        let quick_salt = generate_salt();
+        let kek = derive_quick_kek(b"123456", &quick_salt).unwrap();
+
+        assert_eq!(kek.as_slice().len(), KDF_OUTPUT_LEN);
     }
 
     // --- ChaCha20-Poly1305 (task 1.2) ---

@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: E2 (task 5.2 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2 / 26 total
+**Latest completed slice**: E3 (task 5.3 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3 / 26 total
 
 ## Completed Tasks
 
@@ -23,6 +23,39 @@
 - [x] 4.2 Integrated `NoteViewer` into `Editor.tsx` for existing notes, with `Editar`→editable fields and `Guardar`→persist then return to read-only.
 - [x] 5.1 Added the first lock-state machine substrate: `LockKind`, `SessionStatus.lock_kind`, `LockSessionKind`, `IdleLockedState`, quick-wrap shape on `AppSession`, and a single `lock_session(state, kind)` path where idle locks retain quick-wrap and full locks drop it.
 - [x] 5.2 Added security-critical full-lock shutdown handling: full lock now resets `quick_failure`, and Tauri window close/exit paths call the full-lock transition under the managed `Mutex<VaultState>`.
+- [x] 5.3 Added `derive_quick_kek` with dedicated Quick-PIN Argon2id constants m=64MiB/t=6/p=4, using the existing cryptographically random 32-byte salt support for `quick_salt`.
+
+## Slice E3 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/crypto.rs` | Modified | Added `QUICK_ARGON2_M`, `QUICK_ARGON2_T`, `QUICK_ARGON2_P`, and `derive_quick_kek(pin, quick_salt)` using Argon2id m=64MiB/t=6/p=4. Added RED/GREEN coverage that locks the exact parameters and exercises one production-cost quick derivation. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 5.3 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice E3 progress while preserving previous E2/E1/D/C history. |
+
+## Slice E3 TDD Evidence
+
+- RED: `cargo test --manifest-path src-tauri/Cargo.toml derive_quick_kek_uses_argon2id_64mib_6t_4p` failed because `QUICK_ARGON2_M`, `QUICK_ARGON2_T`, `QUICK_ARGON2_P`, and `derive_quick_kek` did not exist.
+- GREEN/REFACTOR: targeted test passed after adding the dedicated quick KDF constants and the minimal `derive_quick_kek` wrapper over the existing Argon2id `derive_key` path.
+
+## Slice E3 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml derive_quick_kek_uses_argon2id_64mib_6t_4p` — RED failed as expected, then passed after implementation.
+- `cargo test --manifest-path src-tauri/Cargo.toml crypto::tests` — passed.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed after formatting check.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed.
+- Frontend/e2e/build were not run because Slice E3 changed only Rust crypto code plus OpenSpec progress artifacts.
+
+## Slice E3 Deviations / Notes
+
+- None — implementation matches task 5.3 only. It deliberately does not implement `unlock_quick`, quick-PIN rate limiting, idle-lock settings persistence, dual wraps/setup/unlock minting, BIP39 removal, or Slice F shortcuts.
+
+## Slice E3 Security Invariants
+
+- `derive_quick_kek` always uses Argon2id with m=65,536 KiB (64 MiB), t=6, p=4 and a 32-byte `quick_salt`.
+- Quick-PIN KEK material is returned as `Zeroizing<[u8; 32]>`, matching the existing master KEK memory-wipe behavior.
+- `quick_salt` uses the existing `generate_salt()` path: 32 bytes from `OsRng`, held only by the caller for future in-memory quick-wrap work.
+- No `quick_wrap`, `quick_salt`, or Quick KEK persistence was added in this slice.
 
 ## Slice E2 Files Changed
 
