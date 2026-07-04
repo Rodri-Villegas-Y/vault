@@ -57,6 +57,7 @@ describe("session store", () => {
     it("derives setup-needed when no vault exists", async () => {
       vi.mocked(sessionStatus).mockResolvedValueOnce({
         locked: true,
+        lock_kind: "FullyLocked",
         setup: false,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
@@ -69,6 +70,7 @@ describe("session store", () => {
     it("derives locked when vault exists but session is locked", async () => {
       vi.mocked(sessionStatus).mockResolvedValueOnce({
         locked: true,
+        lock_kind: "FullyLocked",
         setup: true,
         timeout_secs: 600,
         clipboard_clear_secs: 15,
@@ -82,6 +84,7 @@ describe("session store", () => {
     it("derives unlocked when session is active", async () => {
       vi.mocked(sessionStatus).mockResolvedValueOnce({
         locked: false,
+        lock_kind: "Unlocked",
         setup: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
@@ -126,6 +129,7 @@ describe("session store", () => {
     it("returns true and flips to unlocked on correct password", async () => {
       vi.mocked(unlockVault).mockResolvedValueOnce({
         locked: false,
+        lock_kind: "Unlocked",
         setup: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
@@ -150,6 +154,7 @@ describe("session store", () => {
     it("returns true on successful mnemonic recovery", async () => {
       vi.mocked(recoverWithMnemonic).mockResolvedValueOnce({
         locked: false,
+        lock_kind: "Unlocked",
         setup: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,

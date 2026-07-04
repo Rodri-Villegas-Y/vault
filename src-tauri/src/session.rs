@@ -3,8 +3,8 @@
 //! The unlocked vault holds the Data Encryption Key (DEK) only inside an
 //! [`AppSession`]. The DEK is wrapped in [`zeroize::Zeroizing`] so it is wiped
 //! from memory the instant the session is dropped — which is what happens on
-//! lock (manual or inactivity timeout): the command layer swaps the session to
-//! `None` and the old `AppSession` runs its destructor.
+//! lock: the command layer swaps the session to `None` and the old
+//! `AppSession` runs its destructor.
 //!
 //! All supporting state — the SQLite connection, vault directory, session
 //! config, clipboard backend, and rate-limit counter — live alongside the
@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::bip39::Bip39Error;
@@ -232,6 +233,20 @@ impl FailureState {
 // AppSession — in-memory unlocked state
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockSessionKind {
+    Idle,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum LockKind {
+    Unlocked,
+    IdleLocked,
+    FullyLocked,
+}
+
 /// Unlocked session state. Held only while the vault is unlocked. Dropping
 /// this value zeroizes the DEK via [`Zeroizing`].
 ///
@@ -247,6 +262,14 @@ pub struct AppSession {
     pub dek: Zeroizing<[u8; 32]>,
     pub last_activity: Arc<AtomicU64>,
     pub clipboard_owner: Arc<Mutex<Option<Vec<u8>>>>,
+    pub quick_wrap: Option<Zeroizing<Vec<u8>>>,
+    pub quick_salt: [u8; 32],
+}
+
+#[derive(Debug)]
+pub struct IdleLockedState {
+    pub quick_wrap: Zeroizing<Vec<u8>>,
+    pub quick_salt: [u8; 32],
 }
 
 impl AppSession {
@@ -256,6 +279,8 @@ impl AppSession {
             dek,
             last_activity: Arc::new(AtomicU64::new(now)),
             clipboard_owner: Arc::new(Mutex::new(None)),
+            quick_wrap: None,
+            quick_salt: [0; 32],
         }
     }
 
@@ -276,6 +301,90 @@ impl AppSession {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::{ClipboardBackend, ClipboardError};
+
+    #[derive(Default)]
+    struct TestClipboard;
+
+    impl ClipboardBackend for TestClipboard {
+        fn set_text(&self, _text: &str) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+
+        fn get_text(&self) -> Result<String, ClipboardError> {
+            Ok(String::new())
+        }
+
+        fn clear(&self) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lock_session_idle_retains_quick_wrap() {
+        let mut state = VaultState::new(
+            std::env::temp_dir().join("vault-session-idle-retains-quick-wrap"),
+            Arc::new(TestClipboard),
+        );
+        let mut session = AppSession::new(Zeroizing::new([7; 32]), 1);
+        session.quick_wrap = Some(Zeroizing::new(vec![1, 2, 3, 4]));
+        session.quick_salt = [9; 32];
+        state.session = Some(session);
+
+        lock_session(&mut state, LockSessionKind::Idle).unwrap();
+
+        assert!(
+            state.session.is_none(),
+            "idle lock must drop the DEK session"
+        );
+        assert_eq!(state.lock_kind(), LockKind::IdleLocked);
+        let idle = state
+            .idle_locked
+            .as_ref()
+            .expect("idle lock must retain quick_wrap in idle state");
+        assert_eq!(idle.quick_wrap.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(idle.quick_salt, [9; 32]);
+    }
+
+    #[test]
+    fn lock_session_full_drops_session_and_idle_locked() {
+        let mut state = VaultState::new(
+            std::env::temp_dir().join("vault-session-full-drops-quick-wrap"),
+            Arc::new(TestClipboard),
+        );
+        let mut session = AppSession::new(Zeroizing::new([7; 32]), 1);
+        session.quick_wrap = Some(Zeroizing::new(vec![1, 2, 3, 4]));
+        state.idle_locked = Some(IdleLockedState {
+            quick_wrap: Zeroizing::new(vec![5, 6, 7, 8]),
+            quick_salt: [8; 32],
+        });
+        state.session = Some(session);
+
+        lock_session(&mut state, LockSessionKind::Full).unwrap();
+
+        assert!(
+            state.session.is_none(),
+            "full lock must drop the DEK session"
+        );
+        assert!(
+            state.idle_locked.is_none(),
+            "full lock must drop quick-wrap idle state"
+        );
+        assert_eq!(state.lock_kind(), LockKind::FullyLocked);
+    }
+
+    #[test]
+    fn lock_kind_serializes_pascal_case() {
+        assert_eq!(
+            serde_json::to_string(&LockKind::IdleLocked).unwrap(),
+            "\"IdleLocked\""
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // VaultState — the single managed Tauri state
 // ---------------------------------------------------------------------------
@@ -290,6 +399,8 @@ impl AppSession {
 pub struct VaultState {
     /// `None` when the vault is locked.
     pub session: Option<AppSession>,
+    /// Ephemeral quick-unlock material retained only across idle locks.
+    pub idle_locked: Option<IdleLockedState>,
     /// Shared connection to the active vault DB. Kept open across lock/unlock;
     /// reopened only on import/switch (Unit 4).
     pub conn: Option<Connection>,
@@ -309,6 +420,7 @@ impl VaultState {
     pub fn new(vault_dir: PathBuf, clipboard: Arc<dyn ClipboardBackend>) -> Self {
         Self {
             session: None,
+            idle_locked: None,
             conn: None,
             vault_dir,
             config: SessionConfig::default(),
@@ -330,6 +442,16 @@ impl VaultState {
     /// Borrow the current unlocked session or return [`VaultError::Locked`].
     pub fn unlocked(&self) -> Result<&AppSession, VaultError> {
         self.session.as_ref().ok_or(VaultError::Locked)
+    }
+
+    pub fn lock_kind(&self) -> LockKind {
+        if self.session.is_some() {
+            LockKind::Unlocked
+        } else if self.idle_locked.is_some() {
+            LockKind::IdleLocked
+        } else {
+            LockKind::FullyLocked
+        }
     }
 
     /// Borrow the DB connection or open it lazily.
@@ -401,20 +523,31 @@ pub enum IdleActionResult {
     Locked { clipboard_cleared: bool },
 }
 
-/// Lock the current session (manual or idle). Drops the `AppSession` so the
-/// DEK is zeroized, then guarded-clears the clipboard if the vault set it this
-/// session. Idempotent: locking an already-locked session returns `false`.
+/// Lock the current session. Idle locks retain only ephemeral quick-unlock
+/// material; full locks drop both the active session and any idle-locked quick
+/// material. In all cases, dropping `AppSession` zeroizes the DEK, then the
+/// clipboard is guarded-cleared if the vault set it this session. Idempotent:
+/// locking an already-locked session returns `false`.
 ///
 /// Returns whether the vault-owned clipboard was cleared.
-pub fn lock_session(state: &mut VaultState) -> Result<bool, VaultError> {
+pub fn lock_session(state: &mut VaultState, kind: LockSessionKind) -> Result<bool, VaultError> {
     let removed = state.session.take();
     state.failure.reset();
+    if matches!(kind, LockSessionKind::Full) {
+        state.idle_locked = None;
+    }
     match removed {
         None => Ok(false),
-        Some(sess) => {
+        Some(mut sess) => {
             // `sess` drops here → DEK zeroized. Keep the clipboard_owner Arc so
             // guarded clear can compare against the current OS clipboard.
             let owner = sess.clipboard_owner.clone();
+            if matches!(kind, LockSessionKind::Idle) {
+                state.idle_locked = sess.quick_wrap.take().map(|quick_wrap| IdleLockedState {
+                    quick_wrap,
+                    quick_salt: sess.quick_salt,
+                });
+            }
             drop(sess);
             let cleared = crate::clipboard::guarded_clear(state.clipboard.as_ref(), &owner)?;
             Ok(cleared)
@@ -436,7 +569,7 @@ pub fn check_idle_and_lock(
     if !needs_lock {
         return Ok(IdleActionResult::NoAction);
     }
-    let cleared = lock_session(state)?;
+    let cleared = lock_session(state, LockSessionKind::Idle)?;
     Ok(IdleActionResult::Locked {
         clipboard_cleared: cleared,
     })

@@ -21,8 +21,9 @@ use crate::crypto::{self, Argon2Params, PasswordGenOptions};
 use crate::db::{self, ItemDetail, VaultMeta};
 use crate::format;
 use crate::session::{
-    config_from_meta, now_unix_secs, params_from_meta, AppSession, VaultError, VaultState,
-    MAX_CLIPBOARD_CLEAR_SEC, MIN_CLIPBOARD_CLEAR_SEC, MIN_MASTER_PW_LEN, MIN_TIMEOUT_SEC,
+    config_from_meta, now_unix_secs, params_from_meta, AppSession, LockKind, LockSessionKind,
+    VaultError, VaultState, MAX_CLIPBOARD_CLEAR_SEC, MIN_CLIPBOARD_CLEAR_SEC, MIN_MASTER_PW_LEN,
+    MIN_TIMEOUT_SEC,
 };
 
 // ===========================================================================
@@ -43,6 +44,7 @@ pub struct SetupResult {
 pub struct SessionStatus {
     /// `true` when the vault is currently locked (no DEK in memory).
     pub locked: bool,
+    pub lock_kind: LockKind,
     /// `true` when a vault database exists on this device.
     pub setup: bool,
     /// Current idle-timeout setting (seconds).
@@ -227,7 +229,8 @@ pub fn session_status_inner(state: &mut VaultState) -> Result<SessionStatus, Vau
     let setup = state.is_setup();
     let config = state.config;
     Ok(SessionStatus {
-        locked: state.session.is_none(),
+        locked: state.lock_kind() != LockKind::Unlocked,
+        lock_kind: state.lock_kind(),
         setup,
         timeout_secs: config.timeout_sec,
         clipboard_clear_secs: config.clipboard_clear_sec,
@@ -247,9 +250,11 @@ pub fn unlock_vault_inner(
     match crypto::unwrap_dek(&meta.pw_wrap, pw_kek.as_slice()) {
         Ok(dek) => {
             state.session = Some(AppSession::new(dek, now_unix_secs()));
+            state.idle_locked = None;
             state.failure.reset();
             Ok(SessionStatus {
                 locked: false,
+                lock_kind: LockKind::Unlocked,
                 setup: true,
                 timeout_secs: state.config.timeout_sec,
                 clipboard_clear_secs: state.config.clipboard_clear_sec,
@@ -276,20 +281,22 @@ pub fn recover_with_mnemonic_inner(
     let mnem_kek = crypto::derive_key(entropy.as_slice(), &meta.mnem_salt, &params)?;
     let dek = crypto::unwrap_dek(&meta.mnem_wrap, mnem_kek.as_slice())?;
     state.session = Some(AppSession::new(dek, now_unix_secs()));
+    state.idle_locked = None;
     state.failure.reset();
     Ok(SessionStatus {
         locked: false,
+        lock_kind: LockKind::Unlocked,
         setup: true,
         timeout_secs: state.config.timeout_sec,
         clipboard_clear_secs: state.config.clipboard_clear_sec,
     })
 }
 
-/// Manual lock. Same state changes as inactivity-timeout lock: zeroize DEK,
-/// guarded-clear the vault-owned clipboard. Returns whether the clipboard was
-/// cleared (for shared event-emission logic).
+/// Manual lock. Manual locks are full locks: zeroize the DEK, drop any retained
+/// quick-unlock material, and guarded-clear the vault-owned clipboard. Returns
+/// whether the clipboard was cleared (for shared event-emission logic).
 pub fn lock_vault_inner(state: &mut VaultState) -> Result<bool, VaultError> {
-    crate::session::lock_session(state)
+    crate::session::lock_session(state, LockSessionKind::Full)
 }
 
 /// Apply the idle-watcher tick. Locks the session if the inactivity timeout has
@@ -658,8 +665,8 @@ pub fn import_vault_inner(
     // The imported master-pw KEK derivation may have already left some
     // session; do not silently keep a stale session against a soon-to-be-
     // replaced vault. Lock first.
-    if state.session.is_some() {
-        let _ = crate::session::lock_session(state);
+    if state.session.is_some() || state.idle_locked.is_some() {
+        let _ = crate::session::lock_session(state, LockSessionKind::Full);
     }
 
     state.ensure_vault_dir()?;
@@ -739,8 +746,8 @@ pub fn switch_to_backup_inner(state: &mut VaultState) -> Result<(), VaultError> 
     // Release any held SQLite handle before the file swap; on Windows a held
     // handle would block the rename with a sharing violation.
     state.conn = None;
-    if state.session.is_some() {
-        let _ = crate::session::lock_session(state);
+    if state.session.is_some() || state.idle_locked.is_some() {
+        let _ = crate::session::lock_session(state, LockSessionKind::Full);
     }
     let dir = state.vault_dir.clone();
     // One-backup-max swap primitive (Unit 2). The slot DB ids move: old backup

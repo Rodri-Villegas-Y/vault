@@ -7,9 +7,13 @@
 // consume them land.
 
 /** `commands::SessionStatus` — returned by `session_status` and `unlock_vault`. */
+export type LockKind = "Unlocked" | "IdleLocked" | "FullyLocked";
+
 export interface SessionStatus {
   /** `true` when the vault is currently locked (no DEK in memory). */
   locked: boolean;
+  /** Authoritative backend lock-state discriminator. */
+  lock_kind: LockKind;
   /** `true` when a vault database exists on this device. */
   setup: boolean;
   /** Current idle-timeout setting (seconds). */

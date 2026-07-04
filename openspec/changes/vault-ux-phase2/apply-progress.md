@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: D2 (task 4.2 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2 / 26 total
+**Latest completed slice**: E1 (task 5.1 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1 / 26 total
 
 ## Completed Tasks
 
@@ -21,6 +21,46 @@
 - [x] 3.5 Added per-row copy controls for card number and login password/url, plus grouped 4×4 card display when raw digits are supplied to the row.
 - [x] 4.1 Added read-only `NoteViewer` with per-line comment/executable/blank classification and copy controls only on executable lines.
 - [x] 4.2 Integrated `NoteViewer` into `Editor.tsx` for existing notes, with `Editar`→editable fields and `Guardar`→persist then return to read-only.
+- [x] 5.1 Added the first lock-state machine substrate: `LockKind`, `SessionStatus.lock_kind`, `LockSessionKind`, `IdleLockedState`, quick-wrap shape on `AppSession`, and a single `lock_session(state, kind)` path where idle locks retain quick-wrap and full locks drop it.
+
+## Slice E1 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/session.rs` | Modified | Added `LockSessionKind`, IPC-serializable `LockKind`, `IdleLockedState`, `AppSession.quick_wrap`/`quick_salt`, `VaultState.idle_locked`, and `lock_session(state, kind)`; idle lock moves quick material into idle state while dropping the DEK session, and full lock drops both active session and idle quick material. |
+| `src-tauri/src/commands.rs` | Modified | Added `SessionStatus.lock_kind`; status/unlock/recovery paths report `Unlocked`/`IdleLocked`/`FullyLocked`; manual/import/switch lock calls now use full-lock semantics. |
+| `src/types.ts` | Modified | Mirrored the `LockKind` union and required `SessionStatus.lock_kind` field for frontend IPC typing. |
+| `src/store/__tests__/session.test.ts` | Modified | Updated session-status/unlock/recovery mocks to include `lock_kind`. |
+| `src/screens/__tests__/Unlock.test.tsx` | Modified | Updated unlock/recovery mocks to include `lock_kind`. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 5.1 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice E1 progress while preserving previous Slice D2/D1/C history. |
+
+## Slice E1 TDD Evidence
+
+- RED: `cargo test --manifest-path src-tauri/Cargo.toml session::tests::lock_session_idle_retains_quick_wrap` failed because `LockSessionKind`, `VaultState.idle_locked`, and two-argument `lock_session(state, kind)` did not exist.
+- GREEN/REFACTOR: targeted `session::tests` passed after adding the lock-state substrate, plus coverage for full-lock quick-wrap drop and PascalCase `LockKind` serialization.
+
+## Slice E1 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml session::tests::lock_session_idle_retains_quick_wrap` — RED failed as expected, then passed after implementation.
+- `cargo test --manifest-path src-tauri/Cargo.toml session::tests` — passed (3 tests).
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed after formatting.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (95 lib tests, 25 integration tests, doc-tests passed).
+- `npm test -- src/store/__tests__/session.test.ts src/screens/__tests__/Unlock.test.tsx` — passed (21 tests) after TypeScript DTO mirror updates.
+- `npm test` — passed (78 tests).
+- `npm run test:e2e` — passed (3 tests).
+- `npm run build` — passed.
+
+## Slice E1 Deviations / Notes
+
+- None — implementation matches task 5.1 only. It deliberately does not implement window-close full lock, Quick-KEK derivation, quick unlock, rate limiting, settings persistence for idle-lock enablement, dual wraps, BIP39 removal, or Slice F shortcuts.
+
+## Slice E1 Security Invariants
+
+- Idle lock drops the active `AppSession` and therefore the DEK, while moving only `quick_wrap`/`quick_salt` into `VaultState.idle_locked` for future quick-unlock work.
+- Full lock clears both `state.session` and `state.idle_locked`, so no quick-wrap material survives manual/import/switch full-lock paths.
+- `SessionStatus.lock_kind` is the authoritative lock discriminator and serializes as `Unlocked`, `IdleLocked`, or `FullyLocked`; `locked` is derived from it.
+- The lock transition still occurs under the existing `Mutex<VaultState>` command boundary; no separate shared mutable lock-state path was added.
 
 ## Slice D2 Files Changed
 

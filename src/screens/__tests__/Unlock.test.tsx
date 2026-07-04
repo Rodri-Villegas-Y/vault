@@ -55,6 +55,7 @@ describe("Unlock screen", () => {
   it("submits the master password and clears the error on success", async () => {
     vi.mocked(unlockVault).mockResolvedValueOnce({
       locked: false,
+      lock_kind: "Unlocked",
       setup: true,
       timeout_secs: 300,
       clipboard_clear_secs: 20,
@@ -112,6 +113,7 @@ describe("Unlock screen", () => {
   it("toggles into mnemonic recovery mode and submits the phrase", async () => {
     vi.mocked(recoverWithMnemonic).mockResolvedValueOnce({
       locked: false,
+      lock_kind: "Unlocked",
       setup: true,
       timeout_secs: 300,
       clipboard_clear_secs: 20,
