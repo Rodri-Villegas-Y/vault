@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: C5 (task 3.5 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5 / 26 total
+**Latest completed slice**: D1 (task 4.1 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1 / 26 total
 
 ## Completed Tasks
 
@@ -19,6 +19,34 @@
 - [x] 3.3 Added favorite command/frontend wiring and list/grid ItemCard modes.
 - [x] 3.4 Added Visa/Mastercard/generic card brand detection plus brand SVG assets.
 - [x] 3.5 Added per-row copy controls for card number and login password/url, plus grouped 4×4 card display when raw digits are supplied to the row.
+- [x] 4.1 Added read-only `NoteViewer` with per-line comment/executable/blank classification and copy controls only on executable lines.
+
+## Slice D1 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src/components/NoteViewer.tsx` | Added | Read-only line-segmented note renderer; classifies blank/comment/executable lines; `//` and `#` comments have no copy control; `;` and `--` lines remain copyable; executable copy passes the exact stored line to the caller. |
+| `src/components/__tests__/NoteViewer.test.tsx` | Added | Added RED anchor for `// x` with no copy button and `docker compose up -d` with copy button; covered blank spacer rows plus semicolon and SQL-dash copyable behavior. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 4.1 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice D1 progress while preserving prior Slice C4/C5 history. |
+
+## Slice D1 TDD Evidence
+
+- RED: `npm test -- src/components/__tests__/NoteViewer.test.tsx` failed because `src/components/NoteViewer.tsx` did not exist.
+- GREEN/REFACTOR: targeted NoteViewer tests passed after adding the read-only renderer, classifier, blank spacer rows, and `CopyButton` wiring for executable lines only.
+
+## Slice D1 Verification
+
+- `npm test -- src/components/__tests__/NoteViewer.test.tsx` — passed (2 tests).
+- `npm test -- src/components/__tests__/NoteViewer.test.tsx src/components/__tests__/CopyButton.test.tsx` — passed (5 tests).
+- `npm test` — passed (77 tests).
+- `npm run test:e2e` — passed (3 tests).
+- `npm run build` — passed.
+- Rust tests were not run; no Rust code was touched in Slice D1.
+
+## Slice D1 Deviations / Notes
+
+- None — implementation matches design for task 4.1. Editor read-mode integration and Editar/Guardar behavior remain task 4.2 and were intentionally not implemented.
 
 ## Slice C5 Files Changed
 
@@ -84,4 +112,4 @@
 
 ## Remaining Tasks
 
-- [ ] 4.1-6.4 later slices.
+- [ ] 4.2-6.4 later slices.

@@ -54,7 +54,7 @@ Chain strategy: pending
 
 ## Phase 4: Slice D — Note read-only view + per-line copy
 
-- [ ] 4.1 RED NoteViewer render: "renders `// x` with NO copy button and `docker compose up -d` WITH copy button". GREEN: create `src/components/NoteViewer.tsx` read-only default; blank lines render empty rows; `;` and `--` lines are copyable (Phase-2 scope). Covers req 2.1 (read-only default), 2.3 (per-line copy classification); note-viewer Read-Only Default + Per-Line Copy; clipboard-security Per-Line Note Copy. Effort L, risk low.
+- [x] 4.1 RED NoteViewer render: "renders `// x` with NO copy button and `docker compose up -d` WITH copy button". GREEN: create `src/components/NoteViewer.tsx` read-only default; blank lines render empty rows; `;` and `--` lines are copyable (Phase-2 scope). Covers req 2.1 (read-only default), 2.3 (per-line copy classification); note-viewer Read-Only Default + Per-Line Copy; clipboard-security Per-Line Note Copy. Effort L, risk low.
 - [ ] 4.2 "Editar"/"Guardar" toggle in `Editor.tsx`: default view = NoteViewer; "Editar" enters edit mode (shows Save); "Guardar" exits back to read-only. RED component `Editor renders Editar then Guardar then read-only on save`. Covers req 2.2; note-viewer Editar/Guardar Toggle + Round-trip Consistency. Effort M, risk low.
 
 ## Phase 5: Slice E — Dual-password + BIP39 removal (CRITICAL, security gate)
