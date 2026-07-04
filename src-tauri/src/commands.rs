@@ -688,6 +688,7 @@ pub fn import_vault_inner(
             created_at: item.created_at,
             updated_at: item.updated_at,
             icon_key: item.icon_key.clone(),
+            favorite: false,
             fields: item
                 .fields
                 .iter()

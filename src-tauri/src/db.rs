@@ -211,7 +211,23 @@ fn init_connection(conn: &Connection) -> Result<(), DbError> {
     // item is deleted.
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.execute_batch(SCHEMA_SQL)?;
+    ensure_favorite_column(conn)?;
     ensure_fmt_version(conn)?;
+    Ok(())
+}
+
+/// Idempotent migration: add the `favorite` column to `items` if it is missing.
+/// The column is additive, defaults to 0, and does NOT bump `FMT_VERSION`.
+fn ensure_favorite_column(conn: &Connection) -> Result<(), DbError> {
+    let has_fav: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('items') WHERE name='favorite'")?
+        .exists([])?;
+    if !has_fav {
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -446,6 +462,8 @@ pub struct ItemMeta {
     pub created_at: i64,
     pub updated_at: i64,
     pub icon_key: Option<String>,
+    /// Favorited items float to the top of their category.
+    pub favorite: bool,
 }
 
 /// Full item detail: metadata plus every field decrypted, ordered by
@@ -577,6 +595,22 @@ pub fn delete_item(conn: &Connection, id: &str) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Toggle the `favorite` flag for an item.
+///
+/// Returns [`DbError::ItemNotFound`] if `id` does not exist. The operation is
+/// idempotent (setting to the current value is a no-op but succeeds).
+pub fn set_favorite(conn: &Connection, id: &str, favorite: bool) -> Result<(), DbError> {
+    let flag = if favorite { 1 } else { 0 };
+    let affected = conn.execute(
+        "UPDATE items SET favorite = ?1 WHERE id = ?2",
+        params![flag, id],
+    )?;
+    if affected == 0 {
+        return Err(DbError::ItemNotFound { id: id.to_string() });
+    }
+    Ok(())
+}
+
 /// Decrypt the `title` field for one item. Returns an empty string if the
 /// item has no `title` row. Used by [`list_items`] and [`search_items`].
 fn decrypt_title(conn: &Connection, dek: &[u8], item_id: &str) -> Result<String, DbError> {
@@ -604,8 +638,8 @@ fn decrypt_title(conn: &Connection, dek: &[u8], item_id: &str) -> Result<String,
 pub fn list_items(conn: &Connection, dek: &[u8], category: &str) -> Result<Vec<ItemMeta>, DbError> {
     validate_category(category)?;
     let mut stmt = conn.prepare(
-        "SELECT id, category, created_at, updated_at, icon_key \
-         FROM items WHERE category = ?1 ORDER BY created_at",
+        "SELECT id, category, created_at, updated_at, icon_key, favorite \
+         FROM items WHERE category = ?1 ORDER BY favorite DESC, updated_at DESC",
     )?;
     let rows = stmt.query_map(params![category], |row| {
         Ok((
@@ -614,11 +648,12 @@ pub fn list_items(conn: &Connection, dek: &[u8], category: &str) -> Result<Vec<I
             row.get::<_, i64>(2)?,
             row.get::<_, i64>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)? != 0,
         ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (id, cat, created, updated, icon) = row?;
+        let (id, cat, created, updated, icon, favorite) = row?;
         let title = decrypt_title(conn, dek, &id)?;
         items.push(ItemMeta {
             id,
@@ -627,6 +662,7 @@ pub fn list_items(conn: &Connection, dek: &[u8], category: &str) -> Result<Vec<I
             created_at: created,
             updated_at: updated,
             icon_key: icon,
+            favorite,
         });
     }
     Ok(items)
@@ -723,6 +759,7 @@ pub struct RawItem {
     pub created_at: i64,
     pub updated_at: i64,
     pub icon_key: Option<String>,
+    pub favorite: bool,
     pub fields: Vec<RawField>,
 }
 
@@ -731,7 +768,7 @@ pub struct RawItem {
 /// Decrypts nothing — no DEK is taken.
 pub fn list_all_items_raw(conn: &Connection) -> Result<Vec<RawItem>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, category, created_at, updated_at, icon_key \
+        "SELECT id, category, created_at, updated_at, icon_key, favorite \
          FROM items ORDER BY created_at, id",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -741,11 +778,12 @@ pub fn list_all_items_raw(conn: &Connection) -> Result<Vec<RawItem>, DbError> {
             row.get::<_, i64>(2)?,
             row.get::<_, i64>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)? != 0,
         ))
     })?;
     let mut out = Vec::new();
     for r in rows {
-        let (id, category, created_at, updated_at, icon_key) = r?;
+        let (id, category, created_at, updated_at, icon_key, favorite) = r?;
         // Load this item's raw field rows ordered by field_order.
         let mut fstmt = conn.prepare(
             "SELECT name, ciphertext, field_order \
@@ -766,6 +804,7 @@ pub fn list_all_items_raw(conn: &Connection) -> Result<Vec<RawItem>, DbError> {
             created_at,
             updated_at,
             icon_key,
+            favorite,
             fields,
         });
     }
@@ -784,15 +823,17 @@ pub fn list_all_items_raw(conn: &Connection) -> Result<Vec<RawItem>, DbError> {
 pub fn import_item_raw(conn: &Connection, item: &RawItem) -> Result<(), DbError> {
     validate_category(&item.category)?;
     let tx = conn.unchecked_transaction()?;
+    let favorite_flag = if item.favorite { 1 } else { 0 };
     let affected = tx.execute(
-        "INSERT INTO items (id, category, created_at, updated_at, icon_key) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO items (id, category, created_at, updated_at, icon_key, favorite) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             item.id,
             item.category,
             item.created_at,
             item.updated_at,
             item.icon_key,
+            favorite_flag,
         ],
     )?;
     if affected == 0 {
@@ -1199,6 +1240,115 @@ mod tests {
         let read = read_vault_meta(&conn).unwrap();
         assert_eq!(read.session_timeout_sec, 120);
         assert_eq!(read.clipboard_clear_sec, meta.clipboard_clear_sec);
+    }
+
+    // --- Favorite column + sort (task 3.1) ---
+
+    #[test]
+    fn list_items_orders_favorite_desc() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id_a = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "A".to_string())],
+            None,
+        )
+        .unwrap();
+        let _id_b = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "B".to_string())],
+            None,
+        )
+        .unwrap();
+        let id_c = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "C".to_string())],
+            None,
+        )
+        .unwrap();
+
+        // Toggle favorite for A and C; leave B non-favorite.
+        set_favorite(&conn, &id_a, true).unwrap();
+        set_favorite(&conn, &id_c, true).unwrap();
+
+        let items = list_items(&conn, &dek, CATEGORY_LOGIN).unwrap();
+        assert_eq!(items.len(), 3);
+        // Favorites float to the top (desc), then non-favorites.
+        assert!(items[0].favorite);
+        assert!(items[1].favorite);
+        assert!(!items[2].favorite);
+        let favorites: Vec<&str> = items
+            .iter()
+            .filter(|i| i.favorite)
+            .map(|i| i.title.as_str())
+            .collect();
+        assert_eq!(favorites.len(), 2);
+        let non_favorite = items.iter().find(|i| !i.favorite).unwrap();
+        assert_eq!(non_favorite.title, "B");
+    }
+
+    #[test]
+    fn set_favorite_idempotent_and_reorders() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_CARD,
+            &[("title".to_string(), "Card".to_string())],
+            None,
+        )
+        .unwrap();
+
+        assert!(!list_items(&conn, &dek, CATEGORY_CARD).unwrap()[0].favorite);
+        set_favorite(&conn, &id, true).unwrap();
+        assert!(list_items(&conn, &dek, CATEGORY_CARD).unwrap()[0].favorite);
+        set_favorite(&conn, &id, true).unwrap();
+        assert!(list_items(&conn, &dek, CATEGORY_CARD).unwrap()[0].favorite);
+        set_favorite(&conn, &id, false).unwrap();
+        assert!(!list_items(&conn, &dek, CATEGORY_CARD).unwrap()[0].favorite);
+    }
+
+    #[test]
+    fn set_favorite_unknown_id_errors() {
+        let conn = open_in_memory().unwrap();
+        let err = set_favorite(&conn, "nope", true).unwrap_err();
+        assert!(matches!(err, DbError::ItemNotFound { .. }));
+    }
+
+    #[test]
+    fn list_all_items_raw_and_import_item_raw_carry_favorite() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Raw".to_string()),
+                ("password".to_string(), "s3cret".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        set_favorite(&conn, &id, true).unwrap();
+
+        let raw = list_all_items_raw(&conn).unwrap();
+        assert_eq!(raw.len(), 1);
+        assert!(raw[0].favorite);
+
+        // Import into a fresh connection should preserve the favorite flag.
+        let conn2 = open_in_memory().unwrap();
+        import_item_raw(&conn2, &raw[0]).unwrap();
+        let imported = list_all_items_raw(&conn2).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].favorite);
     }
 
     // --- Per-field CRUD (task 2.3) ---
