@@ -559,20 +559,20 @@ pub fn export_vault_inner(
     let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
     let raw_items = db::list_all_items_raw(conn)?;
 
-    // Build the Borsh payload with the same salts/wraps persisted in
-    // vault_meta, so the imported vault unlocks with the same master password
-    // AND recovers with the same BIP39 phrase.
-    let payload = format::VaultPayload {
+    // Build the Borsh V1 payload. The legacy mnemonic wrap field is retained in
+    // the struct for compatibility, but new exports write it empty.
+    let payload = format::VaultPayloadV1 {
         db_id: meta.db_id.clone(),
         created_at: meta.created_at,
         items: raw_items
             .iter()
-            .map(|it| format::ItemDto {
+            .map(|it| format::ItemDtoV1 {
                 id: it.id.clone(),
                 category: it.category.clone(),
                 created_at: it.created_at,
                 updated_at: it.updated_at,
                 icon_key: it.icon_key.clone(),
+                favorite: it.favorite,
                 fields: it
                     .fields
                     .iter()
@@ -588,8 +588,8 @@ pub fn export_vault_inner(
         argon2_t: meta.argon2_t,
         argon2_p: meta.argon2_p,
         pw_wrap: meta.pw_wrap.clone(),
-        mnem_wrap: meta.mnem_wrap.clone(),
-        mnemonic_ack: meta.mnemonic_ack,
+        mnem_wrap: vec![],
+        mnemonic_ack: false,
         session_timeout_sec: meta.session_timeout_sec,
         clipboard_clear_sec: meta.clipboard_clear_sec,
     };
@@ -632,7 +632,7 @@ pub fn import_vault_inner(
     // `import_vault_from_bytes` for the payload). Header parsing is cheap and
     // decoupling keeps the format layer free of any state-shaped surface.
     let parsed = format::decode(&bytes)?;
-    let payload = format::import_vault_from_bytes(&bytes, &master_password)?;
+    let payload = format::import_vault_from_bytes(&bytes, &master_password)?.into_v1_compatible();
 
     // We are about to overwrite/rename `active.db` — release any held SQLite
     // handle first so Windows does not refuse the rename with a sharing
@@ -673,8 +673,8 @@ pub fn import_vault_inner(
         argon2_t: payload.argon2_t,
         argon2_p: payload.argon2_p,
         pw_wrap: payload.pw_wrap.clone(),
-        mnem_wrap: payload.mnem_wrap.clone(),
-        mnemonic_ack: payload.mnemonic_ack,
+        mnem_wrap: vec![],
+        mnemonic_ack: false,
         created_at: payload.created_at,
         fmt_version: db::FMT_VERSION,
         session_timeout_sec: payload.session_timeout_sec,
@@ -688,7 +688,7 @@ pub fn import_vault_inner(
             created_at: item.created_at,
             updated_at: item.updated_at,
             icon_key: item.icon_key.clone(),
-            favorite: false,
+            favorite: item.favorite,
             fields: item
                 .fields
                 .iter()

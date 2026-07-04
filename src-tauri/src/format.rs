@@ -13,15 +13,15 @@
 //! 18      32     pw_salt
 //! 50      32     mnem_salt
 //! 82      12     nonce                 (exporter draws a fresh nonce per file)
-//! 94      N      ciphertext+tag        (ChaCha20-Poly1305 of Borsh(VaultPayload))
+//! 94      N      ciphertext+tag        (ChaCha20-Poly1305 of Borsh(VaultPayloadVersioned))
 //! ```
 //!
 //! The envelope is self-contained: it carries its own Argon2id salt so the
 //! file is decryptable on a fresh machine with ONLY the master password that
 //! exported it (no in-app DEK required) — same trust model as a Bitwarden
-//! `.json` export. The inner payload wraps the original DEK twice (pw + BIP39),
-//! so the imported vault is unlockable with the master password AND recoverable
-//! with the original mnemonic, byte-for-byte equivalent to the source vault.
+//! `.json` export. The inner payload carries the password wrap and keeps legacy
+//! mnemonic fields only for import compatibility; new V1 exports write an empty
+//! `mnem_wrap`.
 //!
 //! ### Crypto model
 //!
@@ -232,9 +232,10 @@ pub struct FieldDto {
     pub field_order: i32,
 }
 
-/// One item in the payload. Plaintext metadata plus sealed per-field blobs.
+/// One legacy item in the flat V0 payload. Plaintext metadata plus sealed
+/// per-field blobs.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct ItemDto {
+pub struct ItemDtoV0 {
     pub id: String,
     pub category: String,
     pub created_at: i64,
@@ -244,7 +245,19 @@ pub struct ItemDto {
     pub fields: Vec<FieldDto>,
 }
 
-/// The full payload of a `.vault` envelope.
+/// One current item in the V1 payload, including the additive favorite flag.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ItemDtoV1 {
+    pub id: String,
+    pub category: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub icon_key: Option<String>,
+    pub favorite: bool,
+    pub fields: Vec<FieldDto>,
+}
+
+/// The legacy flat payload of a `.vault` envelope.
 ///
 /// Carries everything the importer needs to reconstruct a fully usable
 /// `active.db`: the item/field rows (with raw ciphertext), the source vault's
@@ -259,10 +272,10 @@ pub struct ItemDto {
 /// `mnem_salt` it has no DEK and no recovery path. The fields below extend the
 /// prompt schema with exactly what `vault_meta` needs at import time.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct VaultPayload {
+pub struct VaultPayloadV0 {
     pub db_id: String,
     pub created_at: i64,
-    pub items: Vec<ItemDto>,
+    pub items: Vec<ItemDtoV0>,
     pub argon2_m: u32,
     pub argon2_t: u32,
     pub argon2_p: u32,
@@ -281,11 +294,101 @@ pub struct VaultPayload {
     pub clipboard_clear_sec: u32,
 }
 
+impl VaultPayloadV0 {
+    pub fn into_v1_items(self) -> Vec<ItemDtoV1> {
+        self.items
+            .into_iter()
+            .map(|item| ItemDtoV1 {
+                id: item.id,
+                category: item.category,
+                created_at: item.created_at,
+                updated_at: item.updated_at,
+                icon_key: item.icon_key,
+                favorite: false,
+                fields: item.fields,
+            })
+            .collect()
+    }
+}
+
+/// The current payload of a `.vault` envelope.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct VaultPayloadV1 {
+    pub db_id: String,
+    pub created_at: i64,
+    pub items: Vec<ItemDtoV1>,
+    pub argon2_m: u32,
+    pub argon2_t: u32,
+    pub argon2_p: u32,
+    pub pw_wrap: Vec<u8>,
+    pub mnem_wrap: Vec<u8>,
+    pub mnemonic_ack: bool,
+    pub session_timeout_sec: u32,
+    pub clipboard_clear_sec: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum VaultPayloadVersioned {
+    V0(VaultPayloadV0),
+    V1(VaultPayloadV1),
+}
+
+impl VaultPayloadVersioned {
+    pub fn into_v1_compatible(self) -> VaultPayloadV1 {
+        match self {
+            Self::V1(mut payload) => {
+                payload.mnem_wrap = vec![];
+                payload
+            }
+            Self::V0(payload) => {
+                let VaultPayloadV0 {
+                    db_id,
+                    created_at,
+                    items,
+                    argon2_m,
+                    argon2_t,
+                    argon2_p,
+                    pw_wrap,
+                    mnem_wrap: _,
+                    mnemonic_ack: _,
+                    session_timeout_sec,
+                    clipboard_clear_sec,
+                } = payload;
+                let items = items
+                    .into_iter()
+                    .map(|item| ItemDtoV1 {
+                        id: item.id,
+                        category: item.category,
+                        created_at: item.created_at,
+                        updated_at: item.updated_at,
+                        icon_key: item.icon_key,
+                        favorite: false,
+                        fields: item.fields,
+                    })
+                    .collect();
+                VaultPayloadV1 {
+                    db_id,
+                    created_at,
+                    items,
+                    argon2_m,
+                    argon2_t,
+                    argon2_p,
+                    pw_wrap,
+                    mnem_wrap: vec![],
+                    mnemonic_ack: false,
+                    session_timeout_sec,
+                    clipboard_clear_sec,
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Export + import crypto  (tasks 4.3 + 4.4)
 // ---------------------------------------------------------------------------
 
-/// Encrypt a [`VaultPayload`] into `.vault` bytes.
+/// Encrypt a [`VaultPayloadV1`] into `.vault` bytes.
 ///
 /// `master_password` is the live master password that exported the vault; it
 /// is Argon2id-derived against `pw_salt` (which is also written into the file
@@ -299,11 +402,14 @@ pub fn export_vault_to_bytes(
     pw_salt: &[u8; crypto::ARGON2_SALT_LEN],
     mnem_salt: &[u8; crypto::ARGON2_SALT_LEN],
     argon2_params: &crypto::Argon2Params,
-    payload: &VaultPayload,
+    payload: &VaultPayloadV1,
 ) -> Result<Vec<u8>, FormatError> {
     let kek = crypto::derive_key(master_password.as_bytes(), pw_salt, argon2_params)?;
+    let mut payload = payload.clone();
+    payload.mnem_wrap = vec![];
+    let versioned = VaultPayloadVersioned::V1(payload);
     let payload_bytes =
-        borsh::to_vec(payload).map_err(|e| FormatError::PayloadDecode(e.to_string()))?;
+        borsh::to_vec(&versioned).map_err(|e| FormatError::PayloadDecode(e.to_string()))?;
 
     // `crypto::seal` returns `nonce || ct || tag` and draws a fresh 12-byte
     // nonce from OsRng on every call. We split that blob so the header carries
@@ -328,7 +434,7 @@ pub fn export_vault_to_bytes(
     ))
 }
 
-/// Decrypt `.vault` bytes into a [`VaultPayload`] using the supplied master
+/// Decrypt `.vault` bytes into a [`VaultPayloadVersioned`] using the supplied master
 /// password.
 ///
 /// Steps (per task 4.4):
@@ -340,7 +446,8 @@ pub fn export_vault_to_bytes(
 ///    (AAD = `b"vault::file"`). Wrong master password →
 ///    [`crypto::CryptoError::DecryptFailed`] surfaced as
 ///    [`FormatError::Crypto`].
-/// 4. Borsh-deserialize the plaintext into [`VaultPayload`].
+/// 4. Borsh-deserialize the plaintext into [`VaultPayloadVersioned`], falling
+///    back to legacy [`VaultPayloadV0`] bytes when there is no enum tag.
 ///
 /// This function is pure I/O — no state, no DB writes. The command layer
 /// (Unit 4 task 4.5) orchestrates the demote-then-write-active sequence from
@@ -348,7 +455,7 @@ pub fn export_vault_to_bytes(
 pub fn import_vault_from_bytes(
     bytes: &[u8],
     master_password: &str,
-) -> Result<VaultPayload, FormatError> {
+) -> Result<VaultPayloadVersioned, FormatError> {
     let parsed = decode(bytes)?;
     let params = crypto::Argon2Params {
         m_cost: parsed.argon2_m,
@@ -364,9 +471,9 @@ pub fn import_vault_from_bytes(
     blob.extend_from_slice(&parsed.ct_with_tag);
 
     let payload_bytes = crypto::open(kek.as_slice(), &blob, VAULT_FILE_AAD)?;
-    let payload = VaultPayload::try_from_slice(&payload_bytes)
-        .map_err(|e| FormatError::PayloadDecode(e.to_string()))?;
-    Ok(payload)
+    VaultPayloadVersioned::try_from_slice(&payload_bytes)
+        .or_else(|_| VaultPayloadV0::try_from_slice(&payload_bytes).map(VaultPayloadVersioned::V0))
+        .map_err(|e| FormatError::PayloadDecode(e.to_string()))
 }
 
 // ===========================================================================
@@ -391,16 +498,17 @@ mod tests {
         ([0x11u8; 32], [0x22u8; 32])
     }
 
-    fn sample_payload() -> VaultPayload {
-        VaultPayload {
+    fn sample_payload() -> VaultPayloadV1 {
+        VaultPayloadV1 {
             db_id: "db-abcdef".to_string(),
             created_at: 1_700_000_000,
-            items: vec![ItemDto {
+            items: vec![ItemDtoV1 {
                 id: "11111111-2222-4333-8444-555555555555".to_string(),
                 category: "login".to_string(),
                 created_at: 1_700_000_001,
                 updated_at: 1_700_000_002,
                 icon_key: Some("github.com".to_string()),
+                favorite: true,
                 fields: vec![
                     FieldDto {
                         field_name: "title".to_string(),
@@ -538,7 +646,14 @@ mod tests {
         )
         .unwrap();
         let recovered = import_vault_from_bytes(&bytes, "correct horse battery staple").unwrap();
-        assert_eq!(recovered, payload);
+        match recovered {
+            VaultPayloadVersioned::V1(recovered) => {
+                let mut expected = payload;
+                expected.mnem_wrap = vec![];
+                assert_eq!(recovered, expected);
+            }
+            VaultPayloadVersioned::V0(_) => panic!("new export must import as V1"),
+        }
     }
 
     #[test]
@@ -634,7 +749,7 @@ mod tests {
     fn payload_borsh_round_trip() {
         let payload = sample_payload();
         let bytes = borsh::to_vec(&payload).unwrap();
-        let recovered = VaultPayload::try_from_slice(&bytes).unwrap();
+        let recovered = VaultPayloadV1::try_from_slice(&bytes).unwrap();
         assert_eq!(recovered, payload);
     }
 
@@ -642,15 +757,16 @@ mod tests {
     fn payload_includes_item_with_option_icon_key() {
         // An item with icon_key = None must round-trip too (covers the
         // Option<String> Borsh encoding path).
-        let payload = VaultPayload {
+        let payload = VaultPayloadV1 {
             db_id: "db-x".to_string(),
             created_at: 1,
-            items: vec![ItemDto {
+            items: vec![ItemDtoV1 {
                 id: "id-x".to_string(),
                 category: "note".to_string(),
                 created_at: 2,
                 updated_at: 3,
                 icon_key: None,
+                favorite: false,
                 fields: vec![],
             }],
             argon2_m: 1,
@@ -663,10 +779,67 @@ mod tests {
             clipboard_clear_sec: 15,
         };
         let bytes = borsh::to_vec(&payload).unwrap();
-        let recovered = VaultPayload::try_from_slice(&bytes).unwrap();
+        let recovered = VaultPayloadV1::try_from_slice(&bytes).unwrap();
         assert_eq!(recovered.items.len(), 1);
         assert!(recovered.items[0].icon_key.is_none());
         assert!(recovered.items[0].fields.is_empty());
         assert_eq!(recovered, payload);
+    }
+
+    #[test]
+    fn import_legacy_payload_defaults_favorite_false_and_ignores_mnem_wrap() {
+        let (pw_salt, mnem_salt) = fixed_salts();
+        let params = fast_params();
+        let legacy = VaultPayloadV0 {
+            db_id: "legacy-db".to_string(),
+            created_at: 42,
+            items: vec![ItemDtoV0 {
+                id: "legacy-item".to_string(),
+                category: "login".to_string(),
+                created_at: 43,
+                updated_at: 44,
+                icon_key: None,
+                fields: vec![],
+            }],
+            argon2_m: params.m_cost,
+            argon2_t: params.t_cost,
+            argon2_p: params.p_cost,
+            pw_wrap: vec![0xaau8; 60],
+            mnem_wrap: vec![0xbbu8; 60],
+            mnemonic_ack: true,
+            session_timeout_sec: 300,
+            clipboard_clear_sec: 30,
+        };
+        let payload_bytes = borsh::to_vec(&legacy).unwrap();
+        let kek = crypto::derive_key(b"correct horse battery staple", &pw_salt, &params).unwrap();
+        let blob = crypto::seal(kek.as_slice(), &payload_bytes, VAULT_FILE_AAD).unwrap();
+        let (nonce_bytes, ct_with_tag) = blob.split_at(crypto::NONCE_LEN);
+        let mut nonce = [0u8; crypto::NONCE_LEN];
+        nonce.copy_from_slice(nonce_bytes);
+        let bytes = encode(
+            SUPPORTED_VERSION,
+            params.m_cost,
+            params.t_cost,
+            params.p_cost,
+            &pw_salt,
+            &mnem_salt,
+            &nonce,
+            ct_with_tag,
+        );
+
+        let recovered = import_vault_from_bytes(&bytes, "correct horse battery staple").unwrap();
+
+        match recovered {
+            VaultPayloadVersioned::V0(payload) => {
+                assert_eq!(payload.mnem_wrap, vec![0xbbu8; 60]);
+                let compatible = VaultPayloadVersioned::V0(payload).into_v1_compatible();
+                assert!(compatible.mnem_wrap.is_empty());
+                assert!(!compatible.mnemonic_ack);
+                assert!(!compatible.items[0].favorite);
+            }
+            VaultPayloadVersioned::V1(_) => {
+                panic!("legacy payload must import through V0 fallback")
+            }
+        }
     }
 }
