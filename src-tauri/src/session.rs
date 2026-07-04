@@ -377,6 +377,38 @@ mod tests {
     }
 
     #[test]
+    fn full_lock_zeroizes_quick_wrap() {
+        let mut state = VaultState::new(
+            std::env::temp_dir().join("vault-session-full-zeroizes-quick-wrap"),
+            Arc::new(TestClipboard),
+        );
+        let mut session = AppSession::new(Zeroizing::new([7; 32]), 1);
+        session.quick_wrap = Some(Zeroizing::new(vec![1, 2, 3, 4]));
+        session.quick_salt = [9; 32];
+        state.session = Some(session);
+        state.idle_locked = Some(IdleLockedState {
+            quick_wrap: Zeroizing::new(vec![5, 6, 7, 8]),
+            quick_salt: [8; 32],
+        });
+        state.failure.consecutive_failures = 3;
+        state.quick_failure.consecutive_failures = 2;
+
+        lock_session(&mut state, LockSessionKind::Full).unwrap();
+
+        assert!(
+            state.session.is_none(),
+            "full lock must drop active DEK state"
+        );
+        assert!(
+            state.idle_locked.is_none(),
+            "full lock must drop retained quick-wrap state"
+        );
+        assert_eq!(state.failure.consecutive_failures, 0);
+        assert_eq!(state.quick_failure.consecutive_failures, 0);
+        assert_eq!(state.lock_kind(), LockKind::FullyLocked);
+    }
+
+    #[test]
     fn lock_kind_serializes_pascal_case() {
         assert_eq!(
             serde_json::to_string(&LockKind::IdleLocked).unwrap(),
@@ -410,6 +442,8 @@ pub struct VaultState {
     pub config: SessionConfig,
     /// Rate-limit counter for unlock attempts.
     pub failure: FailureState,
+    /// Rate-limit counter for future quick-PIN unlock attempts.
+    pub quick_failure: FailureState,
     /// Clipboard backend (real `arboard` in production; mockable in tests).
     pub clipboard: Arc<dyn ClipboardBackend>,
 }
@@ -425,6 +459,7 @@ impl VaultState {
             vault_dir,
             config: SessionConfig::default(),
             failure: FailureState::default(),
+            quick_failure: FailureState::default(),
             clipboard,
         }
     }
@@ -535,6 +570,7 @@ pub fn lock_session(state: &mut VaultState, kind: LockSessionKind) -> Result<boo
     state.failure.reset();
     if matches!(kind, LockSessionKind::Full) {
         state.idle_locked = None;
+        state.quick_failure.reset();
     }
     match removed {
         None => Ok(false),

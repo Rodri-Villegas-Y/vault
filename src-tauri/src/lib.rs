@@ -19,7 +19,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 pub mod bip39;
 pub mod clipboard;
@@ -34,7 +34,7 @@ use commands::{
     BackupInfo, CopyOutcome, IdlingPayload, ItemDetailDto, ItemSummary, SessionStatus, SetupResult,
 };
 use crypto::PasswordGenOptions;
-use session::{IdleActionResult, VaultError, VaultState, IDLE_TICK_SECS};
+use session::{IdleActionResult, LockSessionKind, VaultError, VaultState, IDLE_TICK_SECS};
 
 use std::collections::HashMap;
 
@@ -314,6 +314,67 @@ fn spawn_idle_watcher(app: AppHandle) {
     });
 }
 
+/// Full-lock managed state for OS/window shutdown paths under the same
+/// `Mutex<VaultState>` boundary as commands, avoiding torn lock transitions.
+fn full_lock_on_shutdown(state: &Mutex<VaultState>) -> Result<bool, VaultError> {
+    let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+    session::lock_session(&mut s, LockSessionKind::Full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::{ClipboardBackend, ClipboardError};
+    use crate::session::{AppSession, IdleLockedState, LockKind};
+    use zeroize::Zeroizing;
+
+    #[derive(Default)]
+    struct TestClipboard;
+
+    impl ClipboardBackend for TestClipboard {
+        fn set_text(&self, _text: &str) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+
+        fn get_text(&self) -> Result<String, ClipboardError> {
+            Ok(String::new())
+        }
+
+        fn clear(&self) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn window_close_triggers_full_lock() {
+        let state = Mutex::new(VaultState::new(
+            std::env::temp_dir().join("vault-window-close-full-lock"),
+            Arc::new(TestClipboard),
+        ));
+        {
+            let mut s = state.lock().unwrap();
+            let mut session = AppSession::new(Zeroizing::new([7; 32]), 1);
+            session.quick_wrap = Some(Zeroizing::new(vec![1, 2, 3, 4]));
+            s.session = Some(session);
+            s.idle_locked = Some(IdleLockedState {
+                quick_wrap: Zeroizing::new(vec![5, 6, 7, 8]),
+                quick_salt: [8; 32],
+            });
+            s.failure.consecutive_failures = 3;
+            s.quick_failure.consecutive_failures = 2;
+        }
+
+        full_lock_on_shutdown(&state).unwrap();
+
+        let s = state.lock().unwrap();
+        assert!(s.session.is_none());
+        assert!(s.idle_locked.is_none());
+        assert_eq!(s.failure.consecutive_failures, 0);
+        assert_eq!(s.quick_failure.consecutive_failures, 0);
+        assert_eq!(s.lock_kind(), LockKind::FullyLocked);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -332,6 +393,14 @@ pub fn run() {
             app.manage(Mutex::new(VaultState::new(dir, clipboard)));
             spawn_idle_watcher(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::CloseRequested { .. }) {
+                let app = window.app_handle();
+                let state = app.state::<Mutex<VaultState>>();
+                let _ = full_lock_on_shutdown(&state);
+                let _ = app.emit(EVENT_LOCKED, ());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             setup_vault,
@@ -354,6 +423,13 @@ pub fn run() {
             switch_to_backup,
             list_backups,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+                let state = app.state::<Mutex<VaultState>>();
+                let _ = full_lock_on_shutdown(&state);
+                let _ = app.emit(EVENT_LOCKED, ());
+            }
+        });
 }

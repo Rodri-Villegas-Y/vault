@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: E1 (task 5.1 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1 / 26 total
+**Latest completed slice**: E2 (task 5.2 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2 / 26 total
 
 ## Completed Tasks
 
@@ -22,6 +22,42 @@
 - [x] 4.1 Added read-only `NoteViewer` with per-line comment/executable/blank classification and copy controls only on executable lines.
 - [x] 4.2 Integrated `NoteViewer` into `Editor.tsx` for existing notes, with `Editar`→editable fields and `Guardar`→persist then return to read-only.
 - [x] 5.1 Added the first lock-state machine substrate: `LockKind`, `SessionStatus.lock_kind`, `LockSessionKind`, `IdleLockedState`, quick-wrap shape on `AppSession`, and a single `lock_session(state, kind)` path where idle locks retain quick-wrap and full locks drop it.
+- [x] 5.2 Added security-critical full-lock shutdown handling: full lock now resets `quick_failure`, and Tauri window close/exit paths call the full-lock transition under the managed `Mutex<VaultState>`.
+
+## Slice E2 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/session.rs` | Modified | Added `VaultState.quick_failure` substrate and made `lock_session(state, LockSessionKind::Full)` reset it alongside the existing master failure counter while dropping active and idle quick material. Added RED/GREEN coverage for full-lock quick-wrap removal and counter resets. |
+| `src-tauri/src/lib.rs` | Modified | Added a shared shutdown full-lock helper that locks the existing `Mutex<VaultState>` safely; wired `.on_window_event` `CloseRequested` and `.run` `RunEvent::ExitRequested` to call full lock and emit `vault://locked`. Added RED/GREEN coverage for the window-close full-lock transition helper. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 5.2 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice E2 progress while preserving prior Slice E1/D/C history. |
+
+## Slice E2 TDD Evidence
+
+- RED: `cargo test --manifest-path src-tauri/Cargo.toml session::tests::full_lock_zeroizes_quick_wrap` failed because `VaultState.quick_failure` did not exist.
+- RED: `cargo test --manifest-path src-tauri/Cargo.toml window_close_triggers_full_lock` failed because `VaultState.quick_failure` and the shutdown full-lock helper did not exist.
+- GREEN/REFACTOR: targeted tests passed after adding `quick_failure`, resetting it only on full lock, and routing shutdown paths through the existing managed-state mutex.
+
+## Slice E2 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml session::tests::full_lock_zeroizes_quick_wrap` — RED failed as expected, then passed after implementation.
+- `cargo test --manifest-path src-tauri/Cargo.toml window_close_triggers_full_lock` — RED failed as expected, then passed after implementation.
+- `cargo test --manifest-path src-tauri/Cargo.toml session::tests` — passed (4 tests).
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed after formatting.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (97 lib tests, 25 integration tests, doc-tests passed).
+- Frontend/e2e/build were not run because Slice E2 changed only Rust backend shutdown/session-lock code plus OpenSpec progress artifacts.
+
+## Slice E2 Deviations / Notes
+
+- None — implementation matches task 5.2 only. It deliberately does not implement `derive_quick_kek`, `unlock_quick`, quick-PIN rate limiting beyond adding/resetting the substrate counter, idle-lock settings persistence, dual wraps, BIP39 removal, or Slice F shortcuts.
+
+## Slice E2 Security Invariants
+
+- Full lock clears `state.session` and `state.idle_locked`, so neither the active DEK session nor retained idle quick material survives manual, window-close, or process-exit full-lock paths.
+- Full lock resets both `state.failure` and `state.quick_failure`; idle lock does not reset quick-PIN failure state.
+- Window close and process exit acquire the same managed `Mutex<VaultState>` before calling `lock_session(..., Full)`, preserving the existing race-free state transition model.
+- Shutdown full lock is idempotent: repeated close/exit events leave the state fully locked with counters reset and no quick material retained.
 
 ## Slice E1 Files Changed
 
