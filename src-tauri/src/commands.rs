@@ -120,6 +120,15 @@ fn validate_master_pw(pw: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+fn validate_quick_pin(pin: &str) -> Result<(), VaultError> {
+    if !(4..=6).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VaultError::InvalidConfig(
+            "quick PIN must be 4-6 ASCII digits".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `setup_vault` at production default Argon2id parameters.
 pub fn setup_vault_inner(
     state: &mut VaultState,
@@ -262,6 +271,44 @@ pub fn unlock_vault_inner(
         }
         Err(_) => {
             let delay = state.failure.record_failure();
+            Err(VaultError::RateLimited { delay_ms: delay })
+        }
+    }
+}
+
+/// Resume an idle-locked session with the in-memory quick-wrap. This never
+/// touches the persisted password wrap; after a full lock there is no retained
+/// quick material and the command is rejected.
+pub fn unlock_quick_inner(state: &mut VaultState, pin: &str) -> Result<SessionStatus, VaultError> {
+    if state.idle_locked.is_none() {
+        return Err(VaultError::Locked);
+    }
+    validate_quick_pin(pin)?;
+
+    let (quick_wrap, quick_salt) = {
+        let idle = state.idle_locked.as_ref().expect("checked idle_locked");
+        (idle.quick_wrap.clone(), idle.quick_salt)
+    };
+    let quick_kek = crypto::derive_quick_kek(pin.as_bytes(), &quick_salt)?;
+    match crypto::unwrap_dek(quick_wrap.as_slice(), quick_kek.as_slice()) {
+        Ok(dek) => {
+            let refreshed_wrap = crypto::wrap_dek(dek.as_slice(), quick_kek.as_slice())?;
+            let mut session = AppSession::new(dek, now_unix_secs());
+            session.quick_wrap = Some(refreshed_wrap.into());
+            session.quick_salt = quick_salt;
+            state.session = Some(session);
+            state.idle_locked = None;
+            state.quick_failure.reset();
+            Ok(SessionStatus {
+                locked: false,
+                lock_kind: LockKind::Unlocked,
+                setup: true,
+                timeout_secs: state.config.timeout_sec,
+                clipboard_clear_secs: state.config.clipboard_clear_sec,
+            })
+        }
+        Err(_) => {
+            let delay = state.quick_failure.record_failure();
             Err(VaultError::RateLimited { delay_ms: delay })
         }
     }

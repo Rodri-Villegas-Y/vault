@@ -95,6 +95,22 @@ fn unlock_vault(
 }
 
 #[tauri::command]
+fn unlock_quick(pin: String, state: State<'_, Mutex<VaultState>>) -> Result<SessionStatus, String> {
+    let delay_ms = {
+        let mut s = lock_state(&state);
+        match commands::unlock_quick_inner(&mut s, &pin) {
+            Ok(st) => return Ok(st),
+            Err(VaultError::RateLimited { delay_ms }) => delay_ms,
+            Err(e) => return Err(to_err(e)),
+        }
+    };
+    if delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+    Err(to_err(VaultError::RateLimited { delay_ms }))
+}
+
+#[tauri::command]
 fn recover_with_mnemonic(
     mnemonic: Vec<String>,
     state: State<'_, Mutex<VaultState>>,
@@ -405,6 +421,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             setup_vault,
             unlock_vault,
+            unlock_quick,
             recover_with_mnemonic,
             lock_vault,
             session_status,

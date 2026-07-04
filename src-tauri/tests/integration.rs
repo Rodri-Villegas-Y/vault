@@ -15,11 +15,16 @@ use vault_lib::commands::{
     copy_field_inner, create_item_inner, delete_item_inner, export_vault_inner, get_item_inner,
     idle_tick_inner, import_vault_inner, list_backups_inner, list_items_inner, lock_vault_inner,
     recover_with_mnemonic_inner, search_items_inner, session_status_inner, set_favorite_inner,
-    set_session_config_inner, setup_vault_with_params, switch_to_backup_inner, unlock_vault_inner,
-    update_item_inner, IdlingPayload,
+    set_session_config_inner, setup_vault_with_params, switch_to_backup_inner, unlock_quick_inner,
+    unlock_vault_inner, update_item_inner, IdlingPayload,
 };
-use vault_lib::crypto::{generate_password, Argon2Params, PasswordGenOptions};
-use vault_lib::session::{now_unix_secs, FailureState, IdleActionResult, VaultError, VaultState};
+use vault_lib::crypto::{
+    derive_quick_kek, generate_password, wrap_dek, Argon2Params, PasswordGenOptions,
+};
+use vault_lib::session::{
+    lock_session, now_unix_secs, FailureState, IdleActionResult, LockKind, LockSessionKind,
+    VaultError, VaultState,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -116,6 +121,21 @@ fn make_state(dir: &Path) -> (VaultState, Arc<MockClipboard>) {
 
 /// A reliable master password used across tests (>=12 chars, per spec).
 const MASTER: &str = "correct horse battery staple";
+const QUICK_PIN: &str = "1234";
+
+fn install_quick_wrap(state: &mut VaultState, pin: &str) {
+    let session = state
+        .session
+        .as_mut()
+        .expect("test session must be unlocked");
+    session.quick_salt = [42; 32];
+    let quick_kek = derive_quick_kek(pin.as_bytes(), &session.quick_salt).unwrap();
+    session.quick_wrap = Some(
+        wrap_dek(session.dek.as_slice(), quick_kek.as_slice())
+            .unwrap()
+            .into(),
+    );
+}
 
 // ---------------------------------------------------------------------------
 // Setup + unlock round trip
@@ -222,6 +242,77 @@ fn unlock_wrong_password_is_rate_limited_and_backoff_grows() {
         VaultError::RateLimited { delay_ms } => assert_eq!(delay_ms, FailureState::BASE_DELAY_MS),
         other => panic!("expected rate limit, got {other:?}"),
     }
+}
+
+#[test]
+fn wrong_quick_pin_does_not_destroy_quick_wrap() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+    install_quick_wrap(&mut state, QUICK_PIN);
+    lock_session(&mut state, LockSessionKind::Idle).unwrap();
+
+    let original_wrap = state.idle_locked.as_ref().unwrap().quick_wrap.to_vec();
+    let err = unlock_quick_inner(&mut state, "9999").unwrap_err();
+    assert!(matches!(err, VaultError::RateLimited { delay_ms: 250 }));
+    assert_eq!(state.lock_kind(), LockKind::IdleLocked);
+    assert_eq!(
+        state.idle_locked.as_ref().unwrap().quick_wrap.as_slice(),
+        original_wrap
+    );
+
+    let st = unlock_quick_inner(&mut state, QUICK_PIN).unwrap();
+    assert_eq!(st.lock_kind, LockKind::Unlocked);
+    assert!(state.session.is_some());
+}
+
+#[test]
+fn unlock_quick_rejected_after_full() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+    install_quick_wrap(&mut state, QUICK_PIN);
+    lock_vault_inner(&mut state).unwrap();
+
+    let err = unlock_quick_inner(&mut state, QUICK_PIN).unwrap_err();
+    assert!(matches!(err, VaultError::Locked), "got {err:?}");
+    assert_eq!(state.lock_kind(), LockKind::FullyLocked);
+}
+
+#[test]
+fn unlock_quick_after_idle_succeeds() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+    install_quick_wrap(&mut state, QUICK_PIN);
+    lock_session(&mut state, LockSessionKind::Idle).unwrap();
+
+    let st = unlock_quick_inner(&mut state, QUICK_PIN).unwrap();
+    assert!(!st.locked);
+    assert_eq!(st.lock_kind, LockKind::Unlocked);
+    assert!(state.idle_locked.is_none());
+    assert!(state.session.as_ref().unwrap().quick_wrap.is_some());
+}
+
+#[test]
+fn wrong_quick_pin_rate_limit_progression() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+    install_quick_wrap(&mut state, QUICK_PIN);
+    lock_session(&mut state, LockSessionKind::Idle).unwrap();
+
+    let mut delays = Vec::new();
+    for _ in 0..8 {
+        match unlock_quick_inner(&mut state, "9999").unwrap_err() {
+            VaultError::RateLimited { delay_ms } => delays.push(delay_ms),
+            other => panic!("expected quick rate limit, got {other:?}"),
+        }
+    }
+    assert_eq!(delays, vec![250, 500, 1000, 2000, 4000, 8000, 10000, 10000]);
+
+    unlock_quick_inner(&mut state, QUICK_PIN).unwrap();
+    assert_eq!(state.quick_failure.consecutive_failures, 0);
 }
 
 #[test]

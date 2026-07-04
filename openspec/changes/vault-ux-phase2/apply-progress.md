@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: E3 (task 5.3 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3 / 26 total
+**Latest completed slice**: E4 (task 5.4 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4 / 26 total
 
 ## Completed Tasks
 
@@ -24,6 +24,40 @@
 - [x] 5.1 Added the first lock-state machine substrate: `LockKind`, `SessionStatus.lock_kind`, `LockSessionKind`, `IdleLockedState`, quick-wrap shape on `AppSession`, and a single `lock_session(state, kind)` path where idle locks retain quick-wrap and full locks drop it.
 - [x] 5.2 Added security-critical full-lock shutdown handling: full lock now resets `quick_failure`, and Tauri window close/exit paths call the full-lock transition under the managed `Mutex<VaultState>`.
 - [x] 5.3 Added `derive_quick_kek` with dedicated Quick-PIN Argon2id constants m=64MiB/t=6/p=4, using the existing cryptographically random 32-byte salt support for `quick_salt`.
+- [x] 5.4 Added `unlock_quick` IPC command and `unlock_quick_inner` to resume only from idle-locked quick material, reject full-lock quick unlocks, preserve `quick_wrap` on wrong PIN, and apply deterministic `quick_failure` backoff from 250ms to 10s.
+
+## Slice E4 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/commands.rs` | Modified | Added Quick-PIN validation and `unlock_quick_inner`; the command only accepts idle-locked state, derives the Quick KEK, unwraps the in-memory quick wrap, restores an unlocked `AppSession`, refreshes the ephemeral quick wrap for the next idle cycle, resets `quick_failure` on success, and records `quick_failure` on wrong PIN without consuming quick material. |
+| `src-tauri/src/lib.rs` | Modified | Added the `unlock_quick` Tauri command wrapper, including bounded server-side sleep on `VaultError::RateLimited`, and registered it in the invoke handler. |
+| `src-tauri/tests/integration.rs` | Modified | Added RED/GREEN anchors for wrong quick PIN preservation, full-lock rejection, idle-lock success, and deterministic quick backoff progression. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 5.4 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice E4 progress while preserving previous E3/E2/E1/D/C history. |
+
+## Slice E4 TDD Evidence
+
+- RED: `cargo test --manifest-path src-tauri/Cargo.toml unlock_quick` failed because `unlock_quick_inner` did not exist.
+- GREEN/REFACTOR: targeted quick-unlock tests passed after adding the inner logic, Tauri command wrapper, and deterministic quick-failure counter behavior.
+
+## Slice E4 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml unlock_quick` — RED failed as expected, then passed after implementation for `unlock_quick_rejected_after_full` and `unlock_quick_after_idle_succeeds`.
+- `cargo test --manifest-path src-tauri/Cargo.toml quick_pin` — passed for `wrong_quick_pin_does_not_destroy_quick_wrap` and `wrong_quick_pin_rate_limit_progression`.
+- Frontend/e2e/build were not run at this point because Slice E4 changed only Rust backend command/session behavior plus OpenSpec progress artifacts.
+
+## Slice E4 Deviations / Notes
+
+- None — implementation matches task 5.4 only. It deliberately does not implement settings persistence for idle-lock enablement, setup/unlock minting dual wraps beyond test-installed quick material, BIP39 removal, or Slice F shortcuts.
+
+## Slice E4 Security Invariants
+
+- `unlock_quick_inner` rejects fully locked/no-quick-material state with `VaultError::Locked`; a 4-6 digit PIN alone cannot unlock after full lock.
+- Malformed Quick PINs are rejected before deriving the Quick KEK or attempting unwrap.
+- Wrong Quick PINs increment only `state.quick_failure`, return `RateLimited { delay_ms }`, and leave `state.idle_locked.quick_wrap` intact for later correct unlock.
+- Quick backoff reuses `FailureState`: 250ms, 500ms, 1s, 2s, 4s, 8s, then capped at 10s.
+- Successful quick unlock clears `state.idle_locked`, restores `AppSession`, refreshes ephemeral quick material for a future idle cycle, and resets `quick_failure`.
 
 ## Slice E3 Files Changed
 
