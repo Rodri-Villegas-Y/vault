@@ -18,7 +18,7 @@ vi.mock("../../store/view", () => ({
   ),
 }));
 
-import { listBackups, setSessionConfig, switchToBackup } from "../../lib/tauri";
+import { listBackups, switchToBackup } from "../../lib/tauri";
 import { useSessionStore } from "../../store/session";
 import { Settings } from "../Settings";
 
