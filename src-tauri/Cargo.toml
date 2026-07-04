@@ -35,3 +35,6 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 # --- Command surface (Unit 3) ---
 arboard = "3"
 
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+tauri-plugin-window-state = "2"
+

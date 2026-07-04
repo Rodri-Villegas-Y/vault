@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { spawn, ChildProcess } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -53,6 +53,32 @@ function terminate(child: ChildProcess): Promise<void> {
 }
 
 describe("release bundle smoke", () => {
+  it("registers tauri-plugin-window-state so window position is restored after restart", () => {
+    const cargo = readFileSync(
+      path.join(repoRoot, "src-tauri", "Cargo.toml"),
+      "utf8",
+    );
+    const lib = readFileSync(
+      path.join(repoRoot, "src-tauri", "src", "lib.rs"),
+      "utf8",
+    );
+    const capabilities = readFileSync(
+      path.join(repoRoot, "src-tauri", "capabilities", "default.json"),
+      "utf8",
+    );
+
+    expect(cargo, "window-state plugin missing from Cargo.toml").toContain(
+      "tauri-plugin-window-state",
+    );
+    expect(lib, "window-state plugin not initialized in lib.rs").toContain(
+      "tauri_plugin_window_state",
+    );
+    expect(
+      capabilities,
+      "window-state default permission missing from capabilities",
+    ).toContain("window-state:default");
+  });
+
   it("has the portable binary or a generated installer", () => {
     const installers = findWindowsInstallers();
     const hasPortable = existsSync(portableExe);
