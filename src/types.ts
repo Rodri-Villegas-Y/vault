@@ -20,6 +20,8 @@ export interface SessionStatus {
   timeout_secs: number;
   /** Current clipboard auto-clear setting (seconds). */
   clipboard_clear_secs: number;
+  /** Whether inactivity locks are enabled. */
+  idle_lock_enabled: boolean;
 }
 
 /** `commands::SetupResult` — returned by `setup_vault`. */

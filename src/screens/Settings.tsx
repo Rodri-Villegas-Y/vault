@@ -10,8 +10,8 @@ import type { BackupInfo } from "../types";
 
 // Settings screen — session config surface + backup management UI.
 //
-// Exposes the idle-timeout slider and clipboard-clear slider (both wired to
-// set_session_config) and a placeholder disable-idle-lock toggle. The backup
+// Exposes the idle-timeout slider, clipboard-clear slider, and disable-idle-lock
+// toggle (all wired to set_session_config). The backup
 // list/switch from Unit 7 is preserved below the config section.
 
 export function Settings() {
@@ -27,11 +27,14 @@ export function Settings() {
   const [clipboardClearSecs, setClipboardClearSecs] = useState(
     config.clipboard_clear_secs,
   );
-  const [idleLockEnabled] = useState(true);
+  const [idleLockEnabled, setIdleLockEnabled] = useState(
+    config.idle_lock_enabled,
+  );
 
   useEffect(() => {
     setTimeoutSecs(config.timeout_secs);
     setClipboardClearSecs(config.clipboard_clear_secs);
+    setIdleLockEnabled(config.idle_lock_enabled);
   }, [config]);
 
   useEffect(() => {
@@ -72,6 +75,11 @@ export function Settings() {
   function updateClipboardClear(next: number) {
     setClipboardClearSecs(next);
     void setSessionConfig({ clipboardClearSecs: next });
+  }
+
+  function updateIdleLockEnabled(next: boolean) {
+    setIdleLockEnabled(next);
+    void setSessionConfig({ idleLockEnabled: next });
   }
 
   return (
@@ -127,11 +135,11 @@ export function Settings() {
               />
             </div>
 
-            <label className="flex cursor-not-allowed items-center gap-3 text-xs uppercase tracking-widest text-cyber-neon/70">
+            <label className="flex cursor-pointer items-center gap-3 text-xs uppercase tracking-widest text-cyber-neon/70">
               <input
                 type="checkbox"
                 checked={!idleLockEnabled}
-                disabled
+                onChange={(e) => updateIdleLockEnabled(!e.target.checked)}
                 className="accent-cyber-neon"
               />
               <span>{strings.settings.disableLockLabel}</span>

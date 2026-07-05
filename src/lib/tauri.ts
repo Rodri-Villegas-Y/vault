@@ -72,17 +72,19 @@ export function sessionStatus(): Promise<SessionStatus> {
 }
 
 /**
- * `set_session_config(timeout_secs?, clipboard_clear_secs?)` → `()`.
+ * `set_session_config(timeout_secs?, clipboard_clear_secs?, idle_lock_enabled?)` → `()`.
  * Both args are optional; pass `undefined` to leave a field unchanged.
  * Backend validates timeout ≥ 5s and clipboard_clear ∈ [10, 30]s.
  */
 export function setSessionConfig(opts: {
   timeoutSecs?: number;
   clipboardClearSecs?: number;
+  idleLockEnabled?: boolean;
 }): Promise<void> {
   return invoke<void>("set_session_config", {
     timeoutSecs: opts.timeoutSecs,
     clipboardClearSecs: opts.clipboardClearSecs,
+    idleLockEnabled: opts.idleLockEnabled,
   });
 }
 

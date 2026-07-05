@@ -34,7 +34,7 @@ import { Unlock } from "../Unlock";
 function resetStore() {
   useSessionStore.setState({
     phase: "locked",
-    config: { timeout_secs: 300, clipboard_clear_secs: 20 },
+    config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
     loading: false,
     error: null,
     mnemonic: null,
@@ -59,6 +59,7 @@ describe("Unlock screen", () => {
       setup: true,
       timeout_secs: 300,
       clipboard_clear_secs: 20,
+      idle_lock_enabled: true,
     });
     render(<Unlock />);
 
@@ -117,6 +118,7 @@ describe("Unlock screen", () => {
       setup: true,
       timeout_secs: 300,
       clipboard_clear_secs: 20,
+      idle_lock_enabled: true,
     });
     render(<Unlock />);
 

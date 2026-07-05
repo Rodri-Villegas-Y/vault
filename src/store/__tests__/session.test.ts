@@ -40,7 +40,7 @@ const MNEMONIC = [
 function resetStore() {
   useSessionStore.setState({
     phase: "unknown",
-    config: { timeout_secs: 300, clipboard_clear_secs: 20 },
+    config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
     loading: false,
     error: null,
     mnemonic: null,
@@ -61,6 +61,7 @@ describe("session store", () => {
         setup: false,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
+        idle_lock_enabled: true,
       });
       await useSessionStore.getState().checkStatus();
       expect(useSessionStore.getState().phase).toBe("setup-needed");
@@ -74,6 +75,7 @@ describe("session store", () => {
         setup: true,
         timeout_secs: 600,
         clipboard_clear_secs: 15,
+        idle_lock_enabled: false,
       });
       await useSessionStore.getState().checkStatus();
       const s = useSessionStore.getState();
@@ -88,6 +90,7 @@ describe("session store", () => {
         setup: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
+        idle_lock_enabled: true,
       });
       await useSessionStore.getState().checkStatus();
       expect(useSessionStore.getState().phase).toBe("unlocked");
@@ -133,6 +136,7 @@ describe("session store", () => {
         setup: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
+        idle_lock_enabled: true,
       });
       const ok = await useSessionStore.getState().unlock("super-secret-pw-12");
       expect(ok).toBe(true);
@@ -158,6 +162,7 @@ describe("session store", () => {
         setup: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
+        idle_lock_enabled: true,
       });
       const ok = await useSessionStore.getState().recover(MNEMONIC);
       expect(recoverWithMnemonic).toHaveBeenCalledWith(MNEMONIC);

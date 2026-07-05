@@ -172,6 +172,8 @@ pub struct SessionConfig {
     pub timeout_sec: u32,
     /// Clipboard auto-clear delay (seconds).
     pub clipboard_clear_sec: u32,
+    /// Whether inactivity can transition an unlocked session into an idle lock.
+    pub idle_lock_enabled: bool,
 }
 
 impl Default for SessionConfig {
@@ -179,6 +181,7 @@ impl Default for SessionConfig {
         Self {
             timeout_sec: db::DEFAULT_SESSION_TIMEOUT_SEC,
             clipboard_clear_sec: db::DEFAULT_CLIPBOARD_CLEAR_SEC,
+            idle_lock_enabled: db::DEFAULT_IDLE_LOCK_ENABLED,
         }
     }
 }
@@ -517,6 +520,7 @@ pub fn config_from_meta(meta: &VaultMeta) -> SessionConfig {
     SessionConfig {
         timeout_sec: meta.session_timeout_sec,
         clipboard_clear_sec: meta.clipboard_clear_sec,
+        idle_lock_enabled: meta.idle_lock_enabled,
     }
 }
 
@@ -598,6 +602,9 @@ pub fn check_idle_and_lock(
     state: &mut VaultState,
     now: u64,
 ) -> Result<IdleActionResult, VaultError> {
+    if !state.config.idle_lock_enabled {
+        return Ok(IdleActionResult::NoAction);
+    }
     let needs_lock = match &state.session {
         Some(sess) => sess.is_idle_expired(now, state.config.timeout_sec),
         None => false,

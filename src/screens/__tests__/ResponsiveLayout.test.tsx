@@ -45,7 +45,7 @@ function setViewport(width: number) {
 function resetStores() {
   useSessionStore.setState({
     phase: "unlocked",
-    config: { timeout_secs: 300, clipboard_clear_secs: 20 },
+    config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
     loading: false,
     error: null,
     mnemonic: null,

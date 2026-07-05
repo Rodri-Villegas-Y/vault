@@ -26,6 +26,7 @@ export type SessionPhase = "unknown" | "setup-needed" | "locked" | "unlocked";
 interface SessionConfig {
   timeout_secs: number;
   clipboard_clear_secs: number;
+  idle_lock_enabled: boolean;
 }
 
 interface SessionState {
@@ -64,6 +65,7 @@ interface SessionState {
 const INITIAL_CONFIG: SessionConfig = {
   timeout_secs: 300, // spec default: 5 minutes
   clipboard_clear_secs: 20, // spec range: 10-30s; 20 is the midpoint
+  idle_lock_enabled: true,
 };
 
 function derivePhase(s: SessionStatus): SessionPhase {
@@ -88,6 +90,7 @@ export const useSessionStore = create<SessionState>((set) => ({
         config: {
           timeout_secs: s.timeout_secs,
           clipboard_clear_secs: s.clipboard_clear_secs,
+          idle_lock_enabled: s.idle_lock_enabled,
         },
         loading: false,
       });
@@ -133,6 +136,7 @@ export const useSessionStore = create<SessionState>((set) => ({
         config: {
           timeout_secs: s.timeout_secs,
           clipboard_clear_secs: s.clipboard_clear_secs,
+          idle_lock_enabled: s.idle_lock_enabled,
         },
         loading: false,
       });
@@ -158,6 +162,7 @@ export const useSessionStore = create<SessionState>((set) => ({
         config: {
           timeout_secs: s.timeout_secs,
           clipboard_clear_secs: s.clipboard_clear_secs,
+          idle_lock_enabled: s.idle_lock_enabled,
         },
         loading: false,
       });

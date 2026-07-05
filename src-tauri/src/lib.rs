@@ -140,6 +140,7 @@ fn session_status(state: State<'_, Mutex<VaultState>>) -> Result<SessionStatus, 
 fn set_session_config(
     timeout_secs: Option<u64>,
     clipboard_clear_secs: Option<u64>,
+    idle_lock_enabled: Option<bool>,
     state: State<'_, Mutex<VaultState>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
@@ -147,6 +148,7 @@ fn set_session_config(
         &mut s,
         timeout_secs.map(|v| v as u32),
         clipboard_clear_secs.map(|v| v as u32),
+        idle_lock_enabled,
     )
     .map_err(to_err)
 }

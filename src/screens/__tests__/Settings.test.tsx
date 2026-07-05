@@ -18,19 +18,19 @@ vi.mock("../../store/view", () => ({
   ),
 }));
 
-import { listBackups, switchToBackup } from "../../lib/tauri";
+import { listBackups, setSessionConfig, switchToBackup } from "../../lib/tauri";
 import { useSessionStore } from "../../store/session";
 import { Settings } from "../Settings";
 
 let currentView = "";
 
 function resetSessionStore() {
-  useSessionStore.setState({
-    phase: "unlocked",
-    config: { timeout_secs: 300, clipboard_clear_secs: 20 },
-    loading: false,
-    error: null,
-    mnemonic: null,
+    useSessionStore.setState({
+      phase: "unlocked",
+      config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
+      loading: false,
+      error: null,
+      mnemonic: null,
   });
 }
 
@@ -90,6 +90,24 @@ describe("Settings screen", () => {
     expect(
       screen.getByLabelText(/Deshabilitar bloqueo por inactividad/),
     ).toBeInTheDocument();
+  });
+
+  it("wires disable-lock toggle to set_session_config", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(setSessionConfig).mockResolvedValue(undefined);
+    render(<Settings />);
+
+    const toggle = (await screen.findByLabelText(
+      /Deshabilitar bloqueo por inactividad/,
+    )) as HTMLInputElement;
+    expect(toggle).toBeEnabled();
+    expect(toggle.checked).toBe(false);
+
+    await user.click(toggle);
+
+    expect(setSessionConfig).toHaveBeenCalledWith({ idleLockEnabled: false });
+    expect(toggle.checked).toBe(true);
   });
 
   it("calls switch_to_backup after confirmation and routes to Unlock", async () => {

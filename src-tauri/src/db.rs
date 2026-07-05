@@ -49,6 +49,8 @@ pub const CATEGORY_NOTE: &str = "note";
 pub const DEFAULT_SESSION_TIMEOUT_SEC: u32 = 300;
 /// Default clipboard auto-clear delay in seconds.
 pub const DEFAULT_CLIPBOARD_CLEAR_SEC: u32 = 30;
+/// Default idle-lock state: enabled for existing vault behavior.
+pub const DEFAULT_IDLE_LOCK_ENABLED: bool = true;
 
 /// Associated-data prefix bound to every per-field ciphertext. Each blob's AAD
 /// is `vault::field::<item_id>::<field_name>`, binding the ciphertext to its
@@ -72,6 +74,7 @@ const META_CREATED_AT: &str = "created_at";
 const META_FMT_VERSION: &str = "fmt_version";
 const META_SESSION_TIMEOUT: &str = "session_timeout_sec";
 const META_CLIPBOARD_CLEAR: &str = "clipboard_clear_sec";
+const META_IDLE_LOCK_ENABLED: &str = "idle_lock_enabled";
 
 /// Cipher identifier persisted in `vault_meta` for forward compatibility.
 const CIPHER_ID: &str = "chacha20poly1305";
@@ -357,6 +360,7 @@ pub struct VaultMeta {
     pub fmt_version: u32,
     pub session_timeout_sec: u32,
     pub clipboard_clear_sec: u32,
+    pub idle_lock_enabled: bool,
 }
 
 /// Write the full [`VaultMeta`] batch atomically (single transaction).
@@ -383,6 +387,11 @@ pub fn write_vault_meta(conn: &Connection, meta: &VaultMeta) -> Result<(), DbErr
     meta_put_i64(&tx, META_FMT_VERSION, meta.fmt_version as i64)?;
     meta_put_i64(&tx, META_SESSION_TIMEOUT, meta.session_timeout_sec as i64)?;
     meta_put_i64(&tx, META_CLIPBOARD_CLEAR, meta.clipboard_clear_sec as i64)?;
+    meta_put_i64(
+        &tx,
+        META_IDLE_LOCK_ENABLED,
+        if meta.idle_lock_enabled { 1 } else { 0 },
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -412,6 +421,9 @@ pub fn read_vault_meta(conn: &Connection) -> Result<VaultMeta, DbError> {
     let clipboard_clear_sec = meta_get_i64(conn, META_CLIPBOARD_CLEAR)?
         .map(|v| v as u32)
         .unwrap_or(DEFAULT_CLIPBOARD_CLEAR_SEC);
+    let idle_lock_enabled = meta_get_i64(conn, META_IDLE_LOCK_ENABLED)?
+        .map(|v| v != 0)
+        .unwrap_or(DEFAULT_IDLE_LOCK_ENABLED);
 
     Ok(VaultMeta {
         db_id,
@@ -427,6 +439,7 @@ pub fn read_vault_meta(conn: &Connection) -> Result<VaultMeta, DbError> {
         fmt_version,
         session_timeout_sec,
         clipboard_clear_sec,
+        idle_lock_enabled,
     })
 }
 
@@ -437,12 +450,16 @@ pub fn update_session_config(
     conn: &Connection,
     timeout_sec: Option<u32>,
     clipboard_clear_sec: Option<u32>,
+    idle_lock_enabled: Option<bool>,
 ) -> Result<(), DbError> {
     if let Some(t) = timeout_sec {
         meta_put_i64(conn, META_SESSION_TIMEOUT, t as i64)?;
     }
     if let Some(c) = clipboard_clear_sec {
         meta_put_i64(conn, META_CLIPBOARD_CLEAR, c as i64)?;
+    }
+    if let Some(enabled) = idle_lock_enabled {
+        meta_put_i64(conn, META_IDLE_LOCK_ENABLED, if enabled { 1 } else { 0 })?;
     }
     Ok(())
 }
@@ -1068,6 +1085,7 @@ mod tests {
             fmt_version: FMT_VERSION,
             session_timeout_sec: 300,
             clipboard_clear_sec: 30,
+            idle_lock_enabled: true,
         }
     }
 
@@ -1219,16 +1237,18 @@ mod tests {
         let read = read_vault_meta(&conn).unwrap();
         assert_eq!(read.session_timeout_sec, DEFAULT_SESSION_TIMEOUT_SEC);
         assert_eq!(read.clipboard_clear_sec, DEFAULT_CLIPBOARD_CLEAR_SEC);
+        assert_eq!(read.idle_lock_enabled, DEFAULT_IDLE_LOCK_ENABLED);
     }
 
     #[test]
     fn update_session_config_persists_changes() {
         let conn = open_in_memory().unwrap();
         write_vault_meta(&conn, &sample_meta("db-cfg")).unwrap();
-        update_session_config(&conn, Some(600), Some(15)).unwrap();
+        update_session_config(&conn, Some(600), Some(15), Some(false)).unwrap();
         let read = read_vault_meta(&conn).unwrap();
         assert_eq!(read.session_timeout_sec, 600);
         assert_eq!(read.clipboard_clear_sec, 15);
+        assert!(!read.idle_lock_enabled);
     }
 
     #[test]
@@ -1236,10 +1256,11 @@ mod tests {
         let conn = open_in_memory().unwrap();
         let meta = sample_meta("db-cfg2");
         write_vault_meta(&conn, &meta).unwrap();
-        update_session_config(&conn, Some(120), None).unwrap();
+        update_session_config(&conn, Some(120), None, None).unwrap();
         let read = read_vault_meta(&conn).unwrap();
         assert_eq!(read.session_timeout_sec, 120);
         assert_eq!(read.clipboard_clear_sec, meta.clipboard_clear_sec);
+        assert_eq!(read.idle_lock_enabled, meta.idle_lock_enabled);
     }
 
     // --- Favorite column + sort (task 3.1) ---

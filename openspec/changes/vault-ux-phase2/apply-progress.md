@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: E4 (task 5.4 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4 / 26 total
+**Latest completed slice**: E5 (task 5.5 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5 / 26 total
 
 ## Completed Tasks
 
@@ -25,6 +25,55 @@
 - [x] 5.2 Added security-critical full-lock shutdown handling: full lock now resets `quick_failure`, and Tauri window close/exit paths call the full-lock transition under the managed `Mutex<VaultState>`.
 - [x] 5.3 Added `derive_quick_kek` with dedicated Quick-PIN Argon2id constants m=64MiB/t=6/p=4, using the existing cryptographically random 32-byte salt support for `quick_salt`.
 - [x] 5.4 Added `unlock_quick` IPC command and `unlock_quick_inner` to resume only from idle-locked quick material, reject full-lock quick unlocks, preserve `quick_wrap` on wrong PIN, and apply deterministic `quick_failure` backoff from 250ms to 10s.
+- [x] 5.5 Added persisted `idle_lock_enabled` session config, defaulting missing meta to enabled; disabled idle-lock returns `NoAction` while preserving the real timeout, and Settings now writes the toggle through `set_session_config`.
+
+## Slice E5 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/session.rs` | Modified | Added `SessionConfig.idle_lock_enabled`, loaded it from vault meta, and made `check_idle_and_lock` return `NoAction` when disabled without modifying `timeout_sec`. |
+| `src-tauri/src/db.rs` | Modified | Added `META_IDLE_LOCK_ENABLED`, persisted it through `write_vault_meta`/`update_session_config`, defaulted missing keys to `true`, and added meta/config unit coverage. |
+| `src-tauri/src/commands.rs` | Modified | Added `SessionStatus.idle_lock_enabled` and `set_session_config_inner(..., idle_lock_enabled)` wiring while preserving timeout and clipboard-clear validation. |
+| `src-tauri/src/lib.rs` | Modified | Extended the Tauri `set_session_config` command with optional `idle_lock_enabled`. |
+| `src/types.ts`, `src/store/session.ts`, `src/lib/tauri.ts` | Modified | Mirrored the new session config/status field and typed the frontend wrapper option. |
+| `src/screens/Settings.tsx` | Modified | Enabled the disable-idle-lock toggle and wired it to `setSessionConfig({ idleLockEnabled })`. |
+| `src-tauri/tests/integration.rs`, `src/screens/__tests__/Settings.test.tsx`, related frontend tests | Modified | Added RED/GREEN anchors and updated DTO fixtures for the new status/config field. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 5.5 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice E5 progress while preserving prior E4/E3/E2/E1/D/C history. |
+
+## Slice E5 TDD Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | REFACTOR |
+|------|-----------|-------|------------|-----|-------|----------|
+| 5.5 | `src-tauri/tests/integration.rs` | Rust integration | ✅ targeted config/idle tests; ✅ full cargo test | ✅ `disable_idle_lock_no_idle_locks` failed before `idle_lock_enabled` existed. | ✅ Disabled idle-lock returns `NoAction` while preserving timeout. | ✅ `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` clean. |
+| 5.5 | `src/screens/__tests__/Settings.test.tsx` | React component | ✅ targeted Settings/session tests; ✅ full npm test/build/e2e | ✅ Settings toggle test failed while disable-lock checkbox was disabled/unwired. | ✅ Toggle calls `setSessionConfig({ idleLockEnabled })` and mirrors status. | ✅ Existing fixture/status shape updated without changing unrelated UI behavior. |
+
+- RED: `cargo test --manifest-path src-tauri/Cargo.toml disable_idle_lock_no_idle_locks` failed because `set_session_config_inner` lacked `idle_lock_enabled`, `SessionConfig` lacked the field, and `VaultMeta` had no persisted flag.
+- RED: `npm test -- src/screens/__tests__/Settings.test.tsx` failed because the disable-lock checkbox was still disabled and not wired to `setSessionConfig`.
+- GREEN/REFACTOR: targeted Rust and Settings tests passed after adding the persisted config flag, no-action idle gate, DTO mirrors, and live Settings toggle.
+
+## Slice E5 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml disable_idle_lock_no_idle_locks` — RED failed as expected, then passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml session_config` — passed.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (98 lib tests, 30 integration tests, doc-tests passed).
+- `npm test -- src/screens/__tests__/Settings.test.tsx` — RED failed as expected, then passed.
+- `npm test -- src/store/__tests__/session.test.ts src/screens/__tests__/Settings.test.tsx` — passed (20 tests).
+- `npm test` — passed (79 tests).
+- `npm run test:e2e` — passed (3 tests).
+- `npm run build` — passed.
+
+## Slice E5 Deviations / Notes
+
+- None — implementation matches task 5.5 only. It deliberately does not implement setup/unlock quick-wrap minting from task 5.6, BIP39 removal from task 5.7, import recovery changes from task 5.8, or Slice F shortcuts.
+
+## Slice E5 Security Invariants
+
+- Missing `idle_lock_enabled` meta defaults to `true`, preserving existing vault behavior after upgrade.
+- Disabling idle-lock does not mutate `timeout_sec`; re-enabling resumes with the previously stored timeout.
+- Disabled idle-lock prevents only inactivity-triggered idle locks. Manual/full lock paths still zeroize active DEK and retained quick material through existing full-lock behavior.
+- The Settings toggle persists only the explicit idle-lock flag and does not weaken Quick-PIN validation, quick backoff, or full-lock semantics.
 
 ## Slice E4 Files Changed
 

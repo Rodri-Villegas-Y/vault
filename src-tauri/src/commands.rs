@@ -51,6 +51,8 @@ pub struct SessionStatus {
     pub timeout_secs: u32,
     /// Current clipboard auto-clear setting (seconds).
     pub clipboard_clear_secs: u32,
+    /// Whether inactivity locks are enabled for this vault.
+    pub idle_lock_enabled: bool,
 }
 
 /// Per-category list/search result. Title is decrypted in session; non-title
@@ -183,6 +185,7 @@ pub fn setup_vault_with_params(
         fmt_version: db::FMT_VERSION,
         session_timeout_sec: state.config.timeout_sec,
         clipboard_clear_sec: state.config.clipboard_clear_sec,
+        idle_lock_enabled: state.config.idle_lock_enabled,
     };
     db::write_vault_meta(&conn, &meta)?;
     // Register the freshly-created active vault in the slot registry. Without
@@ -243,6 +246,7 @@ pub fn session_status_inner(state: &mut VaultState) -> Result<SessionStatus, Vau
         setup,
         timeout_secs: config.timeout_sec,
         clipboard_clear_secs: config.clipboard_clear_sec,
+        idle_lock_enabled: config.idle_lock_enabled,
     })
 }
 
@@ -267,6 +271,7 @@ pub fn unlock_vault_inner(
                 setup: true,
                 timeout_secs: state.config.timeout_sec,
                 clipboard_clear_secs: state.config.clipboard_clear_sec,
+                idle_lock_enabled: state.config.idle_lock_enabled,
             })
         }
         Err(_) => {
@@ -305,6 +310,7 @@ pub fn unlock_quick_inner(state: &mut VaultState, pin: &str) -> Result<SessionSt
                 setup: true,
                 timeout_secs: state.config.timeout_sec,
                 clipboard_clear_secs: state.config.clipboard_clear_sec,
+                idle_lock_enabled: state.config.idle_lock_enabled,
             })
         }
         Err(_) => {
@@ -336,6 +342,7 @@ pub fn recover_with_mnemonic_inner(
         setup: true,
         timeout_secs: state.config.timeout_sec,
         clipboard_clear_secs: state.config.clipboard_clear_sec,
+        idle_lock_enabled: state.config.idle_lock_enabled,
     })
 }
 
@@ -362,6 +369,7 @@ pub fn set_session_config_inner(
     state: &mut VaultState,
     timeout_secs: Option<u32>,
     clipboard_clear_secs: Option<u32>,
+    idle_lock_enabled: Option<bool>,
 ) -> Result<(), VaultError> {
     if let Some(t) = timeout_secs {
         if t < MIN_TIMEOUT_SEC {
@@ -383,13 +391,16 @@ pub fn set_session_config_inner(
     if let Some(c) = clipboard_clear_secs {
         state.config.clipboard_clear_sec = c;
     }
+    if let Some(enabled) = idle_lock_enabled {
+        state.config.idle_lock_enabled = enabled;
+    }
     if state.is_setup() {
         open_active_conn(state)?;
         let conn = state
             .conn
             .as_ref()
             .expect("conn open after open_active_conn");
-        db::update_session_config(conn, timeout_secs, clipboard_clear_secs)?;
+        db::update_session_config(conn, timeout_secs, clipboard_clear_secs, idle_lock_enabled)?;
     }
     Ok(())
 }
@@ -749,6 +760,7 @@ pub fn import_vault_inner(
         fmt_version: db::FMT_VERSION,
         session_timeout_sec: payload.session_timeout_sec,
         clipboard_clear_sec: payload.clipboard_clear_sec,
+        idle_lock_enabled: db::DEFAULT_IDLE_LOCK_ENABLED,
     };
     db::write_vault_meta(&conn, &meta)?;
     for item in &payload.items {

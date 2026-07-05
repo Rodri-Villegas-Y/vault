@@ -333,7 +333,7 @@ fn idle_tick_locks_after_timeout() {
     let (mut state, _cb) = make_state(dir.path());
     setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
     // Use a short timeout for the test.
-    set_session_config_inner(&mut state, Some(60), Some(10)).unwrap();
+    set_session_config_inner(&mut state, Some(60), Some(10), None).unwrap();
     assert_eq!(state.config.timeout_sec, 60);
 
     let t0 = now_unix_secs();
@@ -347,6 +347,31 @@ fn idle_tick_locks_after_timeout() {
     let r = idle_tick_inner(&mut state, t0 + 61).unwrap();
     assert!(matches!(r, IdleActionResult::Locked { .. }));
     assert!(state.session.is_none(), "DEK zeroized on idle lock");
+}
+
+#[test]
+fn disable_idle_lock_no_idle_locks() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+    install_quick_wrap(&mut state, QUICK_PIN);
+    set_session_config_inner(&mut state, Some(60), None, Some(false)).unwrap();
+    assert_eq!(state.config.timeout_sec, 60);
+    assert!(!state.config.idle_lock_enabled);
+
+    let t0 = now_unix_secs();
+    state.session.as_mut().unwrap().bump_activity(t0);
+
+    let r = idle_tick_inner(&mut state, t0 + 3_600).unwrap();
+    assert_eq!(r, IdleActionResult::NoAction);
+    assert_eq!(state.lock_kind(), LockKind::Unlocked);
+    assert!(state.session.as_ref().unwrap().quick_wrap.is_some());
+
+    set_session_config_inner(&mut state, None, None, Some(true)).unwrap();
+    assert_eq!(state.config.timeout_sec, 60);
+    assert!(state.config.idle_lock_enabled);
+    let r = idle_tick_inner(&mut state, t0 + 3_601).unwrap();
+    assert!(matches!(r, IdleActionResult::Locked { .. }));
 }
 
 #[test]
@@ -526,16 +551,17 @@ fn set_session_config_validates_ranges() {
     let (mut state, _cb) = make_state(dir.path());
     setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
 
-    let err = set_session_config_inner(&mut state, None, Some(5)).unwrap_err();
+    let err = set_session_config_inner(&mut state, None, Some(5), None).unwrap_err();
     assert!(matches!(err, VaultError::InvalidConfig(_)));
-    let err = set_session_config_inner(&mut state, None, Some(31)).unwrap_err();
+    let err = set_session_config_inner(&mut state, None, Some(31), None).unwrap_err();
     assert!(matches!(err, VaultError::InvalidConfig(_)));
-    let err = set_session_config_inner(&mut state, Some(0), None).unwrap_err();
+    let err = set_session_config_inner(&mut state, Some(0), None, None).unwrap_err();
     assert!(matches!(err, VaultError::InvalidConfig(_)));
 
-    set_session_config_inner(&mut state, Some(120), Some(15)).unwrap();
+    set_session_config_inner(&mut state, Some(120), Some(15), Some(false)).unwrap();
     assert_eq!(state.config.timeout_sec, 120);
     assert_eq!(state.config.clipboard_clear_sec, 15);
+    assert!(!state.config.idle_lock_enabled);
 
     // Persistence: a fresh state over the same dir reads the values back.
     let cb = Arc::new(MockClipboard::new());
@@ -543,6 +569,7 @@ fn set_session_config_validates_ranges() {
     let meta = vault_lib::db::read_vault_meta(state2.conn().unwrap()).unwrap();
     assert_eq!(meta.session_timeout_sec, 120);
     assert_eq!(meta.clipboard_clear_sec, 15);
+    assert!(!meta.idle_lock_enabled);
 }
 
 // ---------------------------------------------------------------------------
