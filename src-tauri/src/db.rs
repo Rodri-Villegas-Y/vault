@@ -830,8 +830,9 @@ pub fn list_all_items_raw(conn: &Connection) -> Result<Vec<RawItem>, DbError> {
 
 /// Insert one item with pre-encrypted field blobs — the import flow's DB
 /// writer. The DEK that sealed `fields` is the SAME one wrapped in the
-/// `pw_wrap`/`mnem_wrap` carried in the `.vault` payload, so the imported
-/// ciphertext decrypts correctly under the imported DEK.
+/// `pw_wrap` carried in the `.vault` payload, so the imported ciphertext
+/// decrypts correctly under the imported DEK. Legacy mnemonic wraps are not a
+/// recovery path and are ignored before this layer writes metadata.
 ///
 /// Unlike [`create_item`], this accepts a caller-chosen `id`, copies
 /// `created_at`/`updated_at` verbatim, and writes ciphertext blobs as-is

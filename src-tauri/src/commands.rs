@@ -621,8 +621,9 @@ pub fn copy_field_inner(
 /// produce a decryptable file). The envelope KEK is re-derived from the
 /// master password and the persisted `pw_salt` (it is NOT the in-app DEK),
 /// so the file is decryptable on a fresh machine with only the master
-/// password. Per-field ciphertext and the source `pw_wrap`/`mnem_wrap` are
-/// shipped verbatim so the imported vault keeps the same DEK + recovery path.
+/// password. Per-field ciphertext and the source `pw_wrap` are shipped so the
+/// imported vault keeps the same DEK and remains recoverable by master password
+/// only; legacy mnemonic fields are intentionally emitted empty.
 pub fn export_vault_inner(
     state: &mut VaultState,
     path: String,
@@ -745,12 +746,11 @@ pub fn import_vault_inner(
     // items with their original per-field ciphertext (no re-seal).
     let conn = db::open(&active_path)?;
     let pw_salt = parsed.pw_salt;
-    let mnem_salt = parsed.mnem_salt;
 
     let meta = VaultMeta {
         db_id: payload.db_id.clone(),
         pw_salt: pw_salt.to_vec(),
-        mnem_salt: mnem_salt.to_vec(),
+        mnem_salt: Vec::new(),
         argon2_m: payload.argon2_m,
         argon2_t: payload.argon2_t,
         argon2_p: payload.argon2_p,

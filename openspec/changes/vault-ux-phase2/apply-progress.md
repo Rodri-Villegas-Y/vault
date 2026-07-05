@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: E7 (task 5.7 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7 / 26 total
+**Latest completed slice**: E8 (task 5.8 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8 / 26 total
 
 ## Completed Tasks
 
@@ -28,6 +28,39 @@
 - [x] 5.5 Added persisted `idle_lock_enabled` session config, defaulting missing meta to enabled; disabled idle-lock returns `NoAction` while preserving the real timeout, and Settings now writes the toggle through `set_session_config`.
 - [x] 5.6 Added optional Quick-PIN minting to setup and master unlock: valid 4–6 digit PINs derive a fresh in-memory `quick_salt`, wrap the live DEK into ephemeral `quick_wrap`, and preserve the no-PIN master unlock path.
 - [x] 5.7 Removed BIP39 from active product flow: deleted Rust BIP39 module/dependency, removed setup mnemonic display/confirmation, removed mnemonic recovery command/UI/store path, and made new vault setup write empty legacy mnemonic meta.
+- [x] 5.8 Hardened legacy import compatibility so V0 exports with `mnem_wrap` are accepted but imported vault metadata stores no usable mnemonic salt/wrap/ack; master password + `pw_wrap` remains the only at-rest recovery path.
+
+## Slice E8 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/tests/integration.rs` | Modified | Added RED anchor `recover_from_pw_wrap_only_not_mnemonic`, crafting a legacy V0 `.vault` with non-empty `mnem_wrap` and verifying import unlocks via master/`pw_wrap` while no mnemonic material survives in `vault_meta`. |
+| `src-tauri/src/commands.rs` | Modified | Import now writes empty legacy mnemonic salt/wrap/ack metadata after accepting a legacy payload; exporter/import comments now state master-password-only recovery. |
+| `src-tauri/src/format.rs`, `src-tauri/src/db.rs` | Modified | Cleaned stale docstrings that described imported mnemonic wraps as usable recovery material. |
+| `openspec/changes/vault-ux-phase2/tasks.md`, `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Marked task 5.8 complete and merged Slice E8 progress while preserving prior history. |
+
+## Slice E8 TDD Evidence
+
+- RED: `cargo test --manifest-path src-tauri/Cargo.toml recover_from_pw_wrap_only_not_mnemonic` failed because import preserved the legacy `.vault` header `mnem_salt` in `vault_meta`.
+- GREEN/REFACTOR: targeted import/recovery tests passed after import began writing empty legacy mnemonic metadata and stale comments/docstrings were cleaned.
+
+## Slice E8 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml recover_from_pw_wrap_only_not_mnemonic` — RED failed as expected, then passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml import_legacy_payload_defaults_favorite_false_and_ignores_mnem_wrap` — passed.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (87 lib tests, 32 integration tests, doc-tests passed).
+
+## Slice E8 Deviations / Notes
+
+- None — implementation matches task 5.8 only. It deliberately does not implement Slice F global shortcuts or reintroduce any BIP39 UI/IPC/store/dependency.
+- Frontend/e2e/build were not run at the targeted stage because Slice E8 changed only Rust backend import compatibility, Rust tests, and OpenSpec progress artifacts.
+
+## Slice E8 Security Invariants
+
+- Legacy V0 `.vault` files with non-empty `mnem_wrap` are accepted for compatibility, but the imported active vault stores empty `mnem_salt`, empty `mnem_wrap`, and `mnemonic_ack=false`.
+- Import auto-unlock and later full-lock re-unlock use only the master password and persisted `pw_wrap`.
+- Quick-PIN remains an in-memory idle-resume credential only; after full lock `unlock_quick` fails unless quick material is minted again by a master unlock with a valid Quick PIN.
 
 ## Slice E7 Files Changed
 

@@ -22,6 +22,7 @@ use vault_lib::crypto::{
     derive_quick_kek, generate_password, wrap_dek, Argon2Params, PasswordGenOptions,
 };
 use vault_lib::db;
+use vault_lib::format;
 use vault_lib::session::{
     lock_session, now_unix_secs, FailureState, IdleActionResult, LockKind, LockSessionKind,
     VaultError, VaultState,
@@ -136,6 +137,33 @@ fn install_quick_wrap(state: &mut VaultState, pin: &str) {
             .unwrap()
             .into(),
     );
+}
+
+fn write_legacy_v0_export(
+    path: &Path,
+    master_password: &str,
+    params: &Argon2Params,
+    pw_salt: &[u8; 32],
+    mnem_salt: &[u8; 32],
+    payload: &format::VaultPayloadV0,
+) {
+    let payload_bytes = borsh::to_vec(payload).unwrap();
+    let kek = vault_lib::crypto::derive_key(master_password.as_bytes(), pw_salt, params).unwrap();
+    let blob = vault_lib::crypto::seal(kek.as_slice(), &payload_bytes, b"vault::file").unwrap();
+    let (nonce_bytes, ct_with_tag) = blob.split_at(vault_lib::crypto::NONCE_LEN);
+    let mut nonce = [0u8; vault_lib::crypto::NONCE_LEN];
+    nonce.copy_from_slice(nonce_bytes);
+    let bytes = format::encode(
+        format::SUPPORTED_VERSION,
+        params.m_cost,
+        params.t_cost,
+        params.p_cost,
+        pw_salt,
+        mnem_salt,
+        &nonce,
+        ct_with_tag,
+    );
+    std::fs::write(path, bytes).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -828,6 +856,62 @@ fn import_with_wrong_master_password_fails() {
     .unwrap_err();
     assert!(matches!(err, VaultError::Format(_)), "got {err:?}");
     assert!(!dst.is_setup(), "no active created on failed import");
+}
+
+#[test]
+fn recover_from_pw_wrap_only_not_mnemonic() {
+    let dir_dst = TestDir::new();
+    let params = fast_params();
+    let pw_salt = [0x11u8; 32];
+    let legacy_mnem_salt = [0x22u8; 32];
+    let dek = vault_lib::crypto::generate_dek();
+    let pw_kek = vault_lib::crypto::derive_key(MASTER.as_bytes(), &pw_salt, &params).unwrap();
+    let pw_wrap = vault_lib::crypto::wrap_dek(dek.as_slice(), pw_kek.as_slice()).unwrap();
+    let legacy_payload = format::VaultPayloadV0 {
+        db_id: "legacy-import".to_string(),
+        created_at: 123,
+        items: vec![],
+        argon2_m: params.m_cost,
+        argon2_t: params.t_cost,
+        argon2_p: params.p_cost,
+        pw_wrap,
+        mnem_wrap: vec![0xbbu8; 60],
+        mnemonic_ack: true,
+        session_timeout_sec: 300,
+        clipboard_clear_sec: 30,
+    };
+    let export_path = dir_dst.path().join("legacy.vault");
+    write_legacy_v0_export(
+        &export_path,
+        MASTER,
+        &params,
+        &pw_salt,
+        &legacy_mnem_salt,
+        &legacy_payload,
+    );
+
+    let (mut dst, _) = make_state(dir_dst.path());
+    import_vault_inner(
+        &mut dst,
+        export_path.to_string_lossy().to_string(),
+        MASTER.into(),
+    )
+    .unwrap();
+
+    let meta = db::read_vault_meta(dst.conn.as_ref().unwrap()).unwrap();
+    assert!(meta.mnem_salt.is_empty());
+    assert!(meta.mnem_wrap.is_empty());
+    assert!(!meta.mnemonic_ack);
+    assert!(
+        dst.session.is_some(),
+        "legacy import unlocks from pw_wrap/master"
+    );
+
+    lock_vault_inner(&mut dst).unwrap();
+    let quick_err = unlock_quick_inner(&mut dst, QUICK_PIN).unwrap_err();
+    assert!(matches!(quick_err, VaultError::Locked));
+    let st = unlock_vault_inner(&mut dst, MASTER, None).unwrap();
+    assert_eq!(st.lock_kind, LockKind::Unlocked);
 }
 
 /// A file the importer can identify as an unsupported version fails with a

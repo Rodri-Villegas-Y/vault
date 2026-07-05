@@ -224,7 +224,7 @@ pub fn decode(bytes: &[u8]) -> Result<ParsedVault, FormatError> {
 /// One encrypted field in the payload. The `ciphertext` is the
 /// `nonce || ciphertext || tag` blob produced by [`crypto::seal`] under the
 /// source vault's DEK — copied verbatim so the imported vault can decrypt it
-/// with the same DEK carried via the payload's `pw_wrap`/`mnem_wrap`.
+/// with the same DEK carried via the payload's `pw_wrap`.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct FieldDto {
     pub field_name: String,
@@ -261,15 +261,15 @@ pub struct ItemDtoV1 {
 ///
 /// Carries everything the importer needs to reconstruct a fully usable
 /// `active.db`: the item/field rows (with raw ciphertext), the source vault's
-/// `pw_wrap`/legacy ignored `mnem_wrap`/`mnemonic_ack`/session config, and the creation
-/// timestamp + Argon2id parameters. The DEK wraps plus the salts in the file
-/// header let the imported vault re-use the SAME DEK so all per-field
-/// ciphertext and master-password recovery path work byte-for-byte.
+/// `pw_wrap`, legacy ignored `mnem_wrap`/`mnemonic_ack`, session config, and the
+/// creation timestamp + Argon2id parameters. The password wrap plus the salt in
+/// the file header let the imported vault re-use the SAME DEK so all per-field
+/// ciphertext and the master-password recovery path work byte-for-byte.
 ///
 /// **Deviation from the literal prompt schema** (which listed only `db_id`,
 /// `created_at`, `items`, and `argon2 m/t/p`): the prompt's schema would not
-/// let the importer reconstruct a working vault — without `pw_wrap` and
-/// `mnem_salt` it has no DEK and no recovery path. The fields below extend the
+/// let the importer reconstruct a working vault — without `pw_wrap` it has no
+/// DEK and no recovery path. The fields below extend the
 /// prompt schema with exactly what `vault_meta` needs at import time.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct VaultPayloadV0 {
@@ -283,12 +283,11 @@ pub struct VaultPayloadV0 {
     /// `pw_salt`). Imported verbatim so the imported vault unlocks with the
     /// same master password.
     pub pw_wrap: Vec<u8>,
-    /// The source vault's `mnem_wrap` (DEK wrapped under the BIP39-entropy KEK
-    /// with `mnem_salt`). Imported verbatim so the BIP39 recovery phrase still
-    /// works after import.
+    /// Legacy mnemonic wrap bytes. Accepted for V0 compatibility, then ignored
+    /// so imported vaults remain master-password-only.
     pub mnem_wrap: Vec<u8>,
-    /// Mnemonic acknowledgement copied through so the imported vault does not
-    /// unexpectedly re-prompt the user.
+    /// Legacy mnemonic acknowledgement. Accepted for V0 compatibility, then
+    /// ignored because the product no longer has a mnemonic confirmation flow.
     pub mnemonic_ack: bool,
     pub session_timeout_sec: u32,
     pub clipboard_clear_sec: u32,
