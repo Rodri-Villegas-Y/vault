@@ -261,10 +261,10 @@ pub struct ItemDtoV1 {
 ///
 /// Carries everything the importer needs to reconstruct a fully usable
 /// `active.db`: the item/field rows (with raw ciphertext), the source vault's
-/// `pw_wrap`/`mnem_wrap`/`mnemonic_ack`/session config, and the creation
+/// `pw_wrap`/legacy ignored `mnem_wrap`/`mnemonic_ack`/session config, and the creation
 /// timestamp + Argon2id parameters. The DEK wraps plus the salts in the file
 /// header let the imported vault re-use the SAME DEK so all per-field
-/// ciphertext and the mnemonic recovery path work byte-for-byte.
+/// ciphertext and master-password recovery path work byte-for-byte.
 ///
 /// **Deviation from the literal prompt schema** (which listed only `db_id`,
 /// `created_at`, `items`, and `argon2 m/t/p`): the prompt's schema would not

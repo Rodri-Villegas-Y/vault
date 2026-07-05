@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../lib/tauri", () => ({
   setupVault: vi.fn(),
   unlockVault: vi.fn(),
-  recoverWithMnemonic: vi.fn(),
   lockVault: vi.fn(),
   sessionStatus: vi.fn(),
   setSessionConfig: vi.fn(),
@@ -21,21 +20,8 @@ vi.mock("../../lib/tauri", () => ({
   listBackups: vi.fn(),
 }));
 
-import {
-  lockVault,
-  recoverWithMnemonic,
-  sessionStatus,
-  setupVault,
-  unlockVault,
-} from "../../lib/tauri";
+import { lockVault, sessionStatus, setupVault, unlockVault } from "../../lib/tauri";
 import { useSessionStore } from "../session";
-
-const MNEMONIC = [
-  "abandon", "ability", "able", "about", "above", "absent",
-  "absorb", "abstract", "absurd", "abuse", "access", "accident",
-  "account", "accuse", "achieve", "acid", "acoustic", "acquire",
-  "across", "act", "action", "actor", "actress", "actual",
-];
 
 function resetStore() {
   useSessionStore.setState({
@@ -43,7 +29,6 @@ function resetStore() {
     config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
     loading: false,
     error: null,
-    mnemonic: null,
   });
 }
 
@@ -106,17 +91,15 @@ describe("session store", () => {
   });
 
   describe("setup", () => {
-    it("stores the mnemonic and flips to unlocked on success", async () => {
+    it("flips to unlocked on successful setup", async () => {
       vi.mocked(setupVault).mockResolvedValueOnce({
         db_path: "/tmp/active.db",
-        mnemonic: MNEMONIC,
       });
       const result = await useSessionStore.getState().setup("super-secret-pw-12");
       expect(setupVault).toHaveBeenCalledWith("super-secret-pw-12");
-      expect(result?.mnemonic).toHaveLength(24);
+      expect(result?.db_path).toBe("/tmp/active.db");
       const s = useSessionStore.getState();
       expect(s.phase).toBe("unlocked");
-      expect(s.mnemonic).toEqual(MNEMONIC);
     });
 
     it("records the error and stays unchanged on failure", async () => {
@@ -124,7 +107,6 @@ describe("session store", () => {
       const result = await useSessionStore.getState().setup("super-secret-pw-12");
       expect(result).toBeNull();
       expect(useSessionStore.getState().error).toContain("already set up");
-      expect(useSessionStore.getState().mnemonic).toBeNull();
     });
   });
 
@@ -154,32 +136,6 @@ describe("session store", () => {
     });
   });
 
-  describe("recover", () => {
-    it("returns true on successful mnemonic recovery", async () => {
-      vi.mocked(recoverWithMnemonic).mockResolvedValueOnce({
-        locked: false,
-        lock_kind: "Unlocked",
-        setup: true,
-        timeout_secs: 300,
-        clipboard_clear_secs: 20,
-        idle_lock_enabled: true,
-      });
-      const ok = await useSessionStore.getState().recover(MNEMONIC);
-      expect(recoverWithMnemonic).toHaveBeenCalledWith(MNEMONIC);
-      expect(ok).toBe(true);
-      expect(useSessionStore.getState().phase).toBe("unlocked");
-    });
-
-    it("returns false on invalid mnemonic", async () => {
-      vi.mocked(recoverWithMnemonic).mockRejectedValueOnce(
-        "invalid mnemonic (cannot unlock)",
-      );
-      const ok = await useSessionStore.getState().recover(["bad", "words"]);
-      expect(ok).toBe(false);
-      expect(useSessionStore.getState().error).toContain("invalid mnemonic");
-    });
-  });
-
   describe("lock", () => {
     it("calls lock_vault and flips to locked", async () => {
       vi.mocked(lockVault).mockResolvedValueOnce(undefined);
@@ -197,16 +153,10 @@ describe("session store", () => {
     });
   });
 
-  describe("markLocked / clearMnemonic / clearError", () => {
+  describe("markLocked / clearError", () => {
     it("markLocked synchronously sets phase to locked", () => {
       useSessionStore.getState().markLocked();
       expect(useSessionStore.getState().phase).toBe("locked");
-    });
-
-    it("clearMnemonic nulls the mnemonic", () => {
-      useSessionStore.setState({ mnemonic: MNEMONIC });
-      useSessionStore.getState().clearMnemonic();
-      expect(useSessionStore.getState().mnemonic).toBeNull();
     });
 
     it("clearError nulls the error", () => {

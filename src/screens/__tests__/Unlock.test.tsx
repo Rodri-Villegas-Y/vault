@@ -5,7 +5,6 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 vi.mock("../../lib/tauri", () => ({
   setupVault: vi.fn(),
   unlockVault: vi.fn(),
-  recoverWithMnemonic: vi.fn(),
   lockVault: vi.fn(),
   sessionStatus: vi.fn(),
   setSessionConfig: vi.fn(),
@@ -27,7 +26,7 @@ vi.mock("../../lib/tauri", () => ({
   },
 }));
 
-import { unlockVault, recoverWithMnemonic } from "../../lib/tauri";
+import { unlockVault } from "../../lib/tauri";
 import { useSessionStore } from "../../store/session";
 import { Unlock } from "../Unlock";
 
@@ -37,7 +36,6 @@ function resetStore() {
     config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
     loading: false,
     error: null,
-    mnemonic: null,
   });
 }
 
@@ -50,6 +48,14 @@ describe("Unlock screen", () => {
   it("does not render the dead new-vault recovery link", () => {
     render(<Unlock />);
     expect(screen.queryByText(/¿Sin bóveda?/)).not.toBeInTheDocument();
+  });
+
+  it("recovery_flow_not_rendered", () => {
+    render(<Unlock />);
+
+    expect(screen.queryByText(/Recuperar con frase/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Frase de recuperación/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Recuperar" })).not.toBeInTheDocument();
   });
 
   it("submits the master password and clears the error on success", async () => {
@@ -111,54 +117,4 @@ describe("Unlock screen", () => {
     });
   });
 
-  it("toggles into mnemonic recovery mode and submits the phrase", async () => {
-    vi.mocked(recoverWithMnemonic).mockResolvedValueOnce({
-      locked: false,
-      lock_kind: "Unlocked",
-      setup: true,
-      timeout_secs: 300,
-      clipboard_clear_secs: 20,
-      idle_lock_enabled: true,
-    });
-    render(<Unlock />);
-
-    // Toggle into recovery mode.
-    fireEvent.click(screen.getByText(/Recuperar con frase/));
-    const textarea = await screen.findByPlaceholderText(
-      "palabra1 palabra2 … palabra24",
-    );
-    expect(screen.getByText("Recuperar")).toBeInTheDocument();
-
-    fireEvent.change(textarea, {
-      target: { value: "word1 word2 word3 word4" },
-    });
-    fireEvent.click(screen.getByText("Recuperar"));
-
-    await waitFor(() => {
-      expect(recoverWithMnemonic).toHaveBeenCalledWith([
-        "word1", "word2", "word3", "word4",
-      ]);
-    });
-    expect(useSessionStore.getState().phase).toBe("unlocked");
-  });
-
-  it("shows a recovery error on an invalid mnemonic", async () => {
-    vi.mocked(recoverWithMnemonic).mockRejectedValueOnce(
-      "invalid mnemonic (cannot unlock)",
-    );
-    render(<Unlock />);
-
-    fireEvent.click(screen.getByText(/Recuperar con frase/));
-    const textarea = await screen.findByPlaceholderText(
-      "palabra1 palabra2 … palabra24",
-    );
-    fireEvent.change(textarea, { target: { value: "bad words" } });
-    fireEvent.click(screen.getByText("Recuperar"));
-
-    await waitFor(() => {
-      expect(
-        screen.getByText("No se pudo recuperar con esa frase."),
-      ).toBeInTheDocument();
-    });
-  });
 });

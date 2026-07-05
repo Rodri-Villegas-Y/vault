@@ -4,7 +4,6 @@ import { render, screen } from "@testing-library/react";
 vi.mock("../../lib/tauri", () => ({
   setupVault: vi.fn(),
   unlockVault: vi.fn(),
-  recoverWithMnemonic: vi.fn(),
   lockVault: vi.fn(),
   sessionStatus: vi.fn(),
   setSessionConfig: vi.fn(),
@@ -48,7 +47,6 @@ function resetStores() {
     config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
     loading: false,
     error: null,
-    mnemonic: null,
   });
   useViewStore.setState({
     current: "List",

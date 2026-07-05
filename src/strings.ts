@@ -17,8 +17,6 @@ export const strings = {
   setup: {
     title: "Configurar bóveda",
     stepPassword: "Contraseña maestra",
-    stepMnemonic: "Frase de recuperación",
-    stepConfirm: "Verificar frase",
     passwordLabel: "Contraseña maestra",
     passwordPlaceholder: "Mínimo 12 caracteres",
     confirmLabel: "Confirmar contraseña",
@@ -35,17 +33,6 @@ export const strings = {
     },
     errorTooShort: "La contraseña debe tener al menos 12 caracteres.",
     errorMismatch: "Las contraseñas no coinciden.",
-    mnemonicTitle: "Guarda esta frase de recuperación",
-    mnemonicWarning:
-      "Si pierdes esta frase y olvidas tu contraseña, pierdes todos tus datos. No hay recuperación posible.",
-    mnemonicHelp: "Anótala en un lugar seguro. No se mostrará de nuevo.",
-    mnemonicCount: (n: number) => `${n} palabras`,
-    ackCheckbox: "Entiendo que si pierdo la frase no podré recuperar mis datos.",
-    ackButton: "He guardado la frase",
-    confirmIntro:
-      "Escribe las palabras en el orden correcto para verificar que las guardaste.",
-    confirmError: "La verificación no coincide. Revísala e inténtalo de nuevo.",
-    confirmRetry: "Mostrar frase de nuevo",
     finish: "Crear bóveda",
     success: "Bóveda creada.",
     errorSetup: "No se pudo crear la bóveda.",
@@ -59,11 +46,6 @@ export const strings = {
     wrongPw: "Contraseña incorrecta.",
     rateLimited: (ms: number) =>
       `Demasiados intentos. Espera ${(ms / 1000).toFixed(1)} s antes de reintentar.`,
-    recoverLink: "¿Olvidaste la contraseña? Recuperar con frase",
-    recoverTitle: "Recuperar con frase de recuperación",
-    recoverInput: "Frase de recuperación (24 palabras separadas por espacio)",
-    recoverSubmit: "Recuperar",
-    recoverError: "No se pudo recuperar con esa frase.",
     cancel: "Cancelar",
     genericError: "No se pudo desbloquear la bóveda.",
   },

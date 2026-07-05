@@ -2,8 +2,8 @@
 //!
 //! - KDF: Argon2id (`m = 64 MiB`, `t = 3`, `p = 4`, per-vault 32-byte salt).
 //! - Cipher: ChaCha20-Poly1305 with a 12-byte random nonce per field.
-//! - Key model: a random 32-byte DEK, wrapped twice — once under a
-//!   password-derived KEK and once under a mnemonic-entropy-derived KEK.
+//! - Key model: a random 32-byte DEK, wrapped under the master-password KEK.
+//!   Quick-PIN wraps are ephemeral in-memory session material only.
 //! - Password generator: OsRng CSPRNG with at-least-one-char-per-enabled-class.
 //!
 //! All in-memory keys are wrapped in [`zeroize::Zeroizing`] so they are wiped
@@ -134,12 +134,11 @@ pub fn generate_salt() -> [u8; ARGON2_SALT_LEN] {
     salt
 }
 
-/// Derive a 32-byte key from `secret` (master password bytes *or* mnemonic
-/// entropy) using Argon2id with `salt` and `params`.
+/// Derive a 32-byte key from a secret using Argon2id with `salt` and `params`.
 ///
 /// The returned key is wrapped in [`Zeroizing`] and is wiped from memory on
 /// drop. The same `(secret, salt, params)` always yields the same key, which
-/// is what makes daily unlock and recovery work.
+/// is what makes master-password unlock work.
 pub fn derive_key(
     secret: &[u8],
     salt: &[u8],
@@ -256,8 +255,8 @@ pub fn generate_dek() -> Zeroizing<[u8; DEK_LEN]> {
 
 /// Wrap (encrypt) a DEK under a KEK. Returns `nonce || ciphertext || tag`.
 ///
-/// `kek` is a key derived from either the master password or the mnemonic
-/// entropy via [`derive_key`].
+/// `kek` is a key derived from either the master password or an ephemeral
+/// in-memory Quick-PIN secret via [`derive_key`].
 pub fn wrap_dek(dek: &[u8], kek: &[u8]) -> Result<Vec<u8>, CryptoError> {
     seal(kek, dek, DEK_WRAP_AAD)
 }
@@ -628,39 +627,6 @@ mod tests {
         let wrapped = wrap_dek(dek.as_slice(), kek.as_slice()).unwrap();
         let unwrapped = unwrap_dek(&wrapped, kek.as_slice()).unwrap();
         assert_eq!(unwrapped.as_slice(), dek.as_slice());
-    }
-
-    #[test]
-    fn dek_wrap_unwrap_round_trip_with_mnemonic_kek() {
-        let params = fast_params();
-        let mnem_salt = generate_salt();
-        let entropy = [0xaau8; 32]; // stand-in for BIP39 entropy in this unit
-        let dek = generate_dek();
-        let kek = derive_key(&entropy, &mnem_salt, &params).unwrap();
-        let wrapped = wrap_dek(dek.as_slice(), kek.as_slice()).unwrap();
-        let unwrapped = unwrap_dek(&wrapped, kek.as_slice()).unwrap();
-        assert_eq!(unwrapped.as_slice(), dek.as_slice());
-    }
-
-    #[test]
-    fn dek_dual_wrap_uses_same_dek() {
-        // The design's key invariant: the SAME DEK is wrapped under both KEKs,
-        // so either unlock path recovers the same data key.
-        let params = fast_params();
-        let pw_salt = generate_salt();
-        let mnem_salt = generate_salt();
-        let dek = generate_dek();
-        let pw_kek = derive_key(b"pw", &pw_salt, &params).unwrap();
-        let mnem_kek = derive_key(&[0xbbu8; 32], &mnem_salt, &params).unwrap();
-        let pw_wrap = wrap_dek(dek.as_slice(), pw_kek.as_slice()).unwrap();
-        let mnem_wrap = wrap_dek(dek.as_slice(), mnem_kek.as_slice()).unwrap();
-        // Two distinct wraps...
-        assert_ne!(pw_wrap, mnem_wrap);
-        // ...but both unwrap to the same DEK.
-        let from_pw = unwrap_dek(&pw_wrap, pw_kek.as_slice()).unwrap();
-        let from_mnem = unwrap_dek(&mnem_wrap, mnem_kek.as_slice()).unwrap();
-        assert_eq!(from_pw.as_slice(), from_mnem.as_slice());
-        assert_eq!(from_pw.as_slice(), dek.as_slice());
     }
 
     #[test]

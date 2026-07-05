@@ -28,7 +28,6 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::bip39::Bip39Error;
 use crate::clipboard::ClipboardBackend;
 use crate::crypto::{self, CryptoError};
 use crate::db::{self, DbError, VaultMeta};
@@ -59,7 +58,6 @@ pub const MIN_TIMEOUT_SEC: u32 = 5;
 pub enum VaultError {
     Crypto(CryptoError),
     Db(DbError),
-    Bip39(Bip39Error),
     /// Clipboard backend reported a failure (e.g. OS clipboard locked).
     Clipboard(String),
     /// No vault is set up on this device (`setup_vault` required first).
@@ -78,8 +76,6 @@ pub enum VaultError {
     RateLimited {
         delay_ms: u64,
     },
-    /// Mnemonic failed to parse / unwrap the DEK.
-    InvalidMnemonic,
     /// Item id does not exist.
     ItemNotFound {
         id: String,
@@ -101,7 +97,6 @@ impl fmt::Display for VaultError {
         match self {
             Self::Crypto(e) => write!(f, "crypto error: {e}"),
             Self::Db(e) => write!(f, "db error: {e}"),
-            Self::Bip39(e) => write!(f, "bip39 error: {e}"),
             Self::Clipboard(e) => write!(f, "clipboard error: {e}"),
             Self::NotSetup => write!(f, "no vault is set up on this device"),
             Self::AlreadySetup => write!(f, "a vault is already set up on this device"),
@@ -115,7 +110,6 @@ impl fmt::Display for VaultError {
             Self::RateLimited { delay_ms } => {
                 write!(f, "unlock failed; rate-limited, retry after {delay_ms} ms")
             }
-            Self::InvalidMnemonic => write!(f, "invalid mnemonic (cannot unlock)"),
             Self::ItemNotFound { id } => write!(f, "item not found: {id}"),
             Self::InvalidConfig(msg) => write!(f, "invalid session config: {msg}"),
             Self::Stub(name) => write!(f, "{name} is not implemented yet"),
@@ -135,11 +129,6 @@ impl From<CryptoError> for VaultError {
 impl From<DbError> for VaultError {
     fn from(e: DbError) -> Self {
         Self::Db(e)
-    }
-}
-impl From<Bip39Error> for VaultError {
-    fn from(e: Bip39Error) -> Self {
-        Self::Bip39(e)
     }
 }
 impl From<FormatError> for VaultError {

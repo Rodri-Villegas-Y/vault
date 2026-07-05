@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: E6 (task 5.6 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6 / 26 total
+**Latest completed slice**: E7 (task 5.7 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7 / 26 total
 
 ## Completed Tasks
 
@@ -27,6 +27,43 @@
 - [x] 5.4 Added `unlock_quick` IPC command and `unlock_quick_inner` to resume only from idle-locked quick material, reject full-lock quick unlocks, preserve `quick_wrap` on wrong PIN, and apply deterministic `quick_failure` backoff from 250ms to 10s.
 - [x] 5.5 Added persisted `idle_lock_enabled` session config, defaulting missing meta to enabled; disabled idle-lock returns `NoAction` while preserving the real timeout, and Settings now writes the toggle through `set_session_config`.
 - [x] 5.6 Added optional Quick-PIN minting to setup and master unlock: valid 4–6 digit PINs derive a fresh in-memory `quick_salt`, wrap the live DEK into ephemeral `quick_wrap`, and preserve the no-PIN master unlock path.
+- [x] 5.7 Removed BIP39 from active product flow: deleted Rust BIP39 module/dependency, removed setup mnemonic display/confirmation, removed mnemonic recovery command/UI/store path, and made new vault setup write empty legacy mnemonic meta.
+
+## Slice E7 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/bip39.rs`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` | Deleted/Modified | Removed the BIP39 module and crate dependency from the active product build. |
+| `src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/session.rs` | Modified | Removed `recover_with_mnemonic`, BIP39 error plumbing, and `SetupResult.mnemonic`; setup now writes empty `mnem_salt`/`mnem_wrap` and `mnemonic_ack=false`. |
+| `src/screens/Setup.tsx`, `src/screens/Unlock.tsx`, `src/store/session.ts`, `src/lib/tauri.ts`, `src/types.ts`, `src/strings.ts` | Modified | Removed setup mnemonic display/confirmation, frontend mnemonic storage, and recovery UI/action surface. |
+| `src-tauri/tests/integration.rs`, frontend tests | Modified | Added/updated RED anchors `setup_vault_no_mnemonic_displayed`, `recovery_flow_not_rendered`, and backend no-mnemonic-meta coverage; removed obsolete mnemonic recovery tests. |
+| `openspec/changes/vault-ux-phase2/tasks.md`, `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Marked task 5.7 complete and merged Slice E7 progress while preserving prior Slice E6 history. |
+
+## Slice E7 TDD Evidence
+
+- RED: `npm test -- src/screens/__tests__/Setup.test.tsx src/screens/__tests__/Unlock.test.tsx` failed on `setup_vault_no_mnemonic_displayed` and `recovery_flow_not_rendered` while setup still advanced to mnemonic steps and Unlock still rendered recovery mode.
+- GREEN/REFACTOR: targeted setup/unlock/session tests passed after removing mnemonic UI/state/recovery flow, and backend targeted coverage passed after setup wrote empty legacy mnemonic meta.
+
+## Slice E7 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml setup_vault_writes_no_mnemonic_recovery_material` — passed after backend implementation.
+- `npm test -- src/screens/__tests__/Setup.test.tsx src/screens/__tests__/Unlock.test.tsx src/store/__tests__/session.test.ts` — passed (21 tests).
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (87 lib tests, 31 integration tests, doc-tests passed).
+- `npm test` — passed (73 tests).
+- `npm run test:e2e` — passed (3 tests).
+- `npm run build` — passed.
+
+## Slice E7 Deviations / Notes
+
+- Review budget note: task 5.7 is deletion-heavy and currently exceeds the 400 changed-line budget when deletions are counted, largely due mandatory deletion of `src-tauri/src/bip39.rs` and removal of obsolete mnemonic/recovery tests/UI. Scope remains task 5.7 only; no task 5.8 import behavior or Slice F shortcuts were implemented.
+
+## Slice E7 Security Invariants
+
+- New setup generates no mnemonic, returns no mnemonic over IPC, stores no mnemonic in frontend state, and requires no mnemonic confirmation.
+- No recovery command or recovery UI is registered/rendered; the only at-rest recovery path is master password + persisted `pw_wrap`.
+- New vaults write empty legacy `mnem_salt`/`mnem_wrap` and `mnemonic_ack=false`; legacy fields remain tolerated for compatibility/import storage shape but are not used for recovery.
+- Quick-PIN material remains ephemeral and in-memory only; task 5.7 did not alter Quick-PIN validation, wrapping, or full-lock zeroization semantics.
 
 ## Slice E6 Files Changed
 

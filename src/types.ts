@@ -27,8 +27,6 @@ export interface SessionStatus {
 /** `commands::SetupResult` — returned by `setup_vault`. */
 export interface SetupResult {
   db_path: string;
-  /** 24-word BIP39 recovery phrase. Shown ONCE, never persisted or re-shown. */
-  mnemonic: string[];
 }
 
 /** `commands::IdlingPayload` — emitted on `vault://idling`. */

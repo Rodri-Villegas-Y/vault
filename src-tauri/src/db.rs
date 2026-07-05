@@ -2,9 +2,9 @@
 //!
 //! Three tables (format version 1):
 //! - [`vault_meta`](#schema): key-value store for `db_id`, per-vault salts
-//!   (`pw_salt`, `mnem_salt`), Argon2id params (`m`, `t`, `p`), wrapped DEKs
-//!   (`pw_wrap`, `mnem_wrap`), mnemonic acknowledgement, timestamps, format
-//!   version, and session config (idle timeout, clipboard clear seconds).
+//!   (`pw_salt`, plus legacy ignored `mnem_salt`), Argon2id params (`m`, `t`,
+//!   `p`), the master-password DEK wrap (`pw_wrap`), legacy ignored
+//!   `mnem_wrap`/`mnemonic_ack`, timestamps, format version, and session config.
 //! - [`items`](#schema): plaintext item metadata — `id` (UUIDv4), `category`
 //!   (`login` | `card` | `note`), `created_at`, `updated_at`, `icon_key`.
 //! - [`item_fields`](#schema): per-field encrypted values. Each row stores the
@@ -405,12 +405,12 @@ pub fn write_vault_meta(conn: &Connection, meta: &VaultMeta) -> Result<(), DbErr
 pub fn read_vault_meta(conn: &Connection) -> Result<VaultMeta, DbError> {
     let db_id = meta_get_text(conn, META_DB_ID)?.ok_or(DbError::VaultNotInitialized)?;
     let pw_salt = meta_get_blob(conn, META_PW_SALT)?.ok_or(DbError::VaultNotInitialized)?;
-    let mnem_salt = meta_get_blob(conn, META_MNEM_SALT)?.ok_or(DbError::VaultNotInitialized)?;
+    let mnem_salt = meta_get_blob(conn, META_MNEM_SALT)?.unwrap_or_default();
     let argon2_m = meta_get_i64(conn, META_ARGON2_M)?.ok_or(DbError::VaultNotInitialized)? as u32;
     let argon2_t = meta_get_i64(conn, META_ARGON2_T)?.ok_or(DbError::VaultNotInitialized)? as u32;
     let argon2_p = meta_get_i64(conn, META_ARGON2_P)?.ok_or(DbError::VaultNotInitialized)? as u32;
     let pw_wrap = meta_get_blob(conn, META_PW_WRAP)?.ok_or(DbError::VaultNotInitialized)?;
-    let mnem_wrap = meta_get_blob(conn, META_MNEM_WRAP)?.ok_or(DbError::VaultNotInitialized)?;
+    let mnem_wrap = meta_get_blob(conn, META_MNEM_WRAP)?.unwrap_or_default();
     let mnemonic_ack = meta_get_i64(conn, META_MNEMONIC_ACK)?.unwrap_or(0) != 0;
     let created_at = meta_get_i64(conn, META_CREATED_AT)?.ok_or(DbError::VaultNotInitialized)?;
     let fmt_version =

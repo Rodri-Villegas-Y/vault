@@ -5,7 +5,6 @@ import userEvent from "@testing-library/user-event";
 vi.mock("../../lib/tauri", () => ({
   setupVault: vi.fn(),
   unlockVault: vi.fn(),
-  recoverWithMnemonic: vi.fn(),
   lockVault: vi.fn(),
   sessionStatus: vi.fn(),
   setSessionConfig: vi.fn(),

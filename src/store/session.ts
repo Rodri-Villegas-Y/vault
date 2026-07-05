@@ -1,13 +1,7 @@
 import { create } from "zustand";
 
 import type { IdlingPayload, SessionStatus, SetupResult } from "../types";
-import {
-  lockVault,
-  recoverWithMnemonic,
-  sessionStatus,
-  setupVault,
-  unlockVault,
-} from "../lib/tauri";
+import { lockVault, sessionStatus, setupVault, unlockVault } from "../lib/tauri";
 
 // Session store — the frontend's mirror of the Rust `VaultState` session.
 //
@@ -36,28 +30,22 @@ interface SessionState {
   loading: boolean;
   /** Last user-facing error string (Spanish, already localized at source). */
   error: string | null;
-  /** Mnemonic returned by a successful setup — shown ONCE then cleared. */
-  mnemonic: string[] | null;
   /** Latest idle warning payload from the backend idle watcher. */
   idleWarning: IdlingPayload | null;
 
   // --- actions ---
   /** On app mount: ask the backend what state we're in. */
   checkStatus: () => Promise<void>;
-  /** First-run setup: master password → backend creates vault + mnemonic. */
+  /** First-run setup: master password → backend creates vault. */
   setup: (masterPassword: string) => Promise<SetupResult | null>;
   /** Daily unlock: master password → backend re-derives key. */
   unlock: (masterPassword: string) => Promise<boolean>;
-  /** Recovery path: 24-word BIP39 → backend unwraps DEK via mnem_wrap. */
-  recover: (mnemonic: string[]) => Promise<boolean>;
   /** Manual or auto lock: tell backend to drop the DEK. */
   lock: () => Promise<void>;
   /** Local-only: switch phase to locked (used by the vault://locked event). */
   markLocked: () => void;
   /** Set or clear the idle warning shown by <App />. */
   setIdleWarning: (p: IdlingPayload | null) => void;
-  /** Clear the one-time mnemonic from store memory after the user acknowledges. */
-  clearMnemonic: () => void;
   /** Clear the last error. */
   clearError: () => void;
 }
@@ -78,7 +66,6 @@ export const useSessionStore = create<SessionState>((set) => ({
   config: INITIAL_CONFIG,
   loading: false,
   error: null,
-  mnemonic: null,
   idleWarning: null,
 
   checkStatus: async () => {
@@ -109,12 +96,8 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ loading: true, error: null });
     try {
       const result = await setupVault(masterPassword);
-      // Keep the mnemonic in store memory only long enough for the Setup
-      // screen to display it. clearMnemonic() is called once the user
-      // acknowledges; it is NOT persisted anywhere.
       set({
         phase: "unlocked",
-        mnemonic: result.mnemonic,
         loading: false,
       });
       return result;
@@ -153,29 +136,6 @@ export const useSessionStore = create<SessionState>((set) => ({
     }
   },
 
-  recover: async (mnemonic) => {
-    set({ loading: true, error: null });
-    try {
-      const s = await recoverWithMnemonic(mnemonic);
-      set({
-        phase: derivePhase(s),
-        config: {
-          timeout_secs: s.timeout_secs,
-          clipboard_clear_secs: s.clipboard_clear_secs,
-          idle_lock_enabled: s.idle_lock_enabled,
-        },
-        loading: false,
-      });
-      return !s.locked;
-    } catch (e) {
-      set({
-        loading: false,
-        error: String(e instanceof Error ? e.message : e),
-      });
-      return false;
-    }
-  },
-
   lock: async () => {
     set({ loading: true, error: null });
     try {
@@ -194,6 +154,5 @@ export const useSessionStore = create<SessionState>((set) => ({
 
   markLocked: () => set({ phase: "locked", idleWarning: null }),
   setIdleWarning: (p) => set({ idleWarning: p }),
-  clearMnemonic: () => set({ mnemonic: null }),
   clearError: () => set({ error: null }),
 }));

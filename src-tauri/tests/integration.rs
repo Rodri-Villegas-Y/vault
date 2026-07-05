@@ -14,14 +14,14 @@ use vault_lib::clipboard::ClipboardBackend;
 use vault_lib::commands::{
     copy_field_inner, create_item_inner, delete_item_inner, export_vault_inner, get_item_inner,
     idle_tick_inner, import_vault_inner, list_backups_inner, list_items_inner, lock_vault_inner,
-    recover_with_mnemonic_inner, search_items_inner, session_status_inner, set_favorite_inner,
-    set_session_config_inner, setup_vault_with_params, setup_vault_with_params_and_quick_pin,
-    switch_to_backup_inner, unlock_quick_inner, unlock_vault_inner, update_item_inner,
-    IdlingPayload,
+    search_items_inner, session_status_inner, set_favorite_inner, set_session_config_inner,
+    setup_vault_with_params, setup_vault_with_params_and_quick_pin, switch_to_backup_inner,
+    unlock_quick_inner, unlock_vault_inner, update_item_inner, IdlingPayload,
 };
 use vault_lib::crypto::{
     derive_quick_kek, generate_password, wrap_dek, Argon2Params, PasswordGenOptions,
 };
+use vault_lib::db;
 use vault_lib::session::{
     lock_session, now_unix_secs, FailureState, IdleActionResult, LockKind, LockSessionKind,
     VaultError, VaultState,
@@ -153,7 +153,6 @@ fn setup_unlock_create_get_lock_round_trip() {
 
     // Setup with fast params.
     let setup = setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
-    assert_eq!(setup.mnemonic.len(), 24);
     assert!(Path::new(&setup.db_path).exists());
     let st = session_status_inner(&mut state).unwrap();
     assert!(!st.locked && st.setup);
@@ -184,6 +183,21 @@ fn setup_unlock_create_get_lock_round_trip() {
     assert!(!st.locked);
     let detail = get_item_inner(&mut state, id.clone()).unwrap();
     assert_eq!(detail.fields.get("password").unwrap(), "s3cret-pw!");
+}
+
+#[test]
+fn setup_vault_writes_no_mnemonic_recovery_material() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+
+    let setup = setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+
+    assert!(Path::new(&setup.db_path).exists());
+    let conn = state.conn.as_ref().expect("setup opens connection");
+    let meta = db::read_vault_meta(conn).unwrap();
+    assert!(meta.mnem_salt.is_empty());
+    assert!(meta.mnem_wrap.is_empty());
+    assert!(!meta.mnemonic_ack);
 }
 
 #[test]
@@ -481,41 +495,6 @@ fn guarded_clear_direct_does_nothing_when_vault_owns_nothing() {
     let cleared = vault_lib::clipboard::guarded_clear(state.clipboard.as_ref(), &owner).unwrap();
     assert!(!cleared);
     assert_eq!(cb.last_set().as_deref(), Some("pre-existing"));
-}
-
-// ---------------------------------------------------------------------------
-// Recovery via mnemonic
-// ---------------------------------------------------------------------------
-
-#[test]
-fn recover_with_mnemonic_unlocks() {
-    let dir = TestDir::new();
-    let (mut state, _cb) = make_state(dir.path());
-    let setup = setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
-    lock_vault_inner(&mut state).unwrap();
-    assert!(state.session.is_none());
-
-    let st = recover_with_mnemonic_inner(&mut state, &setup.mnemonic).unwrap();
-    assert!(!st.locked);
-    assert!(state.session.is_some());
-
-    // After recovery, CRUD works (the mnemonic path unwrapped the same DEK).
-    let mut fields = HashMap::new();
-    fields.insert("title".to_string(), "AfterRecover".to_string());
-    let id = create_item_inner(&mut state, "note".to_string(), fields).unwrap();
-    let d = get_item_inner(&mut state, id).unwrap();
-    assert_eq!(d.fields.get("title").unwrap(), "AfterRecover");
-}
-
-#[test]
-fn recover_with_garbage_mnemonic_fails() {
-    let dir = TestDir::new();
-    let (mut state, _cb) = make_state(dir.path());
-    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
-    lock_vault_inner(&mut state).unwrap();
-    let bad: Vec<String> = (0..24).map(|i| format!("word{i}")).collect();
-    let err = recover_with_mnemonic_inner(&mut state, &bad).unwrap_err();
-    assert!(matches!(err, VaultError::Bip39(_)), "got {err}");
 }
 
 // ---------------------------------------------------------------------------

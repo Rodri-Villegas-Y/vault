@@ -38,7 +38,7 @@ export const VAULT_EVENTS = {
 // Session / setup commands
 // ---------------------------------------------------------------------------
 
-/** `setup_vault(master_password)` → `SetupResult { db_path, mnemonic[] }`. */
+/** `setup_vault(master_password)` → `SetupResult { db_path }`. */
 export function setupVault(masterPassword: string): Promise<SetupResult> {
   return invoke<SetupResult>("setup_vault", { masterPassword });
 }
@@ -54,11 +54,6 @@ export function setupVault(masterPassword: string): Promise<SetupResult> {
  */
 export function unlockVault(masterPassword: string): Promise<SessionStatus> {
   return invoke<SessionStatus>("unlock_vault", { masterPassword });
-}
-
-/** `recover_with_mnemonic(mnemonic)` → `SessionStatus`. */
-export function recoverWithMnemonic(mnemonic: string[]): Promise<SessionStatus> {
-  return invoke<SessionStatus>("recover_with_mnemonic", { mnemonic });
 }
 
 /** `lock_vault()` → `()`. Emits `vault://locked` from the backend. */

@@ -21,7 +21,6 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-pub mod bip39;
 pub mod clipboard;
 pub mod commands;
 pub mod crypto;
@@ -110,15 +109,6 @@ fn unlock_quick(pin: String, state: State<'_, Mutex<VaultState>>) -> Result<Sess
         std::thread::sleep(Duration::from_millis(delay_ms));
     }
     Err(to_err(VaultError::RateLimited { delay_ms }))
-}
-
-#[tauri::command]
-fn recover_with_mnemonic(
-    mnemonic: Vec<String>,
-    state: State<'_, Mutex<VaultState>>,
-) -> Result<SessionStatus, String> {
-    let mut s = lock_state(&state);
-    commands::recover_with_mnemonic_inner(&mut s, &mnemonic).map_err(to_err)
 }
 
 #[tauri::command]
@@ -426,7 +416,6 @@ pub fn run() {
             setup_vault,
             unlock_vault,
             unlock_quick,
-            recover_with_mnemonic,
             lock_vault,
             session_status,
             set_session_config,

@@ -15,7 +15,6 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bip39;
 use crate::clipboard::guarded_copy;
 use crate::crypto::{self, Argon2Params, PasswordGenOptions};
 use crate::db::{self, ItemDetail, VaultMeta};
@@ -30,13 +29,10 @@ use crate::session::{
 // IPC DTOs
 // ===========================================================================
 
-/// Result of `setup_vault`: the vault's DB path and the one-time BIP39
-/// recovery mnemonic. The mnemonic is shown to the user exactly ONCE.
+/// Result of `setup_vault`: the vault's DB path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupResult {
     pub db_path: String,
-    /// 24-word BIP39 recovery phrase. Never persisted or re-displayed.
-    pub mnemonic: Vec<String>,
 }
 
 /// Snapshot of session state returned by `session_status` and `unlock_vault`.
@@ -149,8 +145,8 @@ pub fn setup_vault_inner(
 /// `params` so the integration suite runs in seconds; production always uses
 /// [`Argon2Params::default`].
 ///
-/// Steps: validate password, ensure no existing vault, gen salts + DEK + BIP39
-/// mnemonic, derive both KEKs, dual-wrap the DEK, write `vault_meta`, open the
+/// Steps: validate password, ensure no existing vault, gen salt + DEK, derive
+/// the master-password KEK, wrap the DEK once, write `vault_meta`, open the
 /// session. Validates the vault-setup spec scenarios.
 pub fn setup_vault_with_params(
     state: &mut VaultState,
@@ -178,27 +174,22 @@ pub fn setup_vault_with_params_and_quick_pin(
     let conn = db::open(&active)?;
 
     let pw_salt = crypto::generate_salt();
-    let mnem_salt = crypto::generate_salt();
     let dek = crypto::generate_dek();
 
-    let mnemonic = bip39::generate_mnemonic()?;
-    let entropy = bip39::mnemonic_to_entropy(&mnemonic)?;
     let pw_kek = crypto::derive_key(master_password.as_bytes(), &pw_salt, params)?;
-    let mnem_kek = crypto::derive_key(entropy.as_slice(), &mnem_salt, params)?;
     let pw_wrap = crypto::wrap_dek(dek.as_slice(), pw_kek.as_slice())?;
-    let mnem_wrap = crypto::wrap_dek(dek.as_slice(), mnem_kek.as_slice())?;
 
     let now = now_unix_secs() as i64;
     let meta = VaultMeta {
         db_id: db::gen_uuid_v4(),
         pw_salt: pw_salt.to_vec(),
-        mnem_salt: mnem_salt.to_vec(),
+        mnem_salt: Vec::new(),
         argon2_m: params.m_cost,
         argon2_t: params.t_cost,
         argon2_p: params.p_cost,
         pw_wrap,
-        mnem_wrap,
-        mnemonic_ack: true,
+        mnem_wrap: Vec::new(),
+        mnemonic_ack: false,
         created_at: now,
         fmt_version: db::FMT_VERSION,
         session_timeout_sec: state.config.timeout_sec,
@@ -214,8 +205,6 @@ pub fn setup_vault_with_params_and_quick_pin(
     // purpose, so setup is responsible for keeping them in sync.
     db::set_active(&state.vault_dir, active.clone(), meta.db_id.clone())?;
 
-    let words = bip39::mnemonic_words(&mnemonic);
-
     let now_u = now_unix_secs();
     let mut session = AppSession::new(dek, now_u);
     if let Some(pin) = quick_pin {
@@ -227,7 +216,6 @@ pub fn setup_vault_with_params_and_quick_pin(
 
     Ok(SetupResult {
         db_path: active.to_string_lossy().to_string(),
-        mnemonic: words,
     })
 }
 
@@ -355,32 +343,6 @@ pub fn unlock_quick_inner(state: &mut VaultState, pin: &str) -> Result<SessionSt
             Err(VaultError::RateLimited { delay_ms: delay })
         }
     }
-}
-
-/// Unlock the vault via the BIP39 recovery mnemonic (recovery-only path per
-/// design — never used for daily unlock). Parses the words to entropy,
-/// derives the mnemonic KEK, and unwraps the mnemonic-wrapped DEK.
-pub fn recover_with_mnemonic_inner(
-    state: &mut VaultState,
-    mnemonic_words: &[String],
-) -> Result<SessionStatus, VaultError> {
-    let meta = load_meta_and_config(state)?;
-    let mnemonic = bip39::parse_mnemonic_words(mnemonic_words)?;
-    let entropy = bip39::mnemonic_to_entropy(&mnemonic)?;
-    let params = params_from_meta(&meta);
-    let mnem_kek = crypto::derive_key(entropy.as_slice(), &meta.mnem_salt, &params)?;
-    let dek = crypto::unwrap_dek(&meta.mnem_wrap, mnem_kek.as_slice())?;
-    state.session = Some(AppSession::new(dek, now_unix_secs()));
-    state.idle_locked = None;
-    state.failure.reset();
-    Ok(SessionStatus {
-        locked: false,
-        lock_kind: LockKind::Unlocked,
-        setup: true,
-        timeout_secs: state.config.timeout_sec,
-        clipboard_clear_secs: state.config.clipboard_clear_sec,
-        idle_lock_enabled: state.config.idle_lock_enabled,
-    })
 }
 
 /// Manual lock. Manual locks are full locks: zeroize the DEK, drop any retained
@@ -715,7 +677,9 @@ pub fn export_vault_inner(
     let mut pw_salt = [0u8; crypto::ARGON2_SALT_LEN];
     pw_salt.copy_from_slice(&meta.pw_salt);
     let mut mnem_salt = [0u8; crypto::ARGON2_SALT_LEN];
-    mnem_salt.copy_from_slice(&meta.mnem_salt);
+    if meta.mnem_salt.len() == crypto::ARGON2_SALT_LEN {
+        mnem_salt.copy_from_slice(&meta.mnem_salt);
+    }
     let params = params_from_meta(&meta);
 
     let bytes =
