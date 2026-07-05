@@ -15,8 +15,9 @@ use vault_lib::commands::{
     copy_field_inner, create_item_inner, delete_item_inner, export_vault_inner, get_item_inner,
     idle_tick_inner, import_vault_inner, list_backups_inner, list_items_inner, lock_vault_inner,
     recover_with_mnemonic_inner, search_items_inner, session_status_inner, set_favorite_inner,
-    set_session_config_inner, setup_vault_with_params, switch_to_backup_inner, unlock_quick_inner,
-    unlock_vault_inner, update_item_inner, IdlingPayload,
+    set_session_config_inner, setup_vault_with_params, setup_vault_with_params_and_quick_pin,
+    switch_to_backup_inner, unlock_quick_inner, unlock_vault_inner, update_item_inner,
+    IdlingPayload,
 };
 use vault_lib::crypto::{
     derive_quick_kek, generate_password, wrap_dek, Argon2Params, PasswordGenOptions,
@@ -179,10 +180,23 @@ fn setup_unlock_create_get_lock_round_trip() {
     assert!(state.session.is_none());
 
     // Re-unlock with the correct password re-derives the same DEK.
-    let st = unlock_vault_inner(&mut state, MASTER).unwrap();
+    let st = unlock_vault_inner(&mut state, MASTER, None).unwrap();
     assert!(!st.locked);
     let detail = get_item_inner(&mut state, id.clone()).unwrap();
     assert_eq!(detail.fields.get("password").unwrap(), "s3cret-pw!");
+}
+
+#[test]
+fn setup_mints_quick_wrap_when_quick_pin_is_supplied() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+
+    setup_vault_with_params_and_quick_pin(&mut state, MASTER, Some(QUICK_PIN), &fast_params())
+        .unwrap();
+
+    let session = state.session.as_ref().expect("session after setup");
+    assert!(session.quick_wrap.is_some());
+    assert_ne!(session.quick_salt, [0; 32]);
 }
 
 #[test]
@@ -222,7 +236,7 @@ fn unlock_wrong_password_is_rate_limited_and_backoff_grows() {
     // Consecutive wrong passwords return RateLimited with growing delay.
     let mut delays = Vec::new();
     for _ in 0..3 {
-        let err = unlock_vault_inner(&mut state, "wrong-password-x").unwrap_err();
+        let err = unlock_vault_inner(&mut state, "wrong-password-x", None).unwrap_err();
         match err {
             VaultError::RateLimited { delay_ms } => delays.push(delay_ms),
             other => panic!("expected rate limit, got {other:?}"),
@@ -235,9 +249,9 @@ fn unlock_wrong_password_is_rate_limited_and_backoff_grows() {
     assert!(delays.windows(2).all(|w| w[1] > w[0]));
 
     // A successful unlock resets the counter so the next failure starts fresh.
-    unlock_vault_inner(&mut state, MASTER).unwrap();
+    unlock_vault_inner(&mut state, MASTER, None).unwrap();
     lock_vault_inner(&mut state).unwrap();
-    let err = unlock_vault_inner(&mut state, "wrong-password-x").unwrap_err();
+    let err = unlock_vault_inner(&mut state, "wrong-password-x", None).unwrap_err();
     match err {
         VaultError::RateLimited { delay_ms } => assert_eq!(delay_ms, FailureState::BASE_DELAY_MS),
         other => panic!("expected rate limit, got {other:?}"),
@@ -319,7 +333,7 @@ fn wrong_quick_pin_rate_limit_progression() {
 fn unlock_without_setup_is_not_setup() {
     let dir = TestDir::new();
     let (mut state, _cb) = make_state(dir.path());
-    let err = unlock_vault_inner(&mut state, MASTER).unwrap_err();
+    let err = unlock_vault_inner(&mut state, MASTER, None).unwrap_err();
     assert!(matches!(err, VaultError::NotSetup), "got {err}");
 }
 
@@ -372,6 +386,32 @@ fn disable_idle_lock_no_idle_locks() {
     assert!(state.config.idle_lock_enabled);
     let r = idle_tick_inner(&mut state, t0 + 3_601).unwrap();
     assert!(matches!(r, IdleActionResult::Locked { .. }));
+}
+
+#[test]
+fn unlock_mints_quick_wrap_regardless_of_idle_lock_setting() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+    set_session_config_inner(&mut state, Some(60), None, Some(false)).unwrap();
+    lock_vault_inner(&mut state).unwrap();
+
+    let st = unlock_vault_inner(&mut state, MASTER, Some(QUICK_PIN)).unwrap();
+
+    assert_eq!(st.lock_kind, LockKind::Unlocked);
+    assert!(!st.idle_lock_enabled);
+    let session = state.session.as_ref().expect("session after unlock");
+    assert!(
+        session.quick_wrap.is_some(),
+        "valid quick PIN must mint ephemeral quick_wrap even when idle-lock is disabled"
+    );
+    assert_ne!(session.quick_salt, [0; 32]);
+
+    let t0 = now_unix_secs();
+    state.session.as_ref().unwrap().bump_activity(t0);
+    let r = idle_tick_inner(&mut state, t0 + 3_600).unwrap();
+    assert_eq!(r, IdleActionResult::NoAction);
+    assert!(state.session.as_ref().unwrap().quick_wrap.is_some());
 }
 
 #[test]
@@ -662,7 +702,7 @@ fn import_into_empty_dir_loads_imported_vault_as_active() {
     // SAME master password (the imported pw_wrap + pw_salt come from the
     // envelope header verbatim).
     lock_vault_inner(&mut dst).unwrap();
-    let st = unlock_vault_inner(&mut dst, MASTER).unwrap();
+    let st = unlock_vault_inner(&mut dst, MASTER, None).unwrap();
     assert!(!st.locked);
     let d = get_item_inner(&mut dst, id.clone()).unwrap();
     assert_eq!(d.fields.get("password").unwrap(), "p@ssw0rd");
@@ -716,7 +756,7 @@ fn import_into_existing_dir_demotes_current_active_to_backup() {
     // ones are now in the backup slot.
     switch_to_backup_inner(&mut a).unwrap();
     lock_vault_inner(&mut a).unwrap();
-    let _ = unlock_vault_inner(&mut a, MASTER).unwrap();
+    let _ = unlock_vault_inner(&mut a, MASTER, None).unwrap();
     let d = get_item_inner(&mut a, orig_id.clone()).unwrap();
     assert_eq!(d.fields.get("title").unwrap(), "Original");
 }

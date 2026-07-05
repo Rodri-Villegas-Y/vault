@@ -2,8 +2,8 @@
 
 **Mode**: Strict TDD
 **Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: E5 (task 5.5 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5 / 26 total
+**Latest completed slice**: E6 (task 5.6 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6 / 26 total
 
 ## Completed Tasks
 
@@ -26,6 +26,43 @@
 - [x] 5.3 Added `derive_quick_kek` with dedicated Quick-PIN Argon2id constants m=64MiB/t=6/p=4, using the existing cryptographically random 32-byte salt support for `quick_salt`.
 - [x] 5.4 Added `unlock_quick` IPC command and `unlock_quick_inner` to resume only from idle-locked quick material, reject full-lock quick unlocks, preserve `quick_wrap` on wrong PIN, and apply deterministic `quick_failure` backoff from 250ms to 10s.
 - [x] 5.5 Added persisted `idle_lock_enabled` session config, defaulting missing meta to enabled; disabled idle-lock returns `NoAction` while preserving the real timeout, and Settings now writes the toggle through `set_session_config`.
+- [x] 5.6 Added optional Quick-PIN minting to setup and master unlock: valid 4–6 digit PINs derive a fresh in-memory `quick_salt`, wrap the live DEK into ephemeral `quick_wrap`, and preserve the no-PIN master unlock path.
+
+## Slice E6 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/commands.rs` | Modified | Added optional `quick_pin` to setup/master unlock internals, factored `mint_quick_wrap`, generated a fresh `quick_salt` via `crypto::generate_salt()`, and left import auto-unlock/master-only paths on `None`. |
+| `src-tauri/src/lib.rs` | Modified | Extended `setup_vault` and `unlock_vault` IPC wrappers with optional `quick_pin` passthrough while preserving callers that omit it. |
+| `src-tauri/tests/integration.rs` | Modified | Added RED anchor `unlock_mints_quick_wrap_regardless_of_idle_lock_setting`, setup quick-wrap coverage, and updated master-unlock call sites to pass `None` where no Quick PIN is supplied. |
+| `openspec/changes/vault-ux-phase2/tasks.md` | Modified | Marked task 5.6 complete only. |
+| `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Merged Slice E6 progress while preserving prior E5/E4/E3/E2/E1/D/C history. |
+
+## Slice E6 TDD Evidence
+
+- RED: `cargo test --manifest-path src-tauri/Cargo.toml unlock_mints_quick_wrap_regardless_of_idle_lock_setting` failed because `unlock_vault_inner` did not accept `quick_pin: Option<&str>`.
+- GREEN/REFACTOR: targeted quick-wrap tests passed after adding optional Quick-PIN minting for setup/master unlock and preserving master-only `None` paths.
+
+## Slice E6 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml unlock_mints_quick_wrap_regardless_of_idle_lock_setting` — RED failed as expected, then passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml quick_wrap` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml unlock_quick` — passed.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (98 lib tests, 32 integration tests, doc-tests passed).
+- Frontend/e2e/build were not run because Slice E6 changed only Rust backend command/session behavior plus OpenSpec progress artifacts.
+
+## Slice E6 Deviations / Notes
+
+- None — implementation matches task 5.6 only. It deliberately does not implement BIP39 removal from task 5.7, import recovery changes from task 5.8, Settings/UI Quick-PIN setup, or Slice F shortcuts.
+
+## Slice E6 Security Invariants
+
+- A valid supplied Quick PIN mints `quick_wrap` only in memory and assigns a fresh nonzero `quick_salt` from `crypto::generate_salt()`; neither value is persisted.
+- No Quick PIN supplied preserves the existing master unlock/setup behavior (`quick_wrap = None`) for the transition period.
+- Invalid Quick PINs are rejected before quick material is installed.
+- Disabled idle-lock does not skip Quick-PIN minting; it only prevents idle-watch-triggered locks, so re-enabling idle-lock within the same session does not require another master unlock.
+- Import auto-unlock remains master-password-only and does not mint quick material implicitly.
 
 ## Slice E5 Files Changed
 

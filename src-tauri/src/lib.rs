@@ -67,20 +67,22 @@ fn lock_state<'a>(
 #[tauri::command]
 fn setup_vault(
     master_password: String,
+    quick_pin: Option<String>,
     state: State<'_, Mutex<VaultState>>,
 ) -> Result<SetupResult, String> {
     let mut s = lock_state(&state);
-    commands::setup_vault_inner(&mut s, &master_password).map_err(to_err)
+    commands::setup_vault_inner(&mut s, &master_password, quick_pin.as_deref()).map_err(to_err)
 }
 
 #[tauri::command]
 fn unlock_vault(
     master_password: String,
+    quick_pin: Option<String>,
     state: State<'_, Mutex<VaultState>>,
 ) -> Result<SessionStatus, String> {
     let delay_ms = {
         let mut s = lock_state(&state);
-        match commands::unlock_vault_inner(&mut s, &master_password) {
+        match commands::unlock_vault_inner(&mut s, &master_password, quick_pin.as_deref()) {
             Ok(st) => return Ok(st),
             Err(VaultError::RateLimited { delay_ms }) => delay_ms,
             Err(e) => return Err(to_err(e)),

@@ -135,8 +135,14 @@ fn validate_quick_pin(pin: &str) -> Result<(), VaultError> {
 pub fn setup_vault_inner(
     state: &mut VaultState,
     master_password: &str,
+    quick_pin: Option<&str>,
 ) -> Result<SetupResult, VaultError> {
-    setup_vault_with_params(state, master_password, &Argon2Params::default())
+    setup_vault_with_params_and_quick_pin(
+        state,
+        master_password,
+        quick_pin,
+        &Argon2Params::default(),
+    )
 }
 
 /// First-run vault setup with explicit Argon2id parameters. Tests pass reduced
@@ -151,7 +157,19 @@ pub fn setup_vault_with_params(
     master_password: &str,
     params: &Argon2Params,
 ) -> Result<SetupResult, VaultError> {
+    setup_vault_with_params_and_quick_pin(state, master_password, None, params)
+}
+
+pub fn setup_vault_with_params_and_quick_pin(
+    state: &mut VaultState,
+    master_password: &str,
+    quick_pin: Option<&str>,
+    params: &Argon2Params,
+) -> Result<SetupResult, VaultError> {
     validate_master_pw(master_password)?;
+    if let Some(pin) = quick_pin {
+        validate_quick_pin(pin)?;
+    }
     state.ensure_vault_dir()?;
     let active = state.active_db_path();
     if active.exists() {
@@ -199,7 +217,11 @@ pub fn setup_vault_with_params(
     let words = bip39::mnemonic_words(&mnemonic);
 
     let now_u = now_unix_secs();
-    state.session = Some(AppSession::new(dek, now_u));
+    let mut session = AppSession::new(dek, now_u);
+    if let Some(pin) = quick_pin {
+        mint_quick_wrap(&mut session, pin)?;
+    }
+    state.session = Some(session);
     state.conn = Some(conn);
     state.failure.reset();
 
@@ -256,13 +278,18 @@ pub fn session_status_inner(state: &mut VaultState) -> Result<SessionStatus, Vau
 pub fn unlock_vault_inner(
     state: &mut VaultState,
     master_password: &str,
+    quick_pin: Option<&str>,
 ) -> Result<SessionStatus, VaultError> {
     let meta = load_meta_and_config(state)?;
     let params = params_from_meta(&meta);
     let pw_kek = crypto::derive_key(master_password.as_bytes(), &meta.pw_salt, &params)?;
     match crypto::unwrap_dek(&meta.pw_wrap, pw_kek.as_slice()) {
         Ok(dek) => {
-            state.session = Some(AppSession::new(dek, now_unix_secs()));
+            let mut session = AppSession::new(dek, now_unix_secs());
+            if let Some(pin) = quick_pin {
+                mint_quick_wrap(&mut session, pin)?;
+            }
+            state.session = Some(session);
             state.idle_locked = None;
             state.failure.reset();
             Ok(SessionStatus {
@@ -279,6 +306,16 @@ pub fn unlock_vault_inner(
             Err(VaultError::RateLimited { delay_ms: delay })
         }
     }
+}
+
+fn mint_quick_wrap(session: &mut AppSession, pin: &str) -> Result<(), VaultError> {
+    validate_quick_pin(pin)?;
+    let quick_salt = crypto::generate_salt();
+    let quick_kek = crypto::derive_quick_kek(pin.as_bytes(), &quick_salt)?;
+    session.quick_wrap =
+        Some(crypto::wrap_dek(session.dek.as_slice(), quick_kek.as_slice())?.into());
+    session.quick_salt = quick_salt;
+    Ok(())
 }
 
 /// Resume an idle-locked session with the in-memory quick-wrap. This never
@@ -792,7 +829,7 @@ pub fn import_vault_inner(
     // Auto-unlock the freshly-imported vault with the master password that
     // just decrypted the file. We reopen via the live conn so the rate-limit
     // counter never sees a failure.
-    unlock_vault_inner(state, &master_password)?;
+    unlock_vault_inner(state, &master_password, None)?;
     Ok(())
 }
 
