@@ -1,6 +1,6 @@
 //! SQLite schema + repository for the vault.
 //!
-//! Three tables (format version 1):
+//! Four tables (format version 1):
 //! - [`vault_meta`](#schema): key-value store for `db_id`, per-vault salts
 //!   (`pw_salt`, plus legacy ignored `mnem_salt`), Argon2id params (`m`, `t`,
 //!   `p`), the master-password DEK wrap (`pw_wrap`), legacy ignored
@@ -10,6 +10,9 @@
 //! - [`item_fields`](#schema): per-field encrypted values. Each row stores the
 //!   `nonce || ciphertext || tag` blob produced by [`crate::crypto::seal`],
 //!   plus a `field_order` hint for display.
+//! - [`note_shortcuts`](#schema): plaintext note hotkey bindings. Hotkeys must
+//!   be readable while locked so the global-shortcut router can focus the app
+//!   before unlock; the table stores only routing metadata, not note content.
 //!
 //! All sensitive field values — **including titles** — are encrypted
 //! per-field with ChaCha20-Poly1305 under the session DEK. The DB layer
@@ -108,6 +111,10 @@ pub enum DbError {
     InvalidCategory { got: String },
     /// A field name was empty.
     EmptyFieldName,
+    /// A note shortcut hotkey is already assigned to another item.
+    ShortcutConflict { hotkey: String },
+    /// The item is not a note or is not pinned/favorite.
+    NotEligibleForShortcut { id: String },
 }
 
 impl fmt::Display for DbError {
@@ -134,6 +141,15 @@ impl fmt::Display for DbError {
                 )
             }
             Self::EmptyFieldName => write!(f, "field name must not be empty"),
+            Self::ShortcutConflict { hotkey } => {
+                write!(f, "shortcut hotkey already assigned: {hotkey}")
+            }
+            Self::NotEligibleForShortcut { id } => {
+                write!(
+                    f,
+                    "item is not a pinned note and cannot have a shortcut: {id}"
+                )
+            }
         }
     }
 }
@@ -188,6 +204,10 @@ CREATE TABLE IF NOT EXISTS item_fields (\
   ciphertext BLOB NOT NULL,\
   field_order INTEGER NOT NULL,\
   PRIMARY KEY (item_id, name)\
+);\
+CREATE TABLE IF NOT EXISTS note_shortcuts (\
+  item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,\
+  hotkey TEXT NOT NULL UNIQUE\
 );\
 ";
 
@@ -626,6 +646,97 @@ pub fn set_favorite(conn: &Connection, id: &str, favorite: bool) -> Result<(), D
         return Err(DbError::ItemNotFound { id: id.to_string() });
     }
     Ok(())
+}
+
+/// Assign or replace a plaintext hotkey binding for a note item.
+///
+/// SQLite's `UNIQUE(hotkey)` constraint is the conflict-validation source of
+/// truth. Rebinding the same item updates its hotkey, while assigning a hotkey
+/// already used by another item returns [`DbError::ShortcutConflict`].
+///
+/// Only items that are notes AND favorited/pinned are eligible for shortcuts.
+/// Returns the item's metadata as plaintext (no DEK needed); note content
+/// remains encrypted and is never leaked through the shortcut system.
+pub fn set_note_shortcut(conn: &Connection, item_id: &str, hotkey: &str) -> Result<(), DbError> {
+    // Validate eligibility: category must be "note" and favorite must be true.
+    let eligible = conn.query_row(
+        "SELECT category, favorite FROM items WHERE id = ?1",
+        params![item_id],
+        |row| Ok::<(String, bool), rusqlite::Error>((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+    );
+    match eligible {
+        Ok((category, favorite)) => {
+            if category != CATEGORY_NOTE || !favorite {
+                return Err(DbError::NotEligibleForShortcut {
+                    id: item_id.to_string(),
+                });
+            }
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Err(DbError::ItemNotFound {
+                id: item_id.to_string(),
+            });
+        }
+        Err(e) => return Err(DbError::Sqlite(e)),
+    }
+
+    let result = conn.execute(
+        "INSERT INTO note_shortcuts (item_id, hotkey) VALUES (?1, ?2) \
+         ON CONFLICT(item_id) DO UPDATE SET hotkey = excluded.hotkey",
+        params![item_id, hotkey],
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(err, Some(msg)))
+            if err.code == rusqlite::ErrorCode::ConstraintViolation
+                && msg.contains("note_shortcuts.hotkey") =>
+        {
+            Err(DbError::ShortcutConflict {
+                hotkey: hotkey.to_string(),
+            })
+        }
+        Err(e) => Err(DbError::Sqlite(e)),
+    }
+}
+
+/// Remove a note shortcut binding if present. Missing bindings are a no-op.
+pub fn clear_note_shortcut(conn: &Connection, item_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM note_shortcuts WHERE item_id = ?1",
+        params![item_id],
+    )?;
+    Ok(())
+}
+
+/// Plaintext shortcut binding metadata. This intentionally contains only the
+/// item id and hotkey string; encrypted note content is never read for routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteShortcutBinding {
+    pub item_id: String,
+    pub hotkey: String,
+}
+
+/// Return the current hotkey binding for an item, if one exists.
+pub fn get_note_shortcut(conn: &Connection, item_id: &str) -> Result<Option<String>, DbError> {
+    conn.query_row(
+        "SELECT hotkey FROM note_shortcuts WHERE item_id = ?1",
+        params![item_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// List all persisted note shortcut bindings for startup OS registration.
+pub fn list_note_shortcuts(conn: &Connection) -> Result<Vec<NoteShortcutBinding>, DbError> {
+    let mut stmt = conn.prepare("SELECT item_id, hotkey FROM note_shortcuts ORDER BY item_id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(NoteShortcutBinding {
+            item_id: row.get(0)?,
+            hotkey: row.get(1)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 
 /// Decrypt the `title` field for one item. Returns an empty string if the
@@ -1104,12 +1215,12 @@ mod tests {
         let conn = open_in_memory().unwrap();
         let table_count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('vault_meta','items','item_fields')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('vault_meta','items','item_fields','note_shortcuts')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(table_count, 3, "all three tables must exist");
+        assert_eq!(table_count, 4, "all four tables must exist");
     }
 
     #[test]
@@ -1145,6 +1256,163 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
             .unwrap();
         assert_eq!(fk_on, 1);
+    }
+
+    #[test]
+    fn db_creates_note_shortcuts_table_with_unique_hotkey() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let note_id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[("title".to_string(), "Pinned note".to_string())],
+            None,
+        )
+        .unwrap();
+        let other_note_id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[("title".to_string(), "Other pinned note".to_string())],
+            None,
+        )
+        .unwrap();
+
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'note_shortcuts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 1, "note_shortcuts table must exist");
+
+        let item_id_pk: i64 = conn
+            .query_row(
+                "SELECT pk FROM pragma_table_info('note_shortcuts') WHERE name = 'item_id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_id_pk, 1, "item_id must be the primary key");
+
+        conn.execute(
+            "INSERT INTO note_shortcuts (item_id, hotkey) VALUES (?1, ?2)",
+            params![note_id, "Ctrl+Alt+1"],
+        )
+        .unwrap();
+        let duplicate_hotkey = conn
+            .execute(
+                "INSERT INTO note_shortcuts (item_id, hotkey) VALUES (?1, ?2)",
+                params![other_note_id, "Ctrl+Alt+1"],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(duplicate_hotkey, rusqlite::Error::SqliteFailure(_, _)),
+            "hotkey uniqueness must be enforced by SQLite"
+        );
+
+        delete_item(&conn, &note_id).unwrap();
+        let shortcuts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM note_shortcuts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(shortcuts, 0, "item deletion must cascade shortcuts");
+    }
+
+    #[test]
+    fn set_note_shortcut_rejects_non_note_category() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let login_id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Not a note".to_string())],
+            None,
+        )
+        .unwrap();
+        // Logins can be favorited, but they are NOT notes — shortcut must be rejected.
+        set_favorite(&conn, &login_id, true).unwrap();
+        let err = set_note_shortcut(&conn, &login_id, "Ctrl+Alt+Z").unwrap_err();
+        assert!(
+            matches!(err, DbError::NotEligibleForShortcut { .. }),
+            "login items must not be eligible for shortcuts"
+        );
+    }
+
+    #[test]
+    fn set_note_shortcut_rejects_unfavorited_note() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let note_id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[("title".to_string(), "Forgotten note".to_string())],
+            None,
+        )
+        .unwrap();
+        // Note exists but is NOT favorited — shortcut must be rejected.
+        let err = set_note_shortcut(&conn, &note_id, "Ctrl+Alt+Z").unwrap_err();
+        assert!(
+            matches!(err, DbError::NotEligibleForShortcut { .. }),
+            "unfavorited notes must not be eligible for shortcuts"
+        );
+    }
+
+    #[test]
+    fn set_note_shortcut_accepts_favorited_note() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let note_id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[("title".to_string(), "Pinned note".to_string())],
+            None,
+        )
+        .unwrap();
+        set_favorite(&conn, &note_id, true).unwrap();
+        // Favorited note → eligible for shortcut.
+        set_note_shortcut(&conn, &note_id, "Ctrl+Alt+N").unwrap();
+        assert_eq!(
+            get_note_shortcut(&conn, &note_id).unwrap(),
+            Some("Ctrl+Alt+N".to_string())
+        );
+    }
+
+    #[test]
+    fn set_note_shortcut_does_not_leak_note_content() {
+        // The shortcut validation path must NOT decrypt or return field values.
+        // It only reads plaintext metadata (category + favorite) from the items table.
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let note_id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[
+                ("title".to_string(), "Secret note".to_string()),
+                ("content".to_string(), "super-secret-content".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        set_favorite(&conn, &note_id, true).unwrap();
+        // The call succeeds without touching item_fields at all.
+        set_note_shortcut(&conn, &note_id, "Ctrl+Alt+S").unwrap();
+        // Verify: the note_shortcuts table only contains item_id + hotkey.
+        let shortcut_row: (String, String) = conn
+            .query_row(
+                "SELECT item_id, hotkey FROM note_shortcuts WHERE item_id = ?1",
+                params![note_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(shortcut_row.0, note_id);
+        assert_eq!(shortcut_row.1, "Ctrl+Alt+S");
+        // There is NO content column in note_shortcuts.
     }
 
     #[test]

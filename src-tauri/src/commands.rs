@@ -511,6 +511,31 @@ pub fn set_favorite_inner(
     Ok(())
 }
 
+/// `set_note_shortcut`. Assigns or replaces a plaintext note hotkey binding.
+/// The DB `UNIQUE(hotkey)` constraint validates conflicts across items.
+pub fn set_note_shortcut_inner(
+    state: &mut VaultState,
+    item_id: &str,
+    hotkey: &str,
+) -> Result<(), VaultError> {
+    let now = now_unix_secs();
+    state.session.as_ref().ok_or(VaultError::Locked)?;
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    db::set_note_shortcut(conn, item_id, hotkey)?;
+    bump_activity(state, now);
+    Ok(())
+}
+
+/// `clear_note_shortcut`. Idempotently removes a note hotkey binding.
+pub fn clear_note_shortcut_inner(state: &mut VaultState, item_id: &str) -> Result<(), VaultError> {
+    let now = now_unix_secs();
+    state.session.as_ref().ok_or(VaultError::Locked)?;
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    db::clear_note_shortcut(conn, item_id)?;
+    bump_activity(state, now);
+    Ok(())
+}
+
 /// Convert a `HashMap<String, String>` to a sorted `(name, value)` slice for
 /// deterministic `field_order`.
 fn fields_vec(fields: &HashMap<String, String>) -> Vec<(String, String)> {

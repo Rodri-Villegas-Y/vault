@@ -1,6 +1,13 @@
 import { useEffect } from "react";
 
-import { onVaultIdling, onVaultLocked } from "./lib/tauri";
+import {
+  focusMainWindow,
+  onVaultGlobalShortcut,
+  onVaultIdling,
+  onVaultLocked,
+  sessionStatus,
+} from "./lib/tauri";
+import { resolveGlobalShortcutRoute } from "./lib/globalShortcutRouter";
 import { useSessionStore } from "./store/session";
 import { useViewStore } from "./store/view";
 import { strings } from "./strings";
@@ -33,6 +40,8 @@ function App() {
   const phase = useSessionStore((s) => s.phase);
   const checkStatus = useSessionStore((s) => s.checkStatus);
   const markLocked = useSessionStore((s) => s.markLocked);
+  const setShortcutRoute = useSessionStore((s) => s.setShortcutRoute);
+  const clearShortcutRoute = useSessionStore((s) => s.clearShortcutRoute);
   const setIdleWarning = useSessionStore((s) => s.setIdleWarning);
   const idleWarning = useSessionStore((s) => s.idleWarning);
   const view = useViewStore((s) => s.current);
@@ -50,6 +59,7 @@ function App() {
     let cancelled = false;
     onVaultLocked(() => {
       markLocked();
+      clearShortcutRoute();
       forceLock();
     })
       .then((fn) => {
@@ -63,7 +73,7 @@ function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, [markLocked, forceLock]);
+  }, [markLocked, clearShortcutRoute, forceLock]);
 
   // Idle feedback listener — surfaced as a non-blocking warning banner.
   useEffect(() => {
@@ -84,6 +94,40 @@ function App() {
       unlisten?.();
     };
   }, [setIdleWarning]);
+
+  // Global shortcuts are OS-level and not deterministic in CI, so the routing
+  // decision is kept as a pure seam (`resolveGlobalShortcutRoute`) and this
+  // listener only applies its result to the app stores.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    onVaultGlobalShortcut(async (p) => {
+      try {
+        const status = await sessionStatus();
+        const route = resolveGlobalShortcutRoute(status, p.note_id);
+        if (route.focusWindow) await focusMainWindow();
+        if (route.view === "Editor") {
+          navigate("Editor", { id: p.note_id });
+        } else {
+          setShortcutRoute(route.unlockMode, route.pendingNoteId);
+          navigate(route.view);
+        }
+      } catch {
+        // If status/focus fails, ignore the shortcut rather than guessing the lock state.
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // Not running inside Tauri (e.g. vitest jsdom) — ignore.
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [navigate, setShortcutRoute]);
 
   // Derive the view from phase when the view store hasn't been explicitly
   // set by a screen (e.g. on first status resolve).

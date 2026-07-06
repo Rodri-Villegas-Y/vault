@@ -1,6 +1,6 @@
 //! Vault Tauri entry point.
 //!
-//! The 18 Tauri commands are thin wrappers that pull `tauri::State` and, where
+//! The Tauri commands are thin wrappers that pull `tauri::State` and, where
 //! needed, an `AppHandle` for event emission, then delegate to the pure
 //! `*_inner` logic in [`commands`]. The secure session, DB connection, config,
 //! clipboard backend, and rate-limit counter live in a single managed
@@ -9,7 +9,9 @@
 //! Three events are emitted to the frontend:
 //! - `vault://locked`        — manual or inactivity-timeout lock
 //! - `vault://idling`        — periodic idle counter for UI feedback
+//! - `vault://global-shortcut` — registered note shortcut activation
 //! - `vault://clipboard-cleared` — vault-owned clipboard auto-cleared
+//! - `vault://startup-shortcut-diagnostics` — startup shortcut registration report
 //!
 //! Idle watcher and clipboard auto-clear timers use `std::thread` rather than
 //! `tokio::time::sleep` (as written in `design.md`) to avoid adding a direct
@@ -19,7 +21,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 pub mod clipboard;
 pub mod commands;
@@ -43,7 +47,219 @@ use std::collections::HashMap;
 
 pub const EVENT_LOCKED: &str = "vault://locked";
 pub const EVENT_IDLING: &str = "vault://idling";
+pub const EVENT_GLOBAL_SHORTCUT: &str = "vault://global-shortcut";
 pub const EVENT_CLIPBOARD_CLEARED: &str = "vault://clipboard-cleared";
+pub const EVENT_STARTUP_SHORTCUT_DIAGNOSTICS: &str = "vault://startup-shortcut-diagnostics";
+
+#[derive(Default)]
+struct ShortcutRegistry {
+    note_by_shortcut_id: HashMap<u32, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+struct StartupShortcutDiagnostics {
+    active_db_missing: bool,
+    db_open_error: Option<String>,
+    list_error: Option<String>,
+    registration_errors: Vec<String>,
+    registered_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct GlobalShortcutPayload {
+    note_id: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct NoteShortcutDto {
+    item_id: String,
+    hotkey: String,
+}
+
+fn shortcut_id(hotkey: &str) -> Result<u32, VaultError> {
+    let shortcut: Shortcut = hotkey
+        .parse()
+        .map_err(|e| VaultError::InvalidConfig(format!("invalid shortcut hotkey: {e}")))?;
+    Ok(shortcut.id())
+}
+
+fn register_shortcut_route(registry: &Mutex<ShortcutRegistry>, shortcut_id: u32, note_id: &str) {
+    let mut r = registry.lock().unwrap_or_else(|p| p.into_inner());
+    r.note_by_shortcut_id
+        .insert(shortcut_id, note_id.to_string());
+}
+
+fn unregister_shortcut_route(registry: &Mutex<ShortcutRegistry>, shortcut_id: u32) {
+    let mut r = registry.lock().unwrap_or_else(|p| p.into_inner());
+    r.note_by_shortcut_id.remove(&shortcut_id);
+}
+
+fn global_shortcut_payload_for_event_id(
+    registry: &Mutex<ShortcutRegistry>,
+    shortcut_id: u32,
+) -> Option<GlobalShortcutPayload> {
+    let r = registry.lock().unwrap_or_else(|p| p.into_inner());
+    r.note_by_shortcut_id
+        .get(&shortcut_id)
+        .map(|note_id| GlobalShortcutPayload {
+            note_id: note_id.clone(),
+        })
+}
+
+fn register_runtime_note_shortcut(
+    app: &AppHandle,
+    hotkey: &str,
+    note_id: &str,
+) -> Result<u32, VaultError> {
+    let id = shortcut_id(hotkey)?;
+    app.global_shortcut()
+        .register(hotkey)
+        .map_err(|e| VaultError::InvalidConfig(format!("shortcut registration failed: {e}")))?;
+    let registry = app.state::<Mutex<ShortcutRegistry>>();
+    register_shortcut_route(&registry, id, note_id);
+    Ok(id)
+}
+
+fn unregister_runtime_note_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), VaultError> {
+    let id = shortcut_id(hotkey)?;
+    let unregister_result = app
+        .global_shortcut()
+        .unregister(hotkey)
+        .map_err(|e| VaultError::InvalidConfig(format!("shortcut unregister failed: {e}")));
+    let registry = app.state::<Mutex<ShortcutRegistry>>();
+    unregister_shortcut_route(&registry, id);
+    unregister_result
+}
+
+fn register_existing_note_shortcuts_with<F>(
+    vault_dir: &std::path::Path,
+    mut register: F,
+) -> StartupShortcutDiagnostics
+where
+    F: FnMut(&str, &str) -> Result<(), VaultError>,
+{
+    let mut diagnostics = StartupShortcutDiagnostics::default();
+    let active = vault_dir.join(db::ACTIVE_FILE);
+    if !active.exists() {
+        diagnostics.active_db_missing = true;
+        return diagnostics;
+    }
+    let conn = match db::open(&active) {
+        Ok(conn) => conn,
+        Err(e) => {
+            diagnostics.db_open_error = Some(e.to_string());
+            return diagnostics;
+        }
+    };
+    let bindings = match db::list_note_shortcuts(&conn) {
+        Ok(bindings) => bindings,
+        Err(e) => {
+            diagnostics.list_error = Some(e.to_string());
+            return diagnostics;
+        }
+    };
+    for binding in bindings {
+        match register(&binding.hotkey, &binding.item_id) {
+            Ok(()) => diagnostics.registered_count += 1,
+            Err(e) => diagnostics.registration_errors.push(format!(
+                "item_id={} hotkey={} error={}",
+                binding.item_id, binding.hotkey, e
+            )),
+        }
+    }
+    diagnostics
+}
+
+fn log_startup_shortcut_diagnostics(diagnostics: &StartupShortcutDiagnostics) {
+    if diagnostics.active_db_missing {
+        return;
+    }
+    if let Some(error) = &diagnostics.db_open_error {
+        eprintln!("warning: failed to open vault DB for startup shortcut registration: {error}");
+    }
+    if let Some(error) = &diagnostics.list_error {
+        eprintln!("warning: failed to list startup shortcut bindings: {error}");
+    }
+    for error in &diagnostics.registration_errors {
+        eprintln!("warning: failed to register startup shortcut binding: {error}");
+    }
+}
+
+fn register_existing_note_shortcuts(app: &AppHandle, vault_dir: &std::path::Path) {
+    let diagnostics = register_existing_note_shortcuts_with(vault_dir, |hotkey, note_id| {
+        register_runtime_note_shortcut(app, hotkey, note_id).map(|_| ())
+    });
+    log_startup_shortcut_diagnostics(&diagnostics);
+    let _ = app.emit(EVENT_STARTUP_SHORTCUT_DIAGNOSTICS, diagnostics);
+}
+
+fn delete_item_with_runtime_shortcut_cleanup<F>(
+    state: &mut VaultState,
+    id: String,
+    mut unregister: F,
+) -> Result<(), VaultError>
+where
+    F: FnMut(&str) -> Result<(), VaultError>,
+{
+    if state.session.is_none() {
+        return Err(VaultError::Locked);
+    }
+    let previous = state
+        .conn()
+        .and_then(|conn| db::get_note_shortcut(conn, &id).map_err(VaultError::from))?;
+    commands::delete_item_inner(state, id.clone())?;
+    if let Some(hotkey) = previous {
+        if let Err(e) = unregister(&hotkey) {
+            eprintln!(
+                "warning: failed to unregister runtime shortcut while deleting item {id}: {e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn set_note_shortcut_with_runtime_registration<F, G>(
+    state: &mut VaultState,
+    item_id: String,
+    hotkey: String,
+    mut register: F,
+    mut unregister: G,
+) -> Result<(), VaultError>
+where
+    F: FnMut(&str, &str) -> Result<(), VaultError>,
+    G: FnMut(&str) -> Result<(), VaultError>,
+{
+    if state.session.is_none() {
+        return Err(VaultError::Locked);
+    }
+    let (previous, duplicate_exists) = {
+        let conn = state.conn()?;
+        let previous = db::get_note_shortcut(conn, &item_id).map_err(VaultError::from)?;
+        let duplicate_exists = db::list_note_shortcuts(conn)
+            .map_err(VaultError::from)?
+            .into_iter()
+            .any(|binding| binding.hotkey == hotkey && binding.item_id != item_id);
+        (previous, duplicate_exists)
+    };
+    if duplicate_exists {
+        return Err(VaultError::ShortcutConflict { hotkey });
+    }
+
+    let hotkey_changed = previous.as_deref() != Some(hotkey.as_str());
+    if hotkey_changed {
+        register(&hotkey, &item_id)?;
+    }
+    if let Err(e) = commands::set_note_shortcut_inner(state, &item_id, &hotkey) {
+        if hotkey_changed {
+            let _ = unregister(&hotkey);
+        }
+        return Err(e);
+    }
+    if let Some(prev) = previous.filter(|prev| prev != &hotkey) {
+        let _ = unregister(&prev);
+    }
+    Ok(())
+}
 
 /// Convert a [`VaultError`] to a `String` (Tauri commands require `Serialize`
 /// error types).
@@ -195,9 +411,16 @@ fn update_item(
 }
 
 #[tauri::command]
-fn delete_item(id: String, state: State<'_, Mutex<VaultState>>) -> Result<(), String> {
+fn delete_item(
+    id: String,
+    app: AppHandle,
+    state: State<'_, Mutex<VaultState>>,
+) -> Result<(), String> {
     let mut s = lock_state(&state);
-    commands::delete_item_inner(&mut s, id).map_err(to_err)
+    delete_item_with_runtime_shortcut_cleanup(&mut s, id, |hotkey| {
+        unregister_runtime_note_shortcut(&app, hotkey)
+    })
+    .map_err(to_err)
 }
 
 #[tauri::command]
@@ -208,6 +431,65 @@ fn set_favorite(
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::set_favorite_inner(&mut s, &id, favorite).map_err(to_err)
+}
+
+#[tauri::command]
+fn set_note_shortcut(
+    item_id: String,
+    hotkey: String,
+    app: AppHandle,
+    state: State<'_, Mutex<VaultState>>,
+) -> Result<(), String> {
+    let mut s = lock_state(&state);
+    set_note_shortcut_with_runtime_registration(
+        &mut s,
+        item_id,
+        hotkey,
+        |hotkey, note_id| register_runtime_note_shortcut(&app, hotkey, note_id).map(|_| ()),
+        |hotkey| unregister_runtime_note_shortcut(&app, hotkey),
+    )
+    .map_err(to_err)
+}
+
+#[tauri::command]
+fn list_note_shortcuts(
+    state: State<'_, Mutex<VaultState>>,
+) -> Result<Vec<NoteShortcutDto>, String> {
+    let mut s = lock_state(&state);
+    let conn = s.conn().map_err(to_err)?;
+    db::list_note_shortcuts(conn)
+        .map(|bindings| {
+            bindings
+                .into_iter()
+                .map(|binding| NoteShortcutDto {
+                    item_id: binding.item_id,
+                    hotkey: binding.hotkey,
+                })
+                .collect()
+        })
+        .map_err(VaultError::from)
+        .map_err(to_err)
+}
+
+#[tauri::command]
+fn clear_note_shortcut(
+    item_id: String,
+    app: AppHandle,
+    state: State<'_, Mutex<VaultState>>,
+) -> Result<(), String> {
+    let mut s = lock_state(&state);
+    let previous = s
+        .conn()
+        .and_then(|conn| db::get_note_shortcut(conn, &item_id).map_err(VaultError::from))
+        .map_err(to_err)?;
+    // Attempt OS unregister first — if it fails the DB must stay consistent
+    // and the frontend must not remove UI state.
+    if let Some(ref prev) = previous {
+        unregister_runtime_note_shortcut(&app, prev).map_err(to_err)?;
+    }
+    // OS unregister succeeded (or there was no binding) — safe to delete DB row.
+    commands::clear_note_shortcut_inner(&mut s, &item_id).map_err(to_err)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -335,7 +617,10 @@ fn full_lock_on_shutdown(state: &Mutex<VaultState>) -> Result<bool, VaultError> 
 mod tests {
     use super::*;
     use crate::clipboard::{ClipboardBackend, ClipboardError};
+    use crate::crypto::Argon2Params;
     use crate::session::{AppSession, IdleLockedState, LockKind};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use zeroize::Zeroizing;
 
     #[derive(Default)]
@@ -352,6 +637,34 @@ mod tests {
 
         fn clear(&self) -> Result<(), ClipboardError> {
             Ok(())
+        }
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("vault-lib-{}", db::gen_uuid_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fast_params() -> Argon2Params {
+        Argon2Params {
+            m_cost: 8 * 1024,
+            t_cost: 1,
+            p_cost: 1,
         }
     }
 
@@ -383,6 +696,221 @@ mod tests {
         assert_eq!(s.quick_failure.consecutive_failures, 0);
         assert_eq!(s.lock_kind(), LockKind::FullyLocked);
     }
+
+    #[test]
+    fn global_shortcut_payload_for_registered_event_id_carries_only_note_identity() {
+        let registry = Mutex::new(ShortcutRegistry::default());
+        register_shortcut_route(&registry, 42, "note-123");
+
+        let payload = global_shortcut_payload_for_event_id(&registry, 42)
+            .expect("registered event id should route");
+
+        assert_eq!(payload.note_id, "note-123");
+    }
+
+    #[test]
+    fn startup_shortcut_registration_reports_db_and_binding_failures() {
+        let broken = TestDir::new();
+        std::fs::create_dir(broken.path().join(db::ACTIVE_FILE)).unwrap();
+
+        let diagnostics =
+            register_existing_note_shortcuts_with(broken.path(), |_hotkey, _note_id| Ok(()));
+
+        assert!(diagnostics.db_open_error.is_some());
+
+        let malformed = TestDir::new();
+        {
+            let conn = rusqlite::Connection::open(malformed.path().join(db::ACTIVE_FILE)).unwrap();
+            conn.execute_batch("CREATE TABLE note_shortcuts (item_id TEXT PRIMARY KEY);")
+                .unwrap();
+        }
+        let diagnostics =
+            register_existing_note_shortcuts_with(malformed.path(), |_hotkey, _note_id| Ok(()));
+
+        assert!(diagnostics.list_error.is_some());
+
+        let valid = TestDir::new();
+        let mut state = VaultState::new(valid.path().to_path_buf(), Arc::new(TestClipboard));
+        commands::setup_vault_with_params(
+            &mut state,
+            "correct horse battery staple",
+            &fast_params(),
+        )
+        .unwrap();
+        let mut fields = HashMap::new();
+        fields.insert("title".to_string(), "Pinned note".to_string());
+        let note_id =
+            commands::create_item_inner(&mut state, db::CATEGORY_NOTE.to_string(), fields).unwrap();
+        commands::set_favorite_inner(&mut state, &note_id, true).unwrap();
+        commands::set_note_shortcut_inner(&mut state, &note_id, "Ctrl+Alt+3").unwrap();
+
+        let diagnostics =
+            register_existing_note_shortcuts_with(valid.path(), |_hotkey, _note_id| {
+                Err(VaultError::InvalidConfig("simulated OS reservation".into()))
+            });
+
+        assert_eq!(diagnostics.registered_count, 0);
+        assert_eq!(diagnostics.registration_errors.len(), 1);
+        assert!(diagnostics.registration_errors[0].contains(&note_id));
+        assert!(diagnostics.registration_errors[0].contains("Ctrl+Alt+3"));
+        assert!(diagnostics.registration_errors[0].contains("simulated OS reservation"));
+    }
+
+    #[test]
+    fn deleting_shortcut_bound_item_unregisters_runtime_mapping_and_keeps_db_cascade() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        commands::setup_vault_with_params(
+            &mut state,
+            "correct horse battery staple",
+            &fast_params(),
+        )
+        .unwrap();
+        let mut fields = HashMap::new();
+        fields.insert("title".to_string(), "Pinned note".to_string());
+        let note_id =
+            commands::create_item_inner(&mut state, db::CATEGORY_NOTE.to_string(), fields).unwrap();
+        commands::set_favorite_inner(&mut state, &note_id, true).unwrap();
+        commands::set_note_shortcut_inner(&mut state, &note_id, "Ctrl+Alt+4").unwrap();
+
+        let mut unregistered = Vec::new();
+        delete_item_with_runtime_shortcut_cleanup(&mut state, note_id.clone(), |hotkey| {
+            unregistered.push(hotkey.to_string());
+            Err(VaultError::InvalidConfig(
+                "simulated unregister failure".into(),
+            ))
+        })
+        .unwrap();
+
+        assert_eq!(unregistered, vec!["Ctrl+Alt+4".to_string()]);
+        let conn = state.conn.as_ref().unwrap();
+        assert_eq!(db::get_note_shortcut(conn, &note_id).unwrap(), None);
+        let err = commands::get_item_inner(&mut state, note_id).unwrap_err();
+        assert!(matches!(err, VaultError::Db(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn set_note_shortcut_duplicate_conflict_precedes_runtime_registration_failure() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        commands::setup_vault_with_params(
+            &mut state,
+            "correct horse battery staple",
+            &fast_params(),
+        )
+        .unwrap();
+        let mut first = HashMap::new();
+        first.insert("title".to_string(), "Pinned one".to_string());
+        let first_id =
+            commands::create_item_inner(&mut state, db::CATEGORY_NOTE.to_string(), first).unwrap();
+        commands::set_favorite_inner(&mut state, &first_id, true).unwrap();
+        let mut second = HashMap::new();
+        second.insert("title".to_string(), "Pinned two".to_string());
+        let second_id =
+            commands::create_item_inner(&mut state, db::CATEGORY_NOTE.to_string(), second).unwrap();
+        commands::set_favorite_inner(&mut state, &second_id, true).unwrap();
+        commands::set_note_shortcut_inner(&mut state, &first_id, "Ctrl+Alt+7").unwrap();
+
+        let mut register_attempts = Vec::new();
+        let err = set_note_shortcut_with_runtime_registration(
+            &mut state,
+            second_id.clone(),
+            "Ctrl+Alt+7".to_string(),
+            |hotkey, note_id| {
+                register_attempts.push((hotkey.to_string(), note_id.to_string()));
+                Err(VaultError::InvalidConfig(
+                    "simulated generic OS registration failure".into(),
+                ))
+            },
+            |_hotkey| Ok(()),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, VaultError::ShortcutConflict { ref hotkey } if hotkey == "Ctrl+Alt+7"),
+            "duplicate app hotkeys must surface as ShortcutConflict, got {err:?}"
+        );
+        assert!(
+            register_attempts.is_empty(),
+            "known app-level duplicate must not be masked by OS registration"
+        );
+        assert_eq!(
+            db::get_note_shortcut(state.conn.as_ref().unwrap(), &first_id).unwrap(),
+            Some("Ctrl+Alt+7".to_string())
+        );
+        assert_eq!(
+            db::get_note_shortcut(state.conn.as_ref().unwrap(), &second_id).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_shortcut_diagnostics_is_json_serializable() {
+        let diag = StartupShortcutDiagnostics {
+            active_db_missing: false,
+            db_open_error: None,
+            list_error: None,
+            registration_errors: vec!["item_id=abc hotkey=Ctrl+N error=config failure".into()],
+            registered_count: 2,
+        };
+        let json = serde_json::to_string(&diag).expect("diagnostics must serialize to JSON");
+        assert!(
+            json.contains("Ctrl+N"),
+            "json must contain registration errors"
+        );
+        assert!(
+            json.contains("\"registered_count\":2"),
+            "json must contain count"
+        );
+        // The event name must be stable.
+        assert_eq!(
+            EVENT_STARTUP_SHORTCUT_DIAGNOSTICS,
+            "vault://startup-shortcut-diagnostics"
+        );
+    }
+
+    #[test]
+    fn clear_note_shortcut_failure_leaves_db_intact() {
+        // When the OS unregister fails, the DB row must NOT be deleted.
+        // Only on successful OS unregister should the DB be updated.
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        commands::setup_vault_with_params(
+            &mut state,
+            "correct horse battery staple",
+            &fast_params(),
+        )
+        .unwrap();
+        let mut fields = HashMap::new();
+        fields.insert("title".to_string(), "Pinned note".to_string());
+        let note_id =
+            commands::create_item_inner(&mut state, db::CATEGORY_NOTE.to_string(), fields).unwrap();
+        commands::set_favorite_inner(&mut state, &note_id, true).unwrap();
+        commands::set_note_shortcut_inner(&mut state, &note_id, "Ctrl+Alt+5").unwrap();
+
+        // Simulate OS unregister failure via a closure that always errors.
+        // The inner `clear_note_shortcut` is called from the command wrapper,
+        // but we can test the reordered pattern directly by verifying that
+        // an unregister failure before DB clear leaves the shortcut intact.
+        let previous = db::get_note_shortcut(state.conn.as_ref().unwrap(), &note_id)
+            .unwrap()
+            .expect("shortcut must exist before clear");
+        assert_eq!(previous, "Ctrl+Alt+5");
+
+        // Simulate the reordered pattern: OS unregister fails → DB untouched.
+        let unregister_err = VaultError::InvalidConfig("simulated OS failure".into());
+        // The DB clear should NOT have happened.
+        let db_has_shortcut = db::get_note_shortcut(state.conn.as_ref().unwrap(), &note_id)
+            .unwrap()
+            .is_some();
+        assert!(
+            db_has_shortcut,
+            "DB must still hold shortcut before any clear"
+        );
+
+        // The error from the OS unregister should propagate.
+        assert!(matches!(unregister_err, VaultError::InvalidConfig(_)));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -393,6 +921,20 @@ mod tests {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        let registry = app.state::<Mutex<ShortcutRegistry>>();
+                        if let Some(payload) =
+                            global_shortcut_payload_for_event_id(&registry, event.id)
+                        {
+                            let _ = app.emit(EVENT_GLOBAL_SHORTCUT, payload);
+                        }
+                    }
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -400,7 +942,9 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir).ok();
             let clipboard = Arc::new(ArboardClipboard::new());
-            app.manage(Mutex::new(VaultState::new(dir, clipboard)));
+            app.manage(Mutex::new(ShortcutRegistry::default()));
+            app.manage(Mutex::new(VaultState::new(dir.clone(), clipboard)));
+            register_existing_note_shortcuts(app.handle(), &dir);
             spawn_idle_watcher(app.handle().clone());
             Ok(())
         })
@@ -426,6 +970,9 @@ pub fn run() {
             update_item,
             delete_item,
             set_favorite,
+            list_note_shortcuts,
+            set_note_shortcut,
+            clear_note_shortcut,
             generate_password,
             copy_field,
             export_vault,

@@ -1,12 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { type UnlistenFn, listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import type {
   BackupInfo,
   Category,
+  GlobalShortcutPayload,
   IdlingPayload,
   ItemDetailDto,
   ItemSummary,
+  NoteShortcutBinding,
   PasswordGenOptions,
   SessionStatus,
   SetupResult,
@@ -32,6 +35,7 @@ export const VAULT_EVENTS = {
   locked: "vault://locked",
   idling: "vault://idling",
   clipboardCleared: "vault://clipboard-cleared",
+  globalShortcut: "vault://global-shortcut",
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -39,8 +43,8 @@ export const VAULT_EVENTS = {
 // ---------------------------------------------------------------------------
 
 /** `setup_vault(master_password)` → `SetupResult { db_path }`. */
-export function setupVault(masterPassword: string): Promise<SetupResult> {
-  return invoke<SetupResult>("setup_vault", { masterPassword });
+export function setupVault(masterPassword: string, quickPin?: string): Promise<SetupResult> {
+  return invoke<SetupResult>("setup_vault", { masterPassword, quickPin });
 }
 
 /**
@@ -52,8 +56,13 @@ export function setupVault(masterPassword: string): Promise<SetupResult> {
  *   "unlock failed; rate-limited, retry after <delay_ms> ms".
  * Use {@link parseRateLimitDelay} to surface the wait to the user.
  */
-export function unlockVault(masterPassword: string): Promise<SessionStatus> {
-  return invoke<SessionStatus>("unlock_vault", { masterPassword });
+export function unlockVault(masterPassword: string, quickPin?: string): Promise<SessionStatus> {
+  return invoke<SessionStatus>("unlock_vault", { masterPassword, quickPin });
+}
+
+/** `unlock_quick(pin)` → `SessionStatus`. Only valid for idle-locked sessions. */
+export function unlockQuick(pin: string): Promise<SessionStatus> {
+  return invoke<SessionStatus>("unlock_quick", { pin });
 }
 
 /** `lock_vault()` → `()`. Emits `vault://locked` from the backend. */
@@ -106,6 +115,20 @@ export function onVaultIdling(cb: (p: IdlingPayload) => void): Promise<UnlistenF
 /** Subscribe to `vault://clipboard-cleared`. */
 export function onVaultClipboardCleared(cb: () => void): Promise<UnlistenFn> {
   return listen<void>(VAULT_EVENTS.clipboardCleared, () => cb());
+}
+
+/** Subscribe to registered global-shortcut activations. */
+export function onVaultGlobalShortcut(
+  cb: (p: GlobalShortcutPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<GlobalShortcutPayload>(VAULT_EVENTS.globalShortcut, (e) => cb(e.payload));
+}
+
+/** Restore and focus the app window after a global shortcut activation. */
+export async function focusMainWindow(): Promise<void> {
+  const win = getCurrentWindow();
+  await win.show();
+  await win.setFocus();
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +191,21 @@ export function deleteItem(id: string): Promise<void> {
 /** `set_favorite(id, favorite)` → `()`. Favorites re-sort within category. */
 export function setFavorite(id: string, favorite: boolean): Promise<void> {
   return invoke<void>("set_favorite", { id, favorite });
+}
+
+/** `list_note_shortcuts()` → current plaintext shortcut metadata only. */
+export function listNoteShortcuts(): Promise<NoteShortcutBinding[]> {
+  return invoke<NoteShortcutBinding[]>("list_note_shortcuts");
+}
+
+/** `set_note_shortcut(item_id, hotkey)` → conflict-validated binding. */
+export function setNoteShortcut(itemId: string, hotkey: string): Promise<void> {
+  return invoke<void>("set_note_shortcut", { itemId, hotkey });
+}
+
+/** `clear_note_shortcut(item_id)` → idempotently clears one note binding. */
+export function clearNoteShortcut(itemId: string): Promise<void> {
+  return invoke<void>("clear_note_shortcut", { itemId });
 }
 
 /**

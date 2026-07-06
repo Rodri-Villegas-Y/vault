@@ -2,20 +2,22 @@
 
 ## Purpose
 
-First-run initialization of an encrypted local vault: master password entry, Argon2id key derivation, salt generation and persistence, and BIP39 recovery phrase generation with one-time display and confirmation.
+First-run initialization of an encrypted local vault: master password entry, Argon2id key derivation, salt generation and persistence. BIP39 mnemonic recovery is no longer part of the product; recovery derives solely from the master password and persisted `pw_wrap`.
 
 ## Requirements
 
 ### Requirement: Master Password Establishment
 
-The system SHALL require a master password of at least 12 characters to create a new vault. The system SHALL enforce a confirmation entry that must match the first entry exactly. The system SHALL reject setup when the confirmation does not match. The system MUST NOT persist the master password in any form.
+The system SHALL require a master password of at least 12 characters to create a new vault. The system SHALL enforce a confirmation entry that must match the first entry exactly. The system SHALL reject setup when the confirmation does not match. The system MUST NOT persist the master password in any form. The system SHALL NOT generate or display a BIP39 recovery phrase during or after setup. The system SHALL write zero or absent values for legacy `mnem_salt`, `mnem_wrap`, and `mnemonic_ack` meta keys so new vaults have no BIP39-related recovery material.
 
 #### Scenario: Successful first-run setup
 
 - GIVEN no vault exists on this device
 - WHEN the user enters a master password of at least 12 characters and an identical confirmation
-- THEN the system proceeds to key derivation and mnemonic generation
+- THEN the system proceeds to key derivation
 - AND the vault is created in a new SQLite database
+- AND NO mnemonic phrase is generated, displayed, or stored
+- AND the new vault's `mnem_wrap` is empty/zero and not used for recovery
 
 #### Scenario: Master password too short
 
@@ -42,40 +44,24 @@ The system SHALL generate a cryptographically random Argon2id salt per vault. Th
 - THEN a unique Argon2id salt and vault metadata are stored on disk
 - AND the same salt is reusable to rederive the key on unlock
 
-### Requirement: BIP39 Recovery Phrase
+### Requirement: Recovery Flow Absent
 
-The system SHALL generate a BIP39 mnemonic of 12 to 24 words. The system SHALL display the mnemonic to the user exactly ONCE during setup with an explicit warning that loss of the phrase means permanent data loss if the master password is forgotten. The system MUST NOT persist or display the mnemonic again after setup completes. The recovery phrase is for recovery only, not daily unlock.
+The system SHALL NOT offer any recovery flow for a forgotten master password. The system SHALL NOT generate, display, or require a BIP39 mnemonic at any point in setup. The system SHALL NOT render the "¿Sin bodega? Configurar una nueva" navigation affordance on any screen. Recovery derives solely from the master password and its persisted `pw_wrap` wrap; there is no secondary recovery credential.
 
-#### Scenario: Mnemonic displayed with warning
+#### Scenario: Setup completes without any mnemonic step
 
-- GIVEN the vault key has been derived
-- WHEN the mnemonic step is reached
-- THEN the 12-24 word phrase is shown once with a clear permanent-loss warning
+- GIVEN no vault exists on this device
+- WHEN the user completes master-password setup
+- THEN the vault is created and setup ends with NO mnemonic display, NO recovery acknowledgment, and NO dead recovery link rendered
+- AND only the master-password credential is established
 
-#### Scenario: User skips mnemonic save
+#### Scenario: Recovery link is not rendered
 
-- GIVEN the mnemonic is displayed
-- WHEN the user acknowledges the warning without recording the phrase
-- THEN setup completes normally
-- AND the system records that the user accepted the data-loss risk
-
-### Requirement: Mnemonic Confirmation (SHOULD)
-
-The system SHOULD require the user to re-enter or confirm the mnemonic before completing setup, to reduce the chance of an unrecorded phrase. This is recommended but MAY be made optional by configuration.
-
-#### Scenario: User confirms mnemonic
-
-- GIVEN the mnemonic has been displayed
-- WHEN the user re-enters the words in order
-- THEN the system validates the sequence and completes setup
-
-#### Scenario: User fails confirmation retry
-
-- GIVEN the mnemonic has been displayed
-- WHEN the user re-enters an incorrect sequence
-- THEN the system re-displays the phrase for another attempt and does not complete setup
+- GIVEN the application is on the Unlock screen and the vault is locked
+- WHEN the user inspects every actionable affordance on Unlock
+- THEN no "¿Sin bodega?"/"create a new vault" link or handler is rendered or reachable
 
 ## Scope Boundaries (Non-Goals)
 
-- Mnemonic rotation is out of scope; the recovery phrase is immutable in the MVP.
-- The recovery phrase is not used for daily unlock (see `vault-session`).
+- Mnemonic generation, mnemonic confirmation, mnemonic rotation, and mnemonic recovery are out of scope; BIP39 recovery has been removed.
+- Hardware-bound recovery, biometrics, and passwordless recovery are out of scope.

@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex};
 
 use vault_lib::clipboard::ClipboardBackend;
 use vault_lib::commands::{
-    copy_field_inner, create_item_inner, delete_item_inner, export_vault_inner, get_item_inner,
-    idle_tick_inner, import_vault_inner, list_backups_inner, list_items_inner, lock_vault_inner,
-    search_items_inner, session_status_inner, set_favorite_inner, set_session_config_inner,
-    setup_vault_with_params, setup_vault_with_params_and_quick_pin, switch_to_backup_inner,
-    unlock_quick_inner, unlock_vault_inner, update_item_inner, IdlingPayload,
+    clear_note_shortcut_inner, copy_field_inner, create_item_inner, delete_item_inner,
+    export_vault_inner, get_item_inner, idle_tick_inner, import_vault_inner, list_backups_inner,
+    list_items_inner, lock_vault_inner, search_items_inner, session_status_inner,
+    set_favorite_inner, set_note_shortcut_inner, set_session_config_inner, setup_vault_with_params,
+    setup_vault_with_params_and_quick_pin, switch_to_backup_inner, unlock_quick_inner,
+    unlock_vault_inner, update_item_inner, IdlingPayload,
 };
 use vault_lib::crypto::{
     derive_quick_kek, generate_password, wrap_dek, Argon2Params, PasswordGenOptions,
@@ -262,6 +263,57 @@ fn set_favorite_command_updates_summary_and_resorts() {
     assert!(list[0].favorite);
     assert_eq!(list[1].id, beta_id);
     assert!(!list[1].favorite);
+}
+
+#[test]
+fn set_note_shortcut_inner_rejects_duplicate_hotkey() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+
+    let mut first = HashMap::new();
+    first.insert("title".to_string(), "Pinned one".to_string());
+    let first_id = create_item_inner(&mut state, "note".to_string(), first).unwrap();
+    set_favorite_inner(&mut state, &first_id, true).unwrap();
+
+    let mut second = HashMap::new();
+    second.insert("title".to_string(), "Pinned two".to_string());
+    let second_id = create_item_inner(&mut state, "note".to_string(), second).unwrap();
+    set_favorite_inner(&mut state, &second_id, true).unwrap();
+
+    set_note_shortcut_inner(&mut state, &first_id, "Ctrl+Alt+1").unwrap();
+
+    let err = set_note_shortcut_inner(&mut state, &second_id, "Ctrl+Alt+1").unwrap_err();
+    assert!(
+        matches!(err, VaultError::ShortcutConflict { ref hotkey } if hotkey == "Ctrl+Alt+1"),
+        "duplicate hotkeys must surface as ShortcutConflict, got {err:?}"
+    );
+
+    clear_note_shortcut_inner(&mut state, &first_id).unwrap();
+    set_note_shortcut_inner(&mut state, &second_id, "Ctrl+Alt+1").unwrap();
+}
+
+#[test]
+fn set_note_shortcut_handles_orphaned_hotkey_after_item_delete() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+
+    let mut first = HashMap::new();
+    first.insert("title".to_string(), "Ephemeral pin".to_string());
+    let first_id = create_item_inner(&mut state, "note".to_string(), first).unwrap();
+    set_favorite_inner(&mut state, &first_id, true).unwrap();
+    set_note_shortcut_inner(&mut state, &first_id, "Ctrl+Alt+2").unwrap();
+    delete_item_inner(&mut state, first_id).unwrap();
+
+    let mut second = HashMap::new();
+    second.insert("title".to_string(), "Replacement pin".to_string());
+    let second_id = create_item_inner(&mut state, "note".to_string(), second).unwrap();
+    set_favorite_inner(&mut state, &second_id, true).unwrap();
+    set_note_shortcut_inner(&mut state, &second_id, "Ctrl+Alt+2").unwrap();
+
+    clear_note_shortcut_inner(&mut state, &second_id).unwrap();
+    clear_note_shortcut_inner(&mut state, &second_id).unwrap();
 }
 
 // ---------------------------------------------------------------------------

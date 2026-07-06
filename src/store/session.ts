@@ -1,7 +1,8 @@
 import { create } from "zustand";
 
-import type { IdlingPayload, SessionStatus, SetupResult } from "../types";
-import { lockVault, sessionStatus, setupVault, unlockVault } from "../lib/tauri";
+import type { IdlingPayload, LockKind, SessionStatus, SetupResult } from "../types";
+import { lockVault, sessionStatus, setupVault, unlockQuick, unlockVault } from "../lib/tauri";
+import type { ShortcutUnlockMode } from "../lib/globalShortcutRouter";
 
 // Session store — the frontend's mirror of the Rust `VaultState` session.
 //
@@ -25,6 +26,7 @@ interface SessionConfig {
 
 interface SessionState {
   phase: SessionPhase;
+  lockKind: LockKind;
   config: SessionConfig;
   /** True while any async session action is in flight. */
   loading: boolean;
@@ -32,6 +34,8 @@ interface SessionState {
   error: string | null;
   /** Latest idle warning payload from the backend idle watcher. */
   idleWarning: IdlingPayload | null;
+  shortcutUnlockMode: ShortcutUnlockMode | null;
+  pendingShortcutNoteId: string | null;
 
   // --- actions ---
   /** On app mount: ask the backend what state we're in. */
@@ -40,10 +44,13 @@ interface SessionState {
   setup: (masterPassword: string) => Promise<SetupResult | null>;
   /** Daily unlock: master password → backend re-derives key. */
   unlock: (masterPassword: string) => Promise<boolean>;
+  unlockWithQuickPin: (pin: string) => Promise<boolean>;
   /** Manual or auto lock: tell backend to drop the DEK. */
   lock: () => Promise<void>;
   /** Local-only: switch phase to locked (used by the vault://locked event). */
   markLocked: () => void;
+  setShortcutRoute: (mode: ShortcutUnlockMode | null, noteId: string | null) => void;
+  clearShortcutRoute: () => void;
   /** Set or clear the idle warning shown by <App />. */
   setIdleWarning: (p: IdlingPayload | null) => void;
   /** Clear the last error. */
@@ -63,10 +70,13 @@ function derivePhase(s: SessionStatus): SessionPhase {
 
 export const useSessionStore = create<SessionState>((set) => ({
   phase: "unknown",
+  lockKind: "FullyLocked",
   config: INITIAL_CONFIG,
   loading: false,
   error: null,
   idleWarning: null,
+  shortcutUnlockMode: null,
+  pendingShortcutNoteId: null,
 
   checkStatus: async () => {
     set({ loading: true, error: null });
@@ -74,6 +84,7 @@ export const useSessionStore = create<SessionState>((set) => ({
       const s = await sessionStatus();
       set({
         phase: derivePhase(s),
+        lockKind: s.lock_kind,
         config: {
           timeout_secs: s.timeout_secs,
           clipboard_clear_secs: s.clipboard_clear_secs,
@@ -98,6 +109,7 @@ export const useSessionStore = create<SessionState>((set) => ({
       const result = await setupVault(masterPassword);
       set({
         phase: "unlocked",
+        lockKind: "Unlocked",
         loading: false,
       });
       return result;
@@ -116,6 +128,7 @@ export const useSessionStore = create<SessionState>((set) => ({
       const s = await unlockVault(masterPassword);
       set({
         phase: derivePhase(s),
+        lockKind: s.lock_kind,
         config: {
           timeout_secs: s.timeout_secs,
           clipboard_clear_secs: s.clipboard_clear_secs,
@@ -136,23 +149,52 @@ export const useSessionStore = create<SessionState>((set) => ({
     }
   },
 
+  unlockWithQuickPin: async (pin) => {
+    set({ loading: true, error: null });
+    try {
+      const s = await unlockQuick(pin);
+      set({
+        phase: derivePhase(s),
+        lockKind: s.lock_kind,
+        config: {
+          timeout_secs: s.timeout_secs,
+          clipboard_clear_secs: s.clipboard_clear_secs,
+          idle_lock_enabled: s.idle_lock_enabled,
+        },
+        loading: false,
+      });
+      return !s.locked;
+    } catch (e) {
+      set({
+        loading: false,
+        error: String(e instanceof Error ? e.message : e),
+      });
+      return false;
+    }
+  },
+
   lock: async () => {
     set({ loading: true, error: null });
     try {
       await lockVault();
-      set({ phase: "locked", loading: false });
+      set({ phase: "locked", lockKind: "FullyLocked", loading: false });
     } catch (e) {
       // Even if the IPC call fails, drop to locked locally — failing open
       // (staying unlocked) would be the worse failure mode for a vault.
       set({
         phase: "locked",
+        lockKind: "FullyLocked",
         loading: false,
         error: String(e instanceof Error ? e.message : e),
       });
     }
   },
 
-  markLocked: () => set({ phase: "locked", idleWarning: null }),
+  markLocked: () => set({ phase: "locked", lockKind: "FullyLocked", idleWarning: null }),
+  setShortcutRoute: (shortcutUnlockMode, pendingShortcutNoteId) =>
+    set({ shortcutUnlockMode, pendingShortcutNoteId }),
+  clearShortcutRoute: () =>
+    set({ shortcutUnlockMode: null, pendingShortcutNoteId: null }),
   setIdleWarning: (p) => set({ idleWarning: p }),
   clearError: () => set({ error: null }),
 }));

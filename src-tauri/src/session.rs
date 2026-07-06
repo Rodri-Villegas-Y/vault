@@ -80,6 +80,10 @@ pub enum VaultError {
     ItemNotFound {
         id: String,
     },
+    /// Note shortcut hotkey is already assigned to another item.
+    ShortcutConflict {
+        hotkey: String,
+    },
     /// `set_session_config` rejected an out-of-range config value.
     InvalidConfig(String),
     /// Portability command not yet implemented (Unit 4 replaces these stubs).
@@ -111,6 +115,9 @@ impl fmt::Display for VaultError {
                 write!(f, "unlock failed; rate-limited, retry after {delay_ms} ms")
             }
             Self::ItemNotFound { id } => write!(f, "item not found: {id}"),
+            Self::ShortcutConflict { hotkey } => {
+                write!(f, "shortcut hotkey already assigned: {hotkey}")
+            }
             Self::InvalidConfig(msg) => write!(f, "invalid session config: {msg}"),
             Self::Stub(name) => write!(f, "{name} is not implemented yet"),
             Self::Format(e) => write!(f, "vault format error: {e}"),
@@ -128,7 +135,10 @@ impl From<CryptoError> for VaultError {
 }
 impl From<DbError> for VaultError {
     fn from(e: DbError) -> Self {
-        Self::Db(e)
+        match e {
+            DbError::ShortcutConflict { hotkey } => Self::ShortcutConflict { hotkey },
+            other => Self::Db(other),
+        }
     }
 }
 impl From<FormatError> for VaultError {

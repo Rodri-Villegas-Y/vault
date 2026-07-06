@@ -4,8 +4,12 @@ import userEvent from "@testing-library/user-event";
 
 vi.mock("../../lib/tauri", () => ({
   listBackups: vi.fn(),
+  listItems: vi.fn(),
+  listNoteShortcuts: vi.fn(),
   switchToBackup: vi.fn(),
   setSessionConfig: vi.fn(),
+  setNoteShortcut: vi.fn(),
+  clearNoteShortcut: vi.fn(),
 }));
 
 vi.mock("../../store/view", () => ({
@@ -18,7 +22,15 @@ vi.mock("../../store/view", () => ({
   ),
 }));
 
-import { listBackups, setSessionConfig, switchToBackup } from "../../lib/tauri";
+import {
+  clearNoteShortcut,
+  listBackups,
+  listItems,
+  listNoteShortcuts,
+  setNoteShortcut,
+  setSessionConfig,
+  switchToBackup,
+} from "../../lib/tauri";
 import { useSessionStore } from "../../store/session";
 import { Settings } from "../Settings";
 
@@ -38,6 +50,8 @@ describe("Settings screen", () => {
     vi.clearAllMocks();
     currentView = "";
     resetSessionStore();
+    vi.mocked(listItems).mockResolvedValue([]);
+    vi.mocked(listNoteShortcuts).mockResolvedValue([]);
   });
 
   it("lists backups and offers a switch button", async () => {
@@ -107,6 +121,82 @@ describe("Settings screen", () => {
 
     expect(setSessionConfig).toHaveBeenCalledWith({ idleLockEnabled: false });
     expect(toggle.checked).toBe(true);
+  });
+
+  it("Settings_set_note_hotkey_null_until_user_binds", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(listItems).mockResolvedValue([
+      {
+        id: "note-1",
+        category: "note",
+        title: "Deploy notes",
+        favorite: true,
+        created_at: 1,
+        updated_at: 2,
+      },
+      {
+        id: "note-2",
+        category: "note",
+        title: "Draft note",
+        favorite: false,
+        created_at: 3,
+        updated_at: 4,
+      },
+    ]);
+    vi.mocked(listNoteShortcuts).mockResolvedValue([]);
+    vi.mocked(setNoteShortcut).mockResolvedValue(undefined);
+
+    render(<Settings />);
+
+    expect(await screen.findByText("Deploy notes")).toBeInTheDocument();
+    expect(screen.queryByText("Draft note")).not.toBeInTheDocument();
+    expect(screen.getByText("Sin atajo configurado")).toBeInTheDocument();
+
+    const input = screen.getByLabelText(/Atajo para Deploy notes/);
+    await user.clear(input);
+    await user.type(input, "Ctrl+Alt+N");
+    await user.click(screen.getByRole("button", { name: /Guardar atajo para Deploy notes/ }));
+
+    await waitFor(() =>
+      expect(setNoteShortcut).toHaveBeenCalledWith("note-1", "Ctrl+Alt+N"),
+    );
+    expect(clearNoteShortcut).not.toHaveBeenCalled();
+    expect(await screen.findByText("Ctrl+Alt+N")).toBeInTheDocument();
+  });
+
+  it("surfaces note hotkey conflicts without changing the displayed binding", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(listItems).mockResolvedValue([
+      {
+        id: "note-1",
+        category: "note",
+        title: "Deploy notes",
+        favorite: true,
+        created_at: 1,
+        updated_at: 2,
+      },
+    ]);
+    vi.mocked(listNoteShortcuts).mockResolvedValue([
+      { item_id: "note-1", hotkey: "Ctrl+Alt+1" },
+    ]);
+    vi.mocked(setNoteShortcut).mockRejectedValue(
+      "shortcut hotkey already assigned: Ctrl+Alt+2",
+    );
+
+    render(<Settings />);
+
+    expect(await screen.findByText("Ctrl+Alt+1")).toBeInTheDocument();
+    const input = screen.getByLabelText(/Atajo para Deploy notes/);
+    await user.clear(input);
+    await user.type(input, "Ctrl+Alt+2");
+    await user.click(screen.getByRole("button", { name: /Guardar atajo para Deploy notes/ }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Ese atajo ya está en uso. Elegí otro.",
+    );
+    expect(screen.getByText("Ctrl+Alt+1")).toBeInTheDocument();
   });
 
   it("calls switch_to_backup after confirmation and routes to Unlock", async () => {

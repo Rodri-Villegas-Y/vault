@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../lib/tauri", () => ({
   setupVault: vi.fn(),
   unlockVault: vi.fn(),
+  unlockQuick: vi.fn(),
   lockVault: vi.fn(),
   sessionStatus: vi.fn(),
   setSessionConfig: vi.fn(),
@@ -12,7 +13,8 @@ vi.mock("../../lib/tauri", () => ({
   onVaultIdling: vi.fn(() => Promise.resolve(vi.fn())),
   onVaultClipboardCleared: vi.fn(() => Promise.resolve(vi.fn())),
   parseRateLimitDelay: vi.fn(),
-  VAULT_EVENTS: { locked: "vault://locked", idling: "vault://idling", clipboardCleared: "vault://clipboard-cleared" },
+  onVaultGlobalShortcut: vi.fn(() => Promise.resolve(vi.fn())),
+  VAULT_EVENTS: { locked: "vault://locked", idling: "vault://idling", clipboardCleared: "vault://clipboard-cleared", globalShortcut: "vault://global-shortcut" },
   copyField: vi.fn(),
   exportVault: vi.fn(),
   importVault: vi.fn(),
@@ -20,15 +22,18 @@ vi.mock("../../lib/tauri", () => ({
   listBackups: vi.fn(),
 }));
 
-import { lockVault, sessionStatus, setupVault, unlockVault } from "../../lib/tauri";
+import { lockVault, sessionStatus, setupVault, unlockQuick, unlockVault } from "../../lib/tauri";
 import { useSessionStore } from "../session";
 
 function resetStore() {
   useSessionStore.setState({
     phase: "unknown",
+    lockKind: "FullyLocked",
     config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
     loading: false,
     error: null,
+    shortcutUnlockMode: null,
+    pendingShortcutNoteId: null,
   });
 }
 
@@ -65,6 +70,7 @@ describe("session store", () => {
       await useSessionStore.getState().checkStatus();
       const s = useSessionStore.getState();
       expect(s.phase).toBe("locked");
+      expect(s.lockKind).toBe("FullyLocked");
       expect(s.config.clipboard_clear_secs).toBe(15);
     });
 
@@ -79,6 +85,7 @@ describe("session store", () => {
       });
       await useSessionStore.getState().checkStatus();
       expect(useSessionStore.getState().phase).toBe("unlocked");
+      expect(useSessionStore.getState().lockKind).toBe("Unlocked");
     });
 
     it("surfaces an error when sessionStatus rejects", async () => {
@@ -87,6 +94,23 @@ describe("session store", () => {
       const s = useSessionStore.getState();
       expect(s.error).toContain("ipc down");
       expect(s.loading).toBe(false);
+    });
+  });
+
+  describe("unlockWithQuickPin", () => {
+    it("uses unlock_quick and flips idle-locked sessions to unlocked", async () => {
+      vi.mocked(unlockQuick).mockResolvedValueOnce({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+        idle_lock_enabled: true,
+      });
+      const ok = await useSessionStore.getState().unlockWithQuickPin("1234");
+      expect(unlockQuick).toHaveBeenCalledWith("1234");
+      expect(ok).toBe(true);
+      expect(useSessionStore.getState().phase).toBe("unlocked");
     });
   });
 

@@ -5,6 +5,7 @@ import { NeonInput } from "../components/NeonInput";
 import { parseRateLimitDelay } from "../lib/tauri";
 import { strings } from "../strings";
 import { useSessionStore } from "../store/session";
+import { useViewStore } from "../store/view";
 // Unlock screen (vault-session: Unlock requirement).
 //
 // Master password entry → `unlock_vault`. On wrong password the backend sleeps
@@ -15,12 +16,24 @@ import { useSessionStore } from "../store/session";
 
 export function Unlock() {
   const unlock = useSessionStore((s) => s.unlock);
+  const unlockWithQuickPin = useSessionStore((s) => s.unlockWithQuickPin);
   const loading = useSessionStore((s) => s.loading);
   const storeError = useSessionStore((s) => s.error);
   const clearError = useSessionStore((s) => s.clearError);
+  const shortcutUnlockMode = useSessionStore((s) => s.shortcutUnlockMode);
+  const clearShortcutRoute = useSessionStore((s) => s.clearShortcutRoute);
+  const navigate = useViewStore((s) => s.navigate);
 
   const [pw, setPw] = useState("");
+  const [pin, setPin] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+
+  function routePendingShortcutAfterUnlock() {
+    const noteId = useSessionStore.getState().pendingShortcutNoteId;
+    if (!noteId) return;
+    clearShortcutRoute();
+    navigate("Editor", { id: noteId });
+  }
 
   async function handleUnlock() {
     clearError();
@@ -40,7 +53,21 @@ export function Unlock() {
         setLocalError(strings.unlock.wrongPw);
       }
     }
-    // on success <App /> re-routes via phase change; nothing to do here.
+    if (ok) routePendingShortcutAfterUnlock();
+    // on regular success <App /> re-routes via phase change; nothing else to do here.
+  }
+
+  async function handleQuickUnlock() {
+    clearError();
+    setLocalError(null);
+    const ok = await unlockWithQuickPin(pin);
+    if (!ok) {
+      const freshError = useSessionStore.getState().error;
+      const delay = parseRateLimitDelay(freshError);
+      setLocalError(delay !== null ? strings.unlock.rateLimited(delay) : strings.unlock.wrongPin);
+    } else {
+      routePendingShortcutAfterUnlock();
+    }
   }
 
   return (
@@ -51,26 +78,47 @@ export function Unlock() {
         </h1>
 
         <section className="mt-6 flex flex-col gap-4">
-            <label className="flex flex-col gap-1 text-xs uppercase tracking-widest text-cyber-neon/70">
-              {strings.unlock.passwordLabel}
-              <NeonInput
-                type="password"
-                value={pw}
-                placeholder={strings.unlock.passwordPlaceholder}
-                onChange={(e) => setPw(e.target.value)}
-                autoComplete="current-password"
-                aria-label={strings.unlock.passwordLabel}
-              />
-            </label>
+            {shortcutUnlockMode === "quick" ? (
+              <label className="flex flex-col gap-1 text-xs uppercase tracking-widest text-cyber-neon/70">
+                {strings.unlock.quickPinLabel}
+                <NeonInput
+                  type="password"
+                  value={pin}
+                  placeholder={strings.unlock.quickPinPlaceholder}
+                  onChange={(e) => setPin(e.target.value)}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  aria-label={strings.unlock.quickPinLabel}
+                />
+              </label>
+            ) : (
+              <label className="flex flex-col gap-1 text-xs uppercase tracking-widest text-cyber-neon/70">
+                {strings.unlock.passwordLabel}
+                <NeonInput
+                  type="password"
+                  value={pw}
+                  placeholder={strings.unlock.passwordPlaceholder}
+                  onChange={(e) => setPw(e.target.value)}
+                  autoComplete="current-password"
+                  aria-label={strings.unlock.passwordLabel}
+                />
+              </label>
+            )}
             {(localError || storeError) && (
               <p role="alert" className="text-glow-magenta text-sm" data-testid="unlock-error">
                 {localError ?? storeError}
               </p>
             )}
             <div className="flex flex-col items-stretch gap-3">
-              <NeonButton onClick={handleUnlock} disabled={loading || pw.length === 0}>
-                {strings.unlock.submit}
-              </NeonButton>
+              {shortcutUnlockMode === "quick" ? (
+                <NeonButton onClick={handleQuickUnlock} disabled={loading || pin.length === 0}>
+                  {strings.unlock.quickSubmit}
+                </NeonButton>
+              ) : (
+                <NeonButton onClick={handleUnlock} disabled={loading || pw.length === 0}>
+                  {strings.unlock.submit}
+                </NeonButton>
+              )}
             </div>
           </section>
       </div>

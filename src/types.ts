@@ -35,6 +35,11 @@ export interface IdlingPayload {
   timeout_secs: number;
 }
 
+/** Payload emitted when a registered OS shortcut fires. */
+export interface GlobalShortcutPayload {
+  note_id: string;
+}
+
 // ---------------------------------------------------------------------------
 // Item + generator DTOs (Unit 6). Field names match the snake_case Rust
 // structs in `commands.rs` / `crypto.rs` exactly — single-word names are
@@ -97,4 +102,10 @@ export interface PasswordGenOptions {
 export interface BackupInfo {
   id: string;
   path: string;
+}
+
+/** Plaintext note shortcut metadata; never includes note content. */
+export interface NoteShortcutBinding {
+  item_id: string;
+  hotkey: string;
 }

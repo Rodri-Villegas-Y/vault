@@ -1,9 +1,9 @@
 # Apply Progress: vault-ux-phase2
 
 **Mode**: Strict TDD
-**Delivery strategy**: chained, stacked-to-main
-**Latest completed slice**: E8 (task 5.8 only)
-**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8 / 26 total
+**Delivery strategy**: single PR with maintainer-approved `size:exception` for Slice F tasks 6.1-6.4
+**Latest completed slice**: F4 (task 6.4 only)
+**Tasks complete**: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 6.1, 6.2, 6.3, 6.4 / 26 total
 
 ## Completed Tasks
 
@@ -29,6 +29,201 @@
 - [x] 5.6 Added optional Quick-PIN minting to setup and master unlock: valid 4–6 digit PINs derive a fresh in-memory `quick_salt`, wrap the live DEK into ephemeral `quick_wrap`, and preserve the no-PIN master unlock path.
 - [x] 5.7 Removed BIP39 from active product flow: deleted Rust BIP39 module/dependency, removed setup mnemonic display/confirmation, removed mnemonic recovery command/UI/store path, and made new vault setup write empty legacy mnemonic meta.
 - [x] 5.8 Hardened legacy import compatibility so V0 exports with `mnem_wrap` are accepted but imported vault metadata stores no usable mnemonic salt/wrap/ack; master password + `pw_wrap` remains the only at-rest recovery path.
+- [x] 6.1 Added plaintext `note_shortcuts(item_id PK, hotkey TEXT UNIQUE)` schema so future global-shortcut routing can read bindings before unlock, with item deletion cascading through the foreign key.
+- [x] 6.2 Added note shortcut binding command internals and IPC wrappers: `set_note_shortcut_inner` assigns/replaces a hotkey, DB uniqueness surfaces duplicate hotkeys as `ShortcutConflict`, and `clear_note_shortcut_inner` is idempotent.
+- [x] 6.3 Added Tauri global-shortcut plugin dependency/capability registration and deterministic locked-state routing substrate: shortcut route decisions read `SessionStatus.lock_kind`, idle-locked shortcuts route to the Quick-PIN unlock surface, fully locked shortcuts route to master unlock, and pending note ids navigate into read-only `Editor`/`NoteViewer` after unlock.
+- [x] 6.4 Added Settings UI for per-note hotkey binding on pinned/favorite notes: bindings display as null/unset until the user saves one, each pinned note has its own input, conflicts surface as a clear error, and successful save/clear calls the existing shortcut commands.
+
+## Slice F4 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src/screens/Settings.tsx` | Modified | Added the pinned-note shortcut section, listing favorite notes only, displaying `Sin atajo configurado` while unset, and saving/clearing through the existing shortcut command wrappers without reading note content. |
+| `src/screens/__tests__/Settings.test.tsx` | Modified | Added RED/GREEN anchor `Settings_set_note_hotkey_null_until_user_binds` plus conflict-message coverage that keeps the previous displayed binding unchanged. |
+| `src/lib/tauri.ts`, `src/types.ts` | Modified | Added typed frontend wrappers/DTO for `list_note_shortcuts`, `set_note_shortcut`, and `clear_note_shortcut`. |
+| `src-tauri/src/lib.rs` | Modified | Exposed `list_note_shortcuts` as a thin metadata-only Tauri command so Settings can hydrate existing bindings; set/clear remain the conflict-validated backend path. |
+| `src/strings.ts` | Modified | Added Spanish UI copy for pinned-note shortcut binding, unset state, save/clear labels, and conflict errors. |
+| `openspec/changes/vault-ux-phase2/tasks.md`, `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Marked only task 6.4 complete and merged Slice F4 progress while preserving Slice F1/F2/F3 history. |
+
+## Slice F4 TDD Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|------|-----------|-------|------------|-----|-------|-------------|----------|
+| 6.4 | `src/screens/__tests__/Settings.test.tsx` | React component | ✅ Existing Settings tests passed except new anchors before implementation. | ✅ `Settings_set_note_hotkey_null_until_user_binds` failed because Settings rendered no pinned-note shortcut UI. | ✅ Targeted Settings tests passed after adding wrappers, metadata listing, null/unset display, and save path. | ✅ Added conflict coverage: duplicate hotkey rejection shows a clear error and keeps the previous binding displayed. | ✅ `npm run build`, `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, full `cargo test`, full `npm test`, and full `npm run test:e2e` passed. |
+
+## Slice F4 Verification
+
+- `npm test -- src/screens/__tests__/Settings.test.tsx` — RED failed as expected on the new Settings shortcut anchors, then passed (7 tests).
+- `npm test -- src/screens/__tests__/Settings.test.tsx src/__tests__/App.globalShortcut.test.tsx` — passed (8 tests), covering Settings UI plus existing shortcut event handoff.
+- `cargo test --manifest-path src-tauri/Cargo.toml note_shortcut` — passed, confirming existing backend uniqueness/cascade shortcut coverage remains green after adding the list metadata command.
+- `npm run test:e2e -- e2e/global_shortcut.spec.ts` — passed (2 tests), confirming locked-state routing anchors remain green.
+- `npm run build` — passed.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (91 lib tests, 34 integration tests, doc-tests passed).
+- `npm test` — passed (78 tests).
+- `npm run test:e2e` — passed (5 tests).
+
+### Slice F4 Warning Fix Verification (task 6.4 corrective pass only)
+
+- Fixed duplicate hotkey error precedence in `src-tauri/src/lib.rs`: `set_note_shortcut` now checks known app-level duplicate bindings before OS runtime registration can return a generic plugin error, then still calls `commands::set_note_shortcut_inner` so SQLite `UNIQUE(hotkey)` remains the authoritative persistence guard.
+- Added RED/GREEN Rust seam `set_note_shortcut_duplicate_conflict_precedes_runtime_registration_failure`, proving a duplicate app hotkey returns `VaultError::ShortcutConflict`, does not attempt OS registration, keeps the original note binding, and leaves the attempted note unbound.
+- `cargo test --manifest-path src-tauri/Cargo.toml set_note_shortcut_duplicate_conflict_precedes_runtime_registration_failure` — RED failed before the helper existed, then passed after the precedence fix.
+- `npm test -- src/screens/__tests__/Settings.test.tsx` — passed (7 tests), confirming the Settings duplicate message remains clear and previous displayed binding is not corrupted.
+- `cargo test --manifest-path src-tauri/Cargo.toml note_shortcut` — passed, covering DB schema/command shortcut-binding behavior plus the new precedence seam.
+- `cargo test --manifest-path src-tauri/Cargo.toml global_shortcut` — passed, confirming existing global-shortcut routing producer coverage remains green.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo check --manifest-path src-tauri/Cargo.toml` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (92 lib tests, 34 integration tests, doc-tests passed).
+- `npm test` — passed (78 tests).
+- `npm run test:e2e` — passed (5 tests).
+- `npm run build` — passed.
+
+## Slice F4 Deviations / Notes
+
+- Pinned notes are represented by existing favorite note summaries in Settings; non-favorite notes are not shown in the shortcut binding section.
+- The UI uses typed text entry for Tauri-format hotkeys (for example `Ctrl+Alt+N`) rather than a low-level key recorder; validation remains backend/OS registration driven through `set_note_shortcut`.
+- No note content is loaded for shortcut metadata; Settings lists note titles via the existing unlocked `list_items("note")` path and bindings via plaintext `list_note_shortcuts`.
+
+## Slice F4 Security / Routing Invariants
+
+- Hotkey metadata remains plaintext and contains only item id + hotkey; note content remains protected behind the normal unlocked item-detail path.
+- Unset bindings stay null/unregistered until the user explicitly saves a hotkey.
+- Duplicate/OS-reserved registration failures reject the save and surface a clear conflict/error without changing the displayed previous binding.
+
+## Slice F3 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` | Modified | Added `tauri-plugin-global-shortcut = "2"` under desktop target dependencies, following the existing Tauri plugin version convention. |
+| `src-tauri/capabilities/default.json` | Modified | Added `global-shortcut:allow-is-registered`, `global-shortcut:allow-register`, and `global-shortcut:allow-unregister` permissions. |
+| `src-tauri/src/lib.rs` | Modified | Registered `tauri_plugin_global_shortcut` with a Rust handler, loaded persisted shortcut bindings at startup, kept runtime registration in sync with set/clear commands, and emitted `vault://global-shortcut` with only `{ note_id }`. |
+| `src-tauri/src/db.rs` | Modified | Added minimal plaintext shortcut-binding readers (`get_note_shortcut`, `list_note_shortcuts`) for locked-safe runtime registration without reading encrypted note content. |
+| `src/lib/globalShortcutRouter.ts`, `e2e/global_shortcut.spec.ts` | Added | Added a pure deterministic router seam plus RED/GREEN e2e anchors for idle-locked → Quick-PIN and fully locked → master routing. OS-level shortcut keypresses are not exercised in CI because global hotkeys are platform/window-manager dependent; the seam proves the routing contract from the event payload and backend `SessionStatus.lock_kind`. |
+| `src/lib/tauri.ts`, `src/types.ts`, `src/App.tsx` | Modified | Added typed global-shortcut event payload/listener substrate, restored/focused the app window on shortcut activation, and applied router decisions to session/view stores. |
+| `src/store/session.ts`, `src/store/__tests__/session.test.ts` | Modified | Mirrored `lockKind`, added pending shortcut route state, and added `unlockWithQuickPin` backed by the existing `unlock_quick` IPC command. |
+| `src/screens/Unlock.tsx`, `src/screens/__tests__/Unlock.test.tsx`, `src/strings.ts` | Modified | Added the minimum Quick-PIN unlock surface needed for idle-locked shortcut routing and post-unlock navigation to the pending note. |
+| `src/__tests__/App.globalShortcut.test.tsx` | Added | Added integration-style frontend coverage for the event handoff: `onVaultGlobalShortcut` → `sessionStatus` → `focusMainWindow` → pending shortcut route and navigation. |
+| `openspec/changes/vault-ux-phase2/tasks.md`, `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Marked only task 6.3 complete and merged Slice F3 progress while preserving Slice F1/F2 history. |
+
+## Slice F3 TDD Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|------|-----------|-------|------------|-----|-------|-------------|----------|
+| 6.3 | `e2e/global_shortcut.spec.ts` | Deterministic e2e seam (Vitest node) | ✅ `npm test -- src/store/__tests__/session.test.ts src/store/__tests__/view.test.ts src/screens/__tests__/Unlock.test.tsx` passed before modification (20 tests). | ✅ `npm run test:e2e -- global_shortcut` failed because `src/lib/globalShortcutRouter.ts` did not exist. | ✅ Targeted e2e anchors passed after adding the router seam and frontend routing/API substrate. | ✅ Two anchors cover the distinct spec branches: `IdleLocked` routes to Quick-PIN and `FullyLocked` routes to master unlock. | ✅ `npm run build`, `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, full `cargo test`, full `npm test`, and full `npm run test:e2e` passed. |
+
+## Slice F3 Verification
+
+- `npm test -- src/store/__tests__/session.test.ts src/store/__tests__/view.test.ts src/screens/__tests__/Unlock.test.tsx` — safety net passed before modification (20 tests).
+- `npm run test:e2e -- global_shortcut` — RED failed as expected before `globalShortcutRouter` existed, then passed (2 tests).
+- `npm test -- src/store/__tests__/session.test.ts src/screens/__tests__/Unlock.test.tsx` — passed (19 tests) after adding Quick-PIN unlock store/UI substrate.
+- `cargo test --manifest-path src-tauri/Cargo.toml window_close_triggers_full_lock` — passed and updated `Cargo.lock`, proving the new Tauri plugin dependency compiles with the installed crate versions.
+- `npm run build` — passed.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (88 lib tests, 34 integration tests, doc-tests passed).
+- `npm test` — passed (75 tests).
+- `npm run test:e2e` — passed (5 tests).
+
+### Slice F3 Corrective Pass Verification (task 6.3 only)
+
+- `cargo test --manifest-path src-tauri/Cargo.toml global_shortcut_payload_for_registered_event_id_carries_only_note_identity` — RED failed before the runtime event-id registry/producer existed, then passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml note_shortcut` — passed (schema + command shortcut-binding coverage).
+- `cargo check --manifest-path src-tauri/Cargo.toml` — passed, proving the Tauri global-shortcut plugin API wiring compiles.
+- `npm test -- src/__tests__/App.globalShortcut.test.tsx` — passed, proving the frontend event handoff path.
+- `npm run test:e2e -- e2e/global_shortcut.spec.ts` — passed (locked-state router anchors remain green).
+- `npm run build` — passed after fixing test-file TypeScript typing.
+
+### Slice F3 Warning Fix Verification (task 6.3 only, pre-6.4)
+
+- Fixed startup shortcut diagnostics without making startup fragile: `register_existing_note_shortcuts_with` now records DB-open/list failures and per-binding registration failures, and production startup logs warnings via `eprintln!` while continuing startup.
+- Fixed shortcut-bound item deletion cleanup: `delete_item` now looks up an item's shortcut before deletion, preserves DB cascade deletion, unregisters the runtime OS shortcut/mapping after delete, and logs unregister failures without failing the delete.
+- `cargo test --manifest-path src-tauri/Cargo.toml startup_shortcut_registration_reports_db_and_binding_failures` — passed, covering diagnosable startup DB-open, binding-list, and registration failures.
+- `cargo test --manifest-path src-tauri/Cargo.toml deleting_shortcut_bound_item_unregisters_runtime_mapping_and_keeps_db_cascade` — passed, covering delete-time runtime unregister attempt, DB cascade cleanup, and delete success even when unregister reports a failure.
+- `cargo test --manifest-path src-tauri/Cargo.toml global_shortcut_payload_for_registered_event_id_carries_only_note_identity` — passed, confirming the existing producer mapping remains intact.
+- `cargo test --manifest-path src-tauri/Cargo.toml note_shortcut` — passed, confirming existing shortcut schema/command coverage remains green.
+- `npm test -- src/__tests__/App.globalShortcut.test.tsx` — passed, confirming frontend event handoff remains green.
+- `npm run test:e2e -- e2e/global_shortcut.spec.ts` — passed, confirming locked-state router anchors remain green.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed after formatting.
+- `cargo check --manifest-path src-tauri/Cargo.toml` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (91 lib tests, 34 integration tests, doc-tests passed).
+- `npm run build` — passed.
+
+## Slice F3 Deviations / Notes
+
+- OS-level global shortcut keypresses are not exercised directly in CI; they depend on platform-level global hotkey registration and window focus behavior. The Rust producer and frontend handoff are covered through deterministic event-id/payload and router seams.
+- The plugin is registered on the Rust side and existing DB bindings are registered at startup; task 6.4 remains only the Settings/per-note binding UI.
+
+## Slice F3 Security / Routing Invariants
+
+- Shortcut routing reads `SessionStatus.lock_kind`; it does not infer lock state from local UI phase alone.
+- Idle-locked shortcut activation stores only a pending note id and routes to Quick-PIN unlock; note content is not fetched until `unlock_quick` succeeds and the app navigates to the existing note read mode.
+- Fully locked shortcut activation routes to master unlock; Quick-PIN is not offered for the full-lock branch.
+- Global shortcut capabilities allow registration/unregistration, but no hard-coded default binding was added.
+
+## Slice F2 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/db.rs` | Modified | Added `set_note_shortcut` and `clear_note_shortcut`; mapped SQLite `UNIQUE(hotkey)` violations to a domain shortcut conflict while preserving `ON DELETE CASCADE` cleanup. |
+| `src-tauri/src/session.rs` | Modified | Added `VaultError::ShortcutConflict` so duplicate hotkeys surface clearly at the command/API boundary. |
+| `src-tauri/src/commands.rs` | Modified | Added `set_note_shortcut_inner` and idempotent `clear_note_shortcut_inner`, requiring an unlocked session and bumping activity like other item mutations. |
+| `src-tauri/src/lib.rs` | Modified | Added thin Tauri command wrappers and registered them in the invoke handler without adding the global-shortcut plugin/router. |
+| `src-tauri/tests/integration.rs` | Modified | Added RED anchors for duplicate hotkey rejection and hotkey reuse after deleting the pinned item. |
+| `openspec/changes/vault-ux-phase2/tasks.md`, `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Marked only task 6.2 complete and merged Slice F2 progress while preserving prior Slice F1 history. |
+
+## Slice F2 TDD Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|------|-----------|-------|------------|-----|-------|-------------|----------|
+| 6.2 | `src-tauri/tests/integration.rs` | Rust integration/command | ✅ `cargo test --manifest-path src-tauri/Cargo.toml set_favorite_command_updates_summary_and_resorts` passed before modification. | ✅ `cargo test --manifest-path src-tauri/Cargo.toml set_note_shortcut` failed because `set_note_shortcut_inner`, `clear_note_shortcut_inner`, and `VaultError::ShortcutConflict` did not exist. | ✅ Targeted shortcut tests passed after adding DB helpers, command internals, API wrappers, and error mapping. | ✅ Two command-level anchors cover duplicate conflict, clear-and-reuse, item-delete cascade freeing the hotkey, and idempotent clear. | ✅ `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` clean. |
+
+## Slice F2 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml set_favorite_command_updates_summary_and_resorts` — safety net passed before modification.
+- `cargo test --manifest-path src-tauri/Cargo.toml set_note_shortcut` — RED failed as expected, then passed (2 shortcut integration tests).
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — initially hit one transient temp-dir `AlreadySetup` failure in unrelated `setup_unlock_create_get_lock_round_trip`; rerunning that test passed, and a full rerun passed (88 lib tests, 34 integration tests, doc-tests passed).
+- Frontend/e2e tests were not run because Slice F2 changed only Rust DB/command/API internals plus OpenSpec progress artifacts; no global-shortcut plugin/router or Settings/UI hotkey binding was added.
+
+## Slice F2 Deviations / Notes
+
+- None — implementation matches task 6.2 only. It deliberately does not implement task 6.3 Tauri global-shortcut plugin/router or task 6.4 Settings UI.
+
+## Slice F2 Security / Routing Invariants
+
+- `note_shortcuts.hotkey` remains plaintext routing metadata by design; no note content is exposed.
+- Conflict validation is enforced by SQLite `UNIQUE(hotkey)` and surfaced as `VaultError::ShortcutConflict`.
+- Deleting an item frees the hotkey through `ON DELETE CASCADE`, and clearing a nonexistent binding is a successful no-op.
+
+## Slice F1 Files Changed
+
+| File | Action | What Was Done |
+|------|--------|---------------|
+| `src-tauri/src/db.rs` | Modified | Added the plaintext `note_shortcuts` table with `item_id` primary key referencing `items(id) ON DELETE CASCADE` and `hotkey TEXT NOT NULL UNIQUE`; updated schema documentation and table-count coverage. |
+| `openspec/changes/vault-ux-phase2/tasks.md`, `openspec/changes/vault-ux-phase2/apply-progress.md` | Modified | Marked only task 6.1 complete and merged Slice F1 progress while preserving prior Slice E8 history. |
+
+## Slice F1 TDD Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|------|-----------|-------|------------|-----|-------|-------------|----------|
+| 6.1 | `src-tauri/src/db.rs` | Rust unit/schema | ✅ `cargo test --manifest-path src-tauri/Cargo.toml db::tests` passed 44 DB tests before modification. | ✅ `db_creates_note_shortcuts_table_with_unique_hotkey` failed because `note_shortcuts` did not exist. | ✅ Targeted test passed after adding schema. | ✅ Same anchor covers table existence, `item_id` PK, unique `hotkey`, and delete cascade. | ✅ `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` clean. |
+
+## Slice F1 Verification
+
+- `cargo test --manifest-path src-tauri/Cargo.toml db::tests` — baseline passed before modification (44 DB tests), then passed after implementation (45 DB tests).
+- `cargo test --manifest-path src-tauri/Cargo.toml db_creates_note_shortcuts_table_with_unique_hotkey` — RED failed as expected, then passed.
+- `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` — passed.
+- `cargo test --manifest-path src-tauri/Cargo.toml` — passed (88 lib tests, 32 integration tests, doc-tests passed).
+- Frontend/e2e tests were not run because Slice F1 changed only Rust DB schema/tests plus OpenSpec progress artifacts; no Tauri plugin, IPC, or UI binding was added.
+
+## Slice F1 Deviations / Notes
+
+- None — implementation matches task 6.1 only. It deliberately does not implement task 6.2 binding commands, task 6.3 Tauri global-shortcut plugin/router, or task 6.4 Settings UI.
+
+## Slice F1 Security / Routing Invariants
+
+- `note_shortcuts` stores only plaintext routing metadata (`item_id`, `hotkey`) so future locked-state shortcut routing can discover bindings pre-unlock without exposing note content.
+- `hotkey` uniqueness is enforced by SQLite for app-level conflict validation substrate.
+- Deleting an item removes its shortcut row through `ON DELETE CASCADE`, preventing stale bindings at the schema layer.
 
 ## Slice E8 Files Changed
 

@@ -5,12 +5,14 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 vi.mock("../../lib/tauri", () => ({
   setupVault: vi.fn(),
   unlockVault: vi.fn(),
+  unlockQuick: vi.fn(),
   lockVault: vi.fn(),
   sessionStatus: vi.fn(),
   setSessionConfig: vi.fn(),
   onVaultLocked: vi.fn(),
   onVaultIdling: vi.fn(),
   onVaultClipboardCleared: vi.fn(),
+  onVaultGlobalShortcut: vi.fn(),
   // Re-implement the real parser inline so the Unlock screen exercises the
   // actual rate-limit branch logic (the production regex is duplicated here
   // intentionally — if it drifts, the rate-limit test will catch it).
@@ -23,20 +25,26 @@ vi.mock("../../lib/tauri", () => ({
     locked: "vault://locked",
     idling: "vault://idling",
     clipboardCleared: "vault://clipboard-cleared",
+    globalShortcut: "vault://global-shortcut",
   },
 }));
 
-import { unlockVault } from "../../lib/tauri";
+import { unlockQuick, unlockVault } from "../../lib/tauri";
 import { useSessionStore } from "../../store/session";
+import { useViewStore } from "../../store/view";
 import { Unlock } from "../Unlock";
 
 function resetStore() {
   useSessionStore.setState({
     phase: "locked",
+    lockKind: "FullyLocked",
     config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
     loading: false,
     error: null,
+    shortcutUnlockMode: null,
+    pendingShortcutNoteId: null,
   });
+  useViewStore.setState({ current: "Unlock", editorContext: null });
 }
 
 describe("Unlock screen", () => {
@@ -115,6 +123,26 @@ describe("Unlock screen", () => {
         /Demasiados intentos.*2\.0 s/,
       );
     });
+  });
+
+  it("routes pending idle shortcut through Quick-PIN unlock", async () => {
+    useSessionStore.getState().setShortcutRoute("quick", "note-quick");
+    vi.mocked(unlockQuick).mockResolvedValueOnce({
+      locked: false,
+      lock_kind: "Unlocked",
+      setup: true,
+      timeout_secs: 300,
+      clipboard_clear_secs: 20,
+      idle_lock_enabled: true,
+    });
+
+    render(<Unlock />);
+    fireEvent.change(screen.getByLabelText("PIN rápido"), { target: { value: "1234" } });
+    fireEvent.click(screen.getByText("Desbloquear con PIN"));
+
+    await waitFor(() => expect(unlockQuick).toHaveBeenCalledWith("1234"));
+    expect(useViewStore.getState().current).toBe("Editor");
+    expect(useViewStore.getState().editorContext).toEqual({ id: "note-quick" });
   });
 
 });

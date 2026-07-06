@@ -6,6 +6,7 @@
   "permissions": [
     "core:default",
     "window-state:default",
+    "global-shortcut:allow-is-registered",
     "dialog:allow-open",
     "dialog:allow-save",
     "opener:default"
