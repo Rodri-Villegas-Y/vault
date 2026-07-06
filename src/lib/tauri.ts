@@ -124,9 +124,10 @@ export function onVaultGlobalShortcut(
   return listen<GlobalShortcutPayload>(VAULT_EVENTS.globalShortcut, (e) => cb(e.payload));
 }
 
-/** Restore and focus the app window after a global shortcut activation. */
+/** Restore, show and focus the app window after a global shortcut activation. */
 export async function focusMainWindow(): Promise<void> {
   const win = getCurrentWindow();
+  await win.unminimize();
   await win.show();
   await win.setFocus();
 }

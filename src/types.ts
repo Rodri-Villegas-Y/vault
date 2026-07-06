@@ -65,6 +65,8 @@ export interface ItemSummary {
   favorite: boolean;
   created_at: number;
   updated_at: number;
+  /** First 6 digits of the card number (BIN — non-sensitive) for brand detection. */
+  card_first6?: string;
 }
 
 /**

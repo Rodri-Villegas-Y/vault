@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 
+import { listen } from "@tauri-apps/api/event";
 import {
   focusMainWindow,
   onVaultGlobalShortcut,
@@ -75,6 +76,24 @@ function App() {
     };
   }, [markLocked, clearShortcutRoute, forceLock]);
 
+  // Startup shortcut diagnostics — check if registered hotkeys are alive.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    listen("vault://startup-shortcut-diagnostics", (e) => {
+      console.log("[shortcut] startup diagnostics", e.payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   // Idle feedback listener — surfaced as a non-blocking warning banner.
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -102,18 +121,26 @@ function App() {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     onVaultGlobalShortcut(async (p) => {
+      console.log("[shortcut] event received", p);
       try {
         const status = await sessionStatus();
+        console.log("[shortcut] session status", status);
         const route = resolveGlobalShortcutRoute(status, p.note_id);
-        if (route.focusWindow) await focusMainWindow();
+        console.log("[shortcut] resolved route", route);
+        if (route.focusWindow) {
+          console.log("[shortcut] focusing window");
+          await focusMainWindow();
+        }
         if (route.view === "Editor") {
+          console.log("[shortcut] navigating to Editor for note", p.note_id);
           navigate("Editor", { id: p.note_id });
         } else {
+          console.log("[shortcut] routing to unlock", route.unlockMode, route.pendingNoteId);
           setShortcutRoute(route.unlockMode, route.pendingNoteId);
           navigate(route.view);
         }
-      } catch {
-        // If status/focus fails, ignore the shortcut rather than guessing the lock state.
+      } catch (e) {
+        console.error("[shortcut] handler failed", e);
       }
     })
       .then((fn) => {

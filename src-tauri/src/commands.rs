@@ -61,6 +61,11 @@ pub struct ItemSummary {
     pub favorite: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// First 6 digits of the card number (BIN — non-sensitive, issuer-only)
+    /// so the frontend can render the card-brand icon. Always `None` for
+    /// non-card items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_first6: Option<String>,
 }
 
 /// Full item detail with every field decrypted in session, ordered by
@@ -408,7 +413,7 @@ pub fn set_session_config_inner(
 // Item + generator commands
 // ===========================================================================
 
-fn map_summary(meta: db::ItemMeta) -> ItemSummary {
+fn map_summary(meta: db::ItemMeta, card_first6: Option<String>) -> ItemSummary {
     ItemSummary {
         id: meta.id,
         category: meta.category,
@@ -416,6 +421,7 @@ fn map_summary(meta: db::ItemMeta) -> ItemSummary {
         favorite: meta.favorite,
         created_at: meta.created_at,
         updated_at: meta.updated_at,
+        card_first6,
     }
 }
 
@@ -458,7 +464,17 @@ pub fn list_items_inner(
         }
     }
     bump_activity(state, now);
-    Ok(out.into_iter().map(map_summary).collect())
+    Ok(out
+        .into_iter()
+        .map(|meta| {
+            let c6 = if meta.category == db::CATEGORY_CARD {
+                db::decrypt_card_first6(conn, dek, &meta.id).unwrap_or_default()
+            } else {
+                None
+            };
+            map_summary(meta, c6)
+        })
+        .collect())
 }
 
 /// `search_items`. Title-only match within a category (or across all three
@@ -483,7 +499,17 @@ pub fn search_items_inner(
         }
     }
     bump_activity(state, now);
-    Ok(out.into_iter().map(map_summary).collect())
+    Ok(out
+        .into_iter()
+        .map(|meta| {
+            let c6 = if meta.category == db::CATEGORY_CARD {
+                db::decrypt_card_first6(conn, &dek, &meta.id).unwrap_or_default()
+            } else {
+                None
+            };
+            map_summary(meta, c6)
+        })
+        .collect())
 }
 
 /// `get_item`. Decrypts ALL fields in session for display.

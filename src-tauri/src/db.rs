@@ -759,6 +759,43 @@ fn decrypt_title(conn: &Connection, dek: &[u8], item_id: &str) -> Result<String,
     }
 }
 
+/// Decrypt the first 6 digits of the "number" field for a card item so the
+/// frontend can render the card-brand icon without exposing the full PAN.
+///
+/// Returns `None` when the item has no `number` field row, the field is
+/// shorter than 6 chars, or decrypt fails. The caller should only invoke
+/// this for `category = "card"` items; non-card items skip the call entirely.
+pub fn decrypt_card_first6(
+    conn: &Connection,
+    dek: &[u8],
+    item_id: &str,
+) -> Result<Option<String>, DbError> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT ciphertext FROM item_fields WHERE item_id = ?1 AND name = 'number'",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match blob {
+        Some(b) => {
+            let aad = field_aad(item_id, "number");
+            match crypto::open(dek, &b, &aad) {
+                Ok(pt) => {
+                    let s = String::from_utf8(pt).unwrap_or_default();
+                    if s.len() >= 6 {
+                        Ok(Some(s[..6].to_string()))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(_) => Ok(None),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
 /// List items in a category with the title decrypted in session.
 ///
 /// Returns IDs, category, decrypted title, timestamps, and icon_key. Non-title
