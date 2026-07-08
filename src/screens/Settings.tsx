@@ -41,6 +41,7 @@ export function Settings() {
   const [quickPinConfirm, setQuickPinConfirm] = useState("");
   const [quickPinError, setQuickPinError] = useState<string | null>(null);
   const [quickPinSetOk, setQuickPinSetOk] = useState(false);
+  const [quickPinClearOk, setQuickPinClearOk] = useState(false);
 
   async function handleSetQuickPin() {
     setQuickPinError(null);
@@ -80,9 +81,10 @@ export function Settings() {
   async function handleClearQuickPin() {
     setQuickPinError(null);
     setQuickPinSetOk(false);
+    setQuickPinClearOk(false);
     const ok = await useSessionStore.getState().clearQuickPin(quickPinMaster);
     if (ok) {
-      setQuickPinSetOk(true);
+      setQuickPinClearOk(true);
       setQuickPinMaster("");
       setQuickPinNew("");
       setQuickPinConfirm("");
@@ -351,6 +353,11 @@ export function Settings() {
             {quickPinSetOk && (
               <p role="status" className="text-sm text-cyber-neon">
                 {strings.settings.quickPinSetOk}
+              </p>
+            )}
+            {quickPinClearOk && (
+              <p role="status" className="text-sm text-cyber-neon">
+                {strings.settings.quickPinClearOk}
               </p>
             )}
             {quickPinError && (
