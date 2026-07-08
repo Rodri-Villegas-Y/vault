@@ -345,6 +345,25 @@ fn session_status(state: State<'_, Mutex<VaultState>>) -> Result<SessionStatus, 
 }
 
 #[tauri::command]
+fn set_quick_pin(
+    new_pin: String,
+    master_password: String,
+    state: State<'_, Mutex<VaultState>>,
+) -> Result<(), String> {
+    let mut s = lock_state(&state);
+    commands::set_quick_pin_inner(&mut s, &new_pin, &master_password).map_err(to_err)
+}
+
+#[tauri::command]
+fn clear_quick_pin(
+    master_password: String,
+    state: State<'_, Mutex<VaultState>>,
+) -> Result<(), String> {
+    let mut s = lock_state(&state);
+    commands::clear_quick_wrap_inner(&mut s, &master_password).map_err(to_err)
+}
+
+#[tauri::command]
 fn set_session_config(
     timeout_secs: Option<u64>,
     clipboard_clear_secs: Option<u64>,
@@ -961,6 +980,8 @@ pub fn run() {
             unlock_vault,
             unlock_quick,
             lock_vault,
+            set_quick_pin,
+            clear_quick_pin,
             session_status,
             set_session_config,
             list_items,

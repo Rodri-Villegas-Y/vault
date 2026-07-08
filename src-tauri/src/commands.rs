@@ -887,3 +887,367 @@ pub fn list_backups_inner(state: &mut VaultState) -> Result<Vec<BackupInfo>, Vau
     };
     Ok(out)
 }
+
+// ===========================================================================
+// Quick-PIN management (Slice G — AD-03)
+// ===========================================================================
+
+pub fn set_quick_pin_inner(
+    state: &mut VaultState,
+    new_pin: &str,
+    master_password: &str,
+) -> Result<(), VaultError> {
+    // step 1 — unlocked-session-only precondition (releases borrow immediately
+    // so step 3's load_meta_and_config(state) can take &mut VaultState cleanly).
+    state.session.as_ref().ok_or(VaultError::Locked)?;
+    // step 2 — PIN shape BEFORE touching the master password (cheap rejection).
+    validate_quick_pin(new_pin)?;
+    // step 3 — Verify master password against persisted pw_wrap.
+    let meta = load_meta_and_config(state)?;
+    let params = params_from_meta(&meta);
+    let pw_kek = crypto::derive_key(master_password.as_bytes(), &meta.pw_salt, &params)?;
+    match crypto::unwrap_dek(&meta.pw_wrap, pw_kek.as_slice()) {
+        Ok(_dek) => {
+            // step 4 — Master verified; re-mint the quick wrap.
+            let session = state.session.as_mut().expect("checked above");
+            mint_quick_wrap(session, new_pin)
+        }
+        Err(_) => {
+            // Wrong master — rate-limit, NO mutation of quick_wrap/quick_salt.
+            let delay = state.failure.record_failure();
+            Err(VaultError::RateLimited { delay_ms: delay })
+        }
+    }
+}
+
+pub fn clear_quick_wrap_inner(
+    state: &mut VaultState,
+    master_password: &str,
+) -> Result<(), VaultError> {
+    // step 1 — unlocked-session-only precondition.
+    state.session.as_ref().ok_or(VaultError::Locked)?;
+    // step 3 — Verify master password against persisted pw_wrap.
+    let meta = load_meta_and_config(state)?;
+    let params = params_from_meta(&meta);
+    let pw_kek = crypto::derive_key(master_password.as_bytes(), &meta.pw_salt, &params)?;
+    match crypto::unwrap_dek(&meta.pw_wrap, pw_kek.as_slice()) {
+        Ok(_dek) => {
+            // step 4 — Master verified; zeroize quick_wrap and clear quick_salt.
+            let session = state.session.as_mut().expect("checked above");
+            session.quick_wrap = None;
+            session.quick_salt = [0u8; 32];
+            Ok(())
+        }
+        Err(_) => {
+            let delay = state.failure.record_failure();
+            Err(VaultError::RateLimited { delay_ms: delay })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::{ClipboardBackend, ClipboardError};
+    use crate::crypto::Argon2Params;
+    use crate::session::LockKind;
+    use std::sync::Arc;
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("vault-cmds-{}", db::gen_uuid_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct TestClipboard;
+
+    impl ClipboardBackend for TestClipboard {
+        fn set_text(&self, _text: &str) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+        fn get_text(&self) -> Result<String, ClipboardError> {
+            Ok(String::new())
+        }
+        fn clear(&self) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+    }
+
+    fn fast_params() -> Argon2Params {
+        Argon2Params {
+            m_cost: 8 * 1024,
+            t_cost: 1,
+            p_cost: 1,
+        }
+    }
+
+    /// Set up a fully-unlocked vault with a quick-PIN already minted, returning
+    /// the state and a clone of the initial quick_wrap for before/after comparison.
+    fn setup_unlocked_with_quick_pin(pin: &str) -> (VaultState, Vec<u8>, [u8; 32]) {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        // Setup vault with a known master password AND a quick-PIN.
+        setup_vault_with_params_and_quick_pin(&mut state, "correct horse battery staple", Some(pin), &fast_params()).unwrap();
+        let initial_wrap = state.session.as_ref().unwrap().quick_wrap.clone().map(|w| w.to_vec()).unwrap_or_default();
+        let initial_salt = state.session.as_ref().unwrap().quick_salt;
+        (state, initial_wrap, initial_salt)
+    }
+
+    // ---------------------------------------------------------------
+    // G.1 — set_quick_pin_inner: wrong master leaves wrap unchanged
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn set_quick_pin_wrong_master_leaves_quick_wrap_unchanged() {
+        let (mut state, initial_wrap, initial_salt) = setup_unlocked_with_quick_pin("1234");
+
+        let result = set_quick_pin_inner(&mut state, "5678", "wrong master password xxxx");
+
+        assert!(result.is_err(), "wrong master must be rejected");
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::RateLimited { delay_ms } if *delay_ms >= 250),
+            "wrong master must yield RateLimited with delay, got {err:?}"
+        );
+        assert_eq!(state.failure.consecutive_failures, 1);
+
+        // quick_wrap must be byte-for-byte identical
+        let current_wrap = state.session.as_ref().unwrap().quick_wrap.as_ref().map(|w| w.to_vec());
+        assert_eq!(current_wrap, Some(initial_wrap), "quick_wrap must not change after wrong master");
+        assert_eq!(
+            state.session.as_ref().unwrap().quick_salt,
+            initial_salt,
+            "quick_salt must not change after wrong master"
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // G.2 — set_quick_pin_inner: remaining rejection + happy paths
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn set_quick_pin_malformed_pin_rejects_before_master_check() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params_and_quick_pin(
+            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
+        ).unwrap();
+
+        let result = set_quick_pin_inner(&mut state, "abc", "correct horse battery staple");
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::InvalidConfig(_)),
+            "malformed PIN must be rejected before master check, got {err:?}"
+        );
+        // Failure counter must NOT be incremented — no master derivation was attempted.
+        assert_eq!(state.failure.consecutive_failures, 0,
+            "malformed PIN must not increment master failure counter (cheap rejection)");
+    }
+
+    #[test]
+    fn set_quick_pin_requires_unlocked_session_idle_locked_rejected() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params_and_quick_pin(
+            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
+        ).unwrap();
+        // Idle-lock the session.
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Idle).unwrap();
+        assert_eq!(state.lock_kind(), LockKind::IdleLocked);
+
+        let result = set_quick_pin_inner(&mut state, "5678", "correct horse battery staple");
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Locked),
+            "idle-locked must be rejected with Locked, got {err:?}"
+        );
+        // quick_wrap in idle_locked must remain intact.
+        assert!(
+            state.idle_locked.as_ref().is_some(),
+            "idle_locked state must survive attempted set_quick_pin"
+        );
+    }
+
+    #[test]
+    fn set_quick_pin_requires_unlocked_session_fully_locked_rejected() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params_and_quick_pin(
+            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
+        ).unwrap();
+        // Full-lock the session.
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
+        assert_eq!(state.lock_kind(), LockKind::FullyLocked);
+
+        let result = set_quick_pin_inner(&mut state, "5678", "correct horse battery staple");
+
+        assert!(result.is_err());
+        assert!(
+            matches!(&result.unwrap_err(), VaultError::Locked),
+            "fully-locked must be rejected with Locked"
+        );
+    }
+
+    #[test]
+    fn set_quick_pin_valid_master_re_mints_and_previous_pin_fails_resume() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params_and_quick_pin(
+            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
+        ).unwrap();
+
+        // Record the initial quick_wrap bytes.
+        let initial_wrap_bytes = state.session.as_ref().unwrap().quick_wrap.as_ref().map(|w| w.to_vec());
+
+        // Re-mint with a new PIN.
+        let result = set_quick_pin_inner(&mut state, "5678", "correct horse battery staple");
+        assert!(result.is_ok(), "valid set_quick_pin must succeed");
+
+        // The quick_wrap must now be different from the original.
+        let new_wrap_bytes = state.session.as_ref().unwrap().quick_wrap.as_ref().map(|w| w.to_vec());
+        assert_ne!(new_wrap_bytes, initial_wrap_bytes, "quick_wrap must change after re-mint");
+
+        // Idle-lock the session and verify the NEW PIN works.
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Idle).unwrap();
+        assert_eq!(state.lock_kind(), LockKind::IdleLocked);
+
+        // Old PIN must fail.
+        let old_resume = unlock_quick_inner(&mut state, "1234");
+        assert!(old_resume.is_err(), "old PIN must fail after re-mint");
+        assert!(
+            matches!(&old_resume.unwrap_err(), VaultError::RateLimited { .. }),
+            "old PIN after re-mint must yield RateLimited"
+        );
+
+        // New PIN must succeed. State is still idle-locked (old PIN didn't consume it).
+        assert_eq!(state.lock_kind(), LockKind::IdleLocked);
+        let new_resume = unlock_quick_inner(&mut state, "5678");
+        assert!(new_resume.is_ok(), "new PIN must succeed after re-mint + idle lock");
+        assert_eq!(state.lock_kind(), LockKind::Unlocked);
+    }
+
+    // ---------------------------------------------------------------
+    // G.3 — clear_quick_wrap_inner tests
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn clear_quick_wrap_wrong_master_leaves_quick_wrap_unchanged() {
+        let (mut state, initial_wrap, initial_salt) = setup_unlocked_with_quick_pin("1234");
+
+        let result = clear_quick_wrap_inner(&mut state, "wrong master password xxxx");
+
+        assert!(result.is_err(), "wrong master must be rejected");
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::RateLimited { delay_ms } if *delay_ms >= 250),
+            "wrong master must yield RateLimited with delay, got {err:?}"
+        );
+        assert_eq!(state.failure.consecutive_failures, 1);
+
+        let current_wrap = state.session.as_ref().unwrap().quick_wrap.as_ref().map(|w| w.to_vec());
+        assert_eq!(current_wrap, Some(initial_wrap), "quick_wrap must not change after wrong master");
+        assert_eq!(
+            state.session.as_ref().unwrap().quick_salt,
+            initial_salt,
+            "quick_salt must not change after wrong master"
+        );
+    }
+
+    #[test]
+    fn clear_quick_wrap_valid_master_zeroizes_and_unlock_quick_rejects() {
+        let (mut state, _initial_wrap, _initial_salt) = setup_unlocked_with_quick_pin("1234");
+
+        let result = clear_quick_wrap_inner(&mut state, "correct horse battery staple");
+        assert!(result.is_ok(), "valid clear must succeed");
+
+        // quick_wrap must be None, quick_salt zeroized.
+        assert!(
+            state.session.as_ref().unwrap().quick_wrap.is_none(),
+            "quick_wrap must be None after clear"
+        );
+        assert_eq!(
+            state.session.as_ref().unwrap().quick_salt,
+            [0u8; 32],
+            "quick_salt must be zeroized after clear"
+        );
+
+        // Idle-lock after clear: quick_wrap is None, so lock_session(Idle) maps
+        // None → None → lock_kind() = FullyLocked (not IdleLocked).
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Idle).unwrap();
+        assert_eq!(
+            state.lock_kind(),
+            LockKind::FullyLocked,
+            "clear + idle lock must behave as FULL lock (no quick_wrap to retain)"
+        );
+
+        // unlock_quick must be rejected (no quick_wrap anywhere).
+        let resume = unlock_quick_inner(&mut state, "1234");
+        assert!(
+            resume.as_ref().is_err(),
+            "unlock_quick must be rejected after clear + idle"
+        );
+        assert!(
+            matches!(resume.unwrap_err(), VaultError::Locked),
+            "clear + idle lock must yield Locked (no quick_wrap)"
+        );
+    }
+
+    #[test]
+    fn clear_quick_wrap_requires_unlocked_session_idle_locked_rejected() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params_and_quick_pin(
+            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
+        ).unwrap();
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Idle).unwrap();
+
+        let result = clear_quick_wrap_inner(&mut state, "correct horse battery staple");
+        assert!(
+            result.is_err(),
+            "clear on idle-locked must be rejected"
+        );
+        assert!(
+            matches!(&result.unwrap_err(), VaultError::Locked),
+            "idle-locked clear must yield Locked"
+        );
+        // Idle_locked state must survive.
+        assert!(state.idle_locked.as_ref().is_some());
+    }
+
+    #[test]
+    fn clear_quick_wrap_requires_unlocked_session_fully_locked_rejected() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params_and_quick_pin(
+            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
+        ).unwrap();
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
+
+        let result = clear_quick_wrap_inner(&mut state, "correct horse battery staple");
+        assert!(
+            result.is_err(),
+            "clear on fully-locked must be rejected"
+        );
+        assert!(
+            matches!(&result.unwrap_err(), VaultError::Locked),
+            "fully-locked clear must yield Locked"
+        );
+    }
+}
