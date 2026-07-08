@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
 import { FieldRow } from "../components/FieldRow";
+import { ScrollToTopButton } from "../components/ScrollToTopButton";
 import { GeneratorPanel } from "../containers/GeneratorPanel";
 import { NeonButton } from "../components/NeonButton";
 import { NoteViewer } from "../components/NoteViewer";
@@ -393,6 +394,9 @@ export function Editor() {
           onCancel={() => setConfirmingDelete(false)}
         />
       )}
+
+      {/* AD-08: ScrollToTopButton — note only */}
+      {category === "note" && <ScrollToTopButton />}
     </main>
   );
 }
