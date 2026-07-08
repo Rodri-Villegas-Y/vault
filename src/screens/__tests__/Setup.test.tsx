@@ -97,4 +97,39 @@ describe("Setup screen", () => {
     expect(screen.queryByText(/frase de recuperación/i)).not.toBeInTheDocument();
     expect(screen.queryByTestId("mnemonic-words")).not.toBeInTheDocument();
   });
+
+  it("Setup wizard renders no quick-PIN field", async () => {
+    render(<Setup />);
+
+    // No PIN-related inputs should exist in Setup
+    expect(
+      screen.queryByLabelText("PIN rápido"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Contraseña maestra"),
+    ).toBeInTheDocument();
+
+    // It should only have master password + confirm — no quick-pin elements
+    expect(
+      screen.queryByPlaceholderText("4 a 6 dígitos"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByPlaceholderText("Repetir PIN"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Establecer PIN"),
+    ).not.toBeInTheDocument();
+
+    // Submit valid passwords and confirm setupVault is called without quickPin
+    vi.mocked(setupVault).mockResolvedValueOnce({
+      db_path: "/tmp/active.db",
+    });
+    fillPasswordStep("super-valid-pw-12", "super-valid-pw-12");
+    await waitFor(() => {
+      expect(setupVault).toHaveBeenCalledWith("super-valid-pw-12");
+    });
+    // Verify setupVault received exactly one argument (no quickPin)
+    expect(setupVault.mock.calls[0][0]).toBe("super-valid-pw-12");
+    expect(setupVault.mock.calls[0][1]).toBeUndefined();
+  });
 });

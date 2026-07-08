@@ -11,6 +11,7 @@ import {
   setSessionConfig,
   switchToBackup,
 } from "../lib/tauri";
+import { parseRateLimitDelay } from "../lib/tauri";
 import { strings } from "../strings";
 import { useSessionStore } from "../store/session";
 import { useViewStore } from "../store/view";
@@ -33,6 +34,72 @@ export function Settings() {
   const [shortcutByNoteId, setShortcutByNoteId] = useState<Record<string, string>>({});
   const [shortcutInputs, setShortcutInputs] = useState<Record<string, string>>({});
   const [shortcutsLoading, setShortcutsLoading] = useState(true);
+
+  // Quick-PIN local state
+  const [quickPinMaster, setQuickPinMaster] = useState("");
+  const [quickPinNew, setQuickPinNew] = useState("");
+  const [quickPinConfirm, setQuickPinConfirm] = useState("");
+  const [quickPinError, setQuickPinError] = useState<string | null>(null);
+  const [quickPinSetOk, setQuickPinSetOk] = useState(false);
+
+  async function handleSetQuickPin() {
+    setQuickPinError(null);
+    setQuickPinSetOk(false);
+
+    // Local validation: PIN shape + confirm match
+    if (!/^\d{4,6}$/.test(quickPinNew)) {
+      setQuickPinError("El PIN debe tener entre 4 y 6 dígitos.");
+      return;
+    }
+    if (quickPinNew !== quickPinConfirm) {
+      setQuickPinError(strings.settings.quickPinMismatch);
+      return;
+    }
+
+    const ok = await useSessionStore.getState().setQuickPin(quickPinNew, quickPinMaster);
+    if (ok) {
+      setQuickPinSetOk(true);
+      setQuickPinMaster("");
+      setQuickPinNew("");
+      setQuickPinConfirm("");
+    } else {
+      const storeError = useSessionStore.getState().error;
+      if (storeError) {
+        const delay = parseRateLimitDelay(storeError);
+        if (delay !== null) {
+          setQuickPinError(strings.unlock.rateLimited(delay));
+        } else {
+          setQuickPinError(strings.settings.quickPinError);
+        }
+      } else {
+        setQuickPinError(strings.settings.quickPinError);
+      }
+    }
+  }
+
+  async function handleClearQuickPin() {
+    setQuickPinError(null);
+    setQuickPinSetOk(false);
+    const ok = await useSessionStore.getState().clearQuickPin(quickPinMaster);
+    if (ok) {
+      setQuickPinSetOk(true);
+      setQuickPinMaster("");
+      setQuickPinNew("");
+      setQuickPinConfirm("");
+    } else {
+      const errError = useSessionStore.getState().error;
+      if (errError) {
+        const delay = parseRateLimitDelay(errError);
+        if (delay !== null) {
+          setQuickPinError(strings.unlock.rateLimited(delay));
+        } else {
+          setQuickPinError(strings.settings.quickPinError);
+        }
+      } else {
+        setQuickPinError(strings.settings.quickPinError);
+      }
+    }
+  }
 
   // Local mirrors of persisted session config so the controls feel instant.
   const [timeoutSecs, setTimeoutSecs] = useState(config.timeout_secs);
@@ -238,6 +305,59 @@ export function Settings() {
             <p className="text-xs text-cyber-neon/50">
               {strings.settings.disableLockHint}
             </p>
+          </div>
+
+          <div className="flex flex-col gap-4 border border-cyber-neon/20 bg-cyber-panel/60 p-4">
+            <h2 className="text-sm uppercase tracking-widest text-cyber-neon">
+              {strings.settings.quickPinTitle}
+            </h2>
+            <input
+              id="quick-pin-master"
+              type="password"
+              value={quickPinMaster}
+              onChange={(e) => setQuickPinMaster(e.target.value)}
+              placeholder={strings.settings.quickPinMasterPlaceholder}
+              aria-label={strings.settings.quickPinMasterLabel}
+              className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
+            />
+            <input
+              id="quick-pin-new"
+              type="password"
+              inputMode="numeric"
+              value={quickPinNew}
+              onChange={(e) => setQuickPinNew(e.target.value)}
+              placeholder={strings.settings.quickPinPlaceholder}
+              aria-label={strings.settings.quickPinNewLabel}
+              className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
+            />
+            <input
+              id="quick-pin-confirm"
+              type="password"
+              inputMode="numeric"
+              value={quickPinConfirm}
+              onChange={(e) => setQuickPinConfirm(e.target.value)}
+              placeholder={strings.settings.quickPinConfirmPlaceholder}
+              aria-label={strings.settings.quickPinConfirmLabel}
+              className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
+            />
+            <div className="flex gap-2">
+              <NeonButton variant="primary" onClick={handleSetQuickPin}>
+                {strings.settings.quickPinSet}
+              </NeonButton>
+              <NeonButton variant="ghost" onClick={handleClearQuickPin}>
+                {strings.settings.quickPinClear}
+              </NeonButton>
+            </div>
+            {quickPinSetOk && (
+              <p role="status" className="text-sm text-cyber-neon">
+                {strings.settings.quickPinSetOk}
+              </p>
+            )}
+            {quickPinError && (
+              <p role="alert" className="text-glow-magenta text-sm">
+                {quickPinError}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-col gap-4 border border-cyber-neon/20 bg-cyber-panel/60 p-4">

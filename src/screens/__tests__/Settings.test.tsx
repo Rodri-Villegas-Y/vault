@@ -2,15 +2,21 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-vi.mock("../../lib/tauri", () => ({
-  listBackups: vi.fn(),
-  listItems: vi.fn(),
-  listNoteShortcuts: vi.fn(),
-  switchToBackup: vi.fn(),
-  setSessionConfig: vi.fn(),
-  setNoteShortcut: vi.fn(),
-  clearNoteShortcut: vi.fn(),
-}));
+vi.mock("../../lib/tauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/tauri")>();
+  return {
+    listBackups: vi.fn(),
+    listItems: vi.fn(),
+    listNoteShortcuts: vi.fn(),
+    switchToBackup: vi.fn(),
+    setSessionConfig: vi.fn(),
+    setNoteShortcut: vi.fn(),
+    clearNoteShortcut: vi.fn(),
+    setQuickPin: vi.fn(),
+    clearQuickPin: vi.fn(),
+    parseRateLimitDelay: actual!.parseRateLimitDelay,
+  };
+});
 
 vi.mock("../../store/view", () => ({
   useViewStore: vi.fn((selector: (s: unknown) => unknown) =>
@@ -24,10 +30,12 @@ vi.mock("../../store/view", () => ({
 
 import {
   clearNoteShortcut,
+  clearQuickPin,
   listBackups,
   listItems,
   listNoteShortcuts,
   setNoteShortcut,
+  setQuickPin,
   setSessionConfig,
   switchToBackup,
 } from "../../lib/tauri";
@@ -197,6 +205,152 @@ describe("Settings screen", () => {
       "Ese atajo ya está en uso. Elegí otro.",
     );
     expect(screen.getByText("Ctrl+Alt+1")).toBeInTheDocument();
+  });
+
+  it("renders PIN rápido section with master + new + confirm inputs", async () => {
+    vi.mocked(listBackups).mockResolvedValue([]);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(screen.getByText("PIN rápido")).toBeInTheDocument(),
+    );
+
+    expect(
+      screen.getByLabelText("Contraseña maestra"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Nuevo PIN"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Confirmar PIN"),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("button", { name: "Establecer PIN" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Limpiar PIN" }),
+    ).toBeInTheDocument();
+  });
+
+  it("set_quick_pin mismatched confirm PIN sets local error without calling invoke", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(screen.getByText("PIN rápido")).toBeInTheDocument(),
+    );
+
+    const masterInput = screen.getByLabelText("Contraseña maestra");
+    const newInput = screen.getByLabelText("Nuevo PIN");
+    const confirmInput = screen.getByLabelText("Confirmar PIN");
+
+    await user.type(masterInput, "master-pw-12");
+    await user.type(newInput, "1234");
+    await user.type(confirmInput, "5678");
+
+    await user.click(screen.getByRole("button", { name: "Establecer PIN" }));
+
+    expect(setQuickPin).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Los PINs no coinciden.");
+  });
+
+  it("set_quick_pin with valid input calls setQuickPin", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(setQuickPin).mockResolvedValue(undefined);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(screen.getByText("PIN rápido")).toBeInTheDocument(),
+    );
+
+    const masterInput = screen.getByLabelText("Contraseña maestra");
+    const newInput = screen.getByLabelText("Nuevo PIN");
+    const confirmInput = screen.getByLabelText("Confirmar PIN");
+
+    await user.type(masterInput, "master-pw-12");
+    await user.type(newInput, "1234");
+    await user.type(confirmInput, "1234");
+
+    await user.click(screen.getByRole("button", { name: "Establecer PIN" }));
+
+    expect(setQuickPin).toHaveBeenCalledWith("1234", "master-pw-12");
+  });
+
+  it("clear (Limpiar) calls clearQuickPin", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(clearQuickPin).mockResolvedValue(undefined);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(screen.getByText("PIN rápido")).toBeInTheDocument(),
+    );
+
+    const masterInput = screen.getByLabelText("Contraseña maestra");
+    await user.type(masterInput, "master-pw-12");
+
+    await user.click(screen.getByRole("button", { name: "Limpiar PIN" }));
+
+    expect(clearQuickPin).toHaveBeenCalledWith("master-pw-12");
+  });
+
+  it("RateLimited error surfaces via parseRateLimitDelay and shows Spanish string", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(setQuickPin).mockRejectedValue(
+      "unlock failed; rate-limited, retry after 800 ms",
+    );
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(screen.getByText("PIN rápido")).toBeInTheDocument(),
+    );
+
+    const masterInput = screen.getByLabelText("Contraseña maestra");
+    const newInput = screen.getByLabelText("Nuevo PIN");
+    const confirmInput = screen.getByLabelText("Confirmar PIN");
+
+    await user.type(masterInput, "master-pw-12");
+    await user.type(newInput, "1234");
+    await user.type(confirmInput, "1234");
+
+    await user.click(screen.getByRole("button", { name: "Establecer PIN" }));
+
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert.textContent).toContain("0.8");
+    });
+  });
+
+  it("on success inputs clear + setOk shown", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(setQuickPin).mockResolvedValue(undefined);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(screen.getByText("PIN rápido")).toBeInTheDocument(),
+    );
+
+    const masterInput = screen.getByLabelText("Contraseña maestra") as HTMLInputElement;
+    const newInput = screen.getByLabelText("Nuevo PIN") as HTMLInputElement;
+    const confirmInput = screen.getByLabelText("Confirmar PIN") as HTMLInputElement;
+
+    await user.type(masterInput, "master-pw-12");
+    await user.type(newInput, "1234");
+    await user.type(confirmInput, "1234");
+
+    await user.click(screen.getByRole("button", { name: "Establecer PIN" }));
+
+    await waitFor(() =>
+      expect(screen.getByText("PIN rápido configurado.")).toBeInTheDocument(),
+    );
+    expect(masterInput.value).toBe("");
+    expect(newInput.value).toBe("");
+    expect(confirmInput.value).toBe("");
   });
 
   it("calls switch_to_backup after confirmation and routes to Unlock", async () => {
