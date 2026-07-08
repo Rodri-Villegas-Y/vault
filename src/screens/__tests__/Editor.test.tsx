@@ -92,6 +92,65 @@ describe("Editor screen", () => {
     vi.clearAllMocks();
   });
 
+  // --- H+J.2 — REDCardView: existing card opens in VIEW mode with brand icon ---
+  it("opens an existing card in VIEW mode (brand icon shown, CVV masked)", async () => {
+    resetStores({ id: "card-1" });
+    vi.mocked(getItem).mockResolvedValue(CARD_DETAIL);
+    render(<Editor />);
+
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+
+    // Brand icon renders (img)
+    // The brand alt is generic "Card brand" in readField; src is from cardBrandIcon()
+    const brandImg = document.querySelector('img[alt="Card brand"]');
+    expect(brandImg).toBeInTheDocument();
+    expect(brandImg).toHaveAttribute("src", "brand-visa.svg");
+
+    // Number field with show/hide (sensitive) — should have at least one
+    expect(screen.getAllByLabelText("Mostrar").length).toBeGreaterThanOrEqual(1);
+
+    // Editar visible, Guardar not
+    expect(screen.queryByText("Guardar")).not.toBeInTheDocument();
+  });
+
+  // --- H+J.3 — REDFooterSwap: Editar toggles into EDIT mode, Generar appears, h1 reverts ---
+  it("Editar toggles into EDIT mode (Guardar visible, Generar appears on login pwd, h1 shows title in VIEW)", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    const user = userEvent.setup();
+    render(<Editor />);
+
+    // Opens in VIEW — h1 shows values.title
+    await waitFor(() => expect(screen.getByText("GitHub")).toBeInTheDocument());
+    expect(screen.getByText("Editar")).toBeInTheDocument();
+    expect(screen.queryByText("Generar")).not.toBeInTheDocument();
+    expect(screen.queryByText("Guardar")).not.toBeInTheDocument();
+
+    // Click Editar
+    await user.click(screen.getByText("Editar"));
+
+    // h1 reverts to "Editar elemento"
+    await waitFor(() => expect(screen.getByText("Editar elemento")).toBeInTheDocument());
+    // Guardar visible
+    expect(screen.getByText("Guardar")).toBeInTheDocument();
+    // Generar appears (EDIT mode, login password)
+    expect(screen.getByText("Generar")).toBeInTheDocument();
+    // Editar gone
+    expect(screen.queryByText("Editar")).not.toBeInTheDocument();
+  });
+
+  it("existing note shows NoteViewer in VIEW mode with Editar", async () => {
+    resetStores({ id: "note-1" });
+    vi.mocked(getItem).mockResolvedValue(NOTE_DETAIL);
+    render(<Editor />);
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("Note read-only view")).toBeInTheDocument(),
+    );
+    expect(screen.getByText("Editar")).toBeInTheDocument();
+    expect(screen.queryByText("Guardar")).not.toBeInTheDocument();
+  });
+
   // --- H+J.1 — REDKeystone: existing login opens in VIEW mode ---
   it("opens an existing login in VIEW mode (Editar visible, password masked, show/hide + copy)", async () => {
     resetStores({ id: "abc" });
