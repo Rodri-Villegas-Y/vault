@@ -224,11 +224,15 @@ export function Editor() {
   const defs = FIELDS[category];
   const showReadMode = !isNew && readMode;
 
+  // AD-05: note fullscreen layout
+  const panelWidth =
+    category === "note" ? "md:max-w-6xl md:px-8" : "md:max-w-2xl";
+
   return (
     <main className="scanlines relative flex min-h-screen flex-col bg-cyber-bg px-6 py-8 font-mono">
       <div
         data-testid="editor-panel"
-        className="panel relative z-10 mx-auto flex w-full max-w-full flex-col gap-5 p-6 md:max-w-2xl"
+        className={`panel relative z-10 mx-auto flex w-full max-w-full flex-col gap-5 p-6 ${panelWidth}`}
       >
         <h1 className="text-glow-cyan text-2xl font-bold tracking-widest">
           {isNew ? strings.editor.titleNew : showReadMode ? values.title : strings.editor.titleEdit}
