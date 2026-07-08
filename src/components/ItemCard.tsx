@@ -124,11 +124,11 @@ function RowCopyActions({
 }) {
   const controls =
     item.category === "card"
-      ? [{ field: "number" as const, aria: `Copiar número de ${item.title}` }]
+      ? [{ field: "number" as const, aria: `Copiar número de ${item.title}`, title: undefined }]
       : item.category === "login"
         ? [
-            { field: "password" as const, aria: `Copiar contraseña de ${item.title}` },
-            { field: "url" as const, aria: `Copiar URL de ${item.title}` },
+            { field: "password" as const, aria: `Copiar contraseña de ${item.title}`, title: strings.copy.password },
+            { field: "url" as const, aria: `Copiar URL de ${item.title}`, title: strings.copy.url },
           ]
         : [];
 
@@ -144,6 +144,7 @@ function RowCopyActions({
         <CopyButton
           key={control.field}
           ariaLabel={control.aria}
+          title={control.title}
           onCopy={() => onCopyField(item, control.field)}
         />
       ))}

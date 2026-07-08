@@ -85,6 +85,57 @@ describe("ItemCard", () => {
     );
   });
 
+  // --- I.4 — REDRowCopy: login copy icons have title/aria-label tooltips ---
+
+  it("login password-copy icon has title='contraseña' and Spanish aria-label", () => {
+    render(
+      <ItemCard
+        item={item}
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onCopyField={vi.fn()}
+      />,
+    );
+    const passwordBtn = screen.getByLabelText("Copiar contraseña de GitHub");
+    expect(passwordBtn).toHaveAttribute("title", "contraseña");
+  });
+
+  it("login url-copy icon has title='url' and Spanish aria-label", () => {
+    render(
+      <ItemCard
+        item={item}
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onCopyField={vi.fn()}
+      />,
+    );
+    const urlBtn = screen.getByLabelText("Copiar URL de GitHub");
+    expect(urlBtn).toHaveAttribute("title", "url");
+  });
+
+  it("card copy icon has aria-label and NO title (single field, no disambiguation)", () => {
+    const cardItem: ItemSummary = {
+      ...item,
+      category: "card",
+      title: "Personal Visa",
+    };
+    render(
+      <ItemCard
+        item={cardItem}
+        cardNumberForBrand="4111111111111111"
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onCopyField={vi.fn()}
+      />,
+    );
+    const copyBtn = screen.getByLabelText("Copiar número de Personal Visa");
+    // Card copy should NOT have a title attribute (no disambiguation needed)
+    expect(copyBtn).not.toHaveAttribute("title");
+  });
+
   it("login row copies password and url; card row offers grouped + raw copy", async () => {
     const user = userEvent.setup();
     const onCopyField = vi.fn().mockResolvedValue(undefined);

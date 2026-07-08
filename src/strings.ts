@@ -135,6 +135,8 @@ export const strings = {
     copied: "Copiado",
     error: "Error",
     aria: "Copiar al portapapeles",
+    password: "contraseña",
+    url: "url",
   },
 
   export: {
