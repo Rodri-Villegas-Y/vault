@@ -30,18 +30,47 @@ describe("CopyButton", () => {
     clipboardClearedCb = null;
   });
 
-  it("shows Copiado after a successful copy and resets on clipboard-cleared", async () => {
+  // --- I.3 — REDCopyButton ---
+
+  it("passes title attribute through to the underlying button (AD-09)", () => {
+    render(
+      <CopyButton
+        onCopy={vi.fn()}
+        ariaLabel="Copiar contraseña"
+        title="contraseña"
+      />,
+    );
+    // IconButton renders the aria-label on the button
+    const btn = screen.getByLabelText("Copiar contraseña");
+    expect(btn).toHaveAttribute("title", "contraseña");
+  });
+
+  it("renders a lucide-react icon inside the button", () => {
+    render(<CopyButton onCopy={vi.fn()} />);
+    // IconButton renders an <svg> icon from lucide-react
+    const btn = screen.getByLabelText("Copiar al portapapeles");
+    const svg = btn.querySelector("svg");
+    expect(svg).toBeInTheDocument();
+    // lucide-react icons carry a stroke-width attribute
+    expect(svg).toHaveAttribute("stroke", "currentColor");
+  });
+
+  // --- Existing behaviour (adapted for icon-mode) ---
+
+  it("shows Copiado status via aria-label after a successful copy and resets on clipboard-cleared", async () => {
     const onCopy = vi.fn().mockResolvedValue(undefined);
     const user = userEvent.setup();
     render(<CopyButton onCopy={onCopy} />);
 
+    // Default label is "Copiar al portapapeles" (from strings.copy.aria)
     await waitFor(() =>
-      expect(screen.getByText("Copiar")).toBeInTheDocument(),
+      expect(screen.getByLabelText("Copiar al portapapeles")).toBeInTheDocument(),
     );
-    await user.click(screen.getByText("Copiar"));
+    await user.click(screen.getByLabelText("Copiar al portapapeles"));
 
+    // After copy, the aria-label becomes "Copiado"
     await waitFor(() =>
-      expect(screen.getByText("Copiado")).toBeInTheDocument(),
+      expect(screen.getByLabelText("Copiado")).toBeInTheDocument(),
     );
     expect(onCopy).toHaveBeenCalledTimes(1);
 
@@ -49,22 +78,22 @@ describe("CopyButton", () => {
     expect(clipboardClearedCb).not.toBeNull();
     act(() => clipboardClearedCb!());
     await waitFor(() =>
-      expect(screen.getByText("Copiar")).toBeInTheDocument(),
+      expect(screen.getByLabelText("Copiar al portapapeles")).toBeInTheDocument(),
     );
   });
 
-  it("shows Error when the copy action rejects", async () => {
+  it("shows Error via aria-label when the copy action rejects", async () => {
     const onCopy = vi.fn().mockRejectedValue(new Error("clipboard busy"));
     const user = userEvent.setup();
     render(<CopyButton onCopy={onCopy} />);
 
     await waitFor(() =>
-      expect(screen.getByText("Copiar")).toBeInTheDocument(),
+      expect(screen.getByLabelText("Copiar al portapapeles")).toBeInTheDocument(),
     );
-    await user.click(screen.getByText("Copiar"));
+    await user.click(screen.getByLabelText("Copiar al portapapeles"));
 
     await waitFor(() =>
-      expect(screen.getByText("Error")).toBeInTheDocument(),
+      expect(screen.getByLabelText("Error")).toBeInTheDocument(),
     );
   });
 

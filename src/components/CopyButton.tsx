@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState } from "react";
+import { Copy } from "lucide-react";
 
 import { onVaultClipboardCleared } from "../lib/tauri";
 import { strings } from "../strings";
 import { useSessionStore } from "../store/session";
+import { IconButton } from "./IconButton";
 
 // CopyButton — reusable copy control with auto-clear feedback.
 //
-// Use cases:
-//   - Item field copy (Editor → FieldRow): pass an async `onCopy` that calls
-//     `copy_field`. The backend emits `vault://clipboard-cleared` when the
-//     guarded auto-clear fires, and this component resets to "Copiar".
-//   - Generator copy: pass an `onCopy` that writes to the browser clipboard.
-//     No backend event fires, so a local fallback timer resets the state.
+// Renders as an <IconButton> with a lucide-react Copy icon. Three states
+// (idle/copied/error) are communicated via the aria-label, not visible text.
+// The border colour (tone) shifts on state change for visual feedback.
 //
-// The button surfaces three states: idle ("Copiar"), success ("Copiado"),
-// and error ("Error"). Errors are transient and reset on the next click.
+// Accepts an optional `title` for native tooltip (AD-09 — used for login
+// copy icon disambiguation).
+//
+// Behaviour (copy onClick, auto-clear, "Copiado" feedback) is IDENTICAL
+// to the pre-icon version — only the visual representation changed.
 
 type CopyStatus = "idle" | "copied" | "error";
 
@@ -23,9 +25,11 @@ export interface CopyButtonProps {
   onCopy: () => Promise<void> | void;
   /** Optional aria-label; defaults to the copy string. */
   ariaLabel?: string;
+  /** Optional native HTML title for tooltip disambiguation (AD-09). */
+  title?: string;
 }
 
-export function CopyButton({ onCopy, ariaLabel }: CopyButtonProps) {
+export function CopyButton({ onCopy, ariaLabel, title }: CopyButtonProps) {
   const [status, setStatus] = useState<CopyStatus>("idle");
   const clearAfterSecs = useSessionStore((s) => s.config.clipboard_clear_secs);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -84,7 +88,7 @@ export function CopyButton({ onCopy, ariaLabel }: CopyButtonProps) {
       ? strings.copy.copied
       : status === "error"
         ? strings.copy.error
-        : strings.copy.copy;
+        : ariaLabel ?? strings.copy.aria;
 
   const tone =
     status === "copied"
@@ -94,14 +98,15 @@ export function CopyButton({ onCopy, ariaLabel }: CopyButtonProps) {
         : "border-cyber-neon/40 text-cyber-neon hover:shadow-neon";
 
   return (
-    <button
-      type="button"
+    <IconButton
+      icon={<Copy className="h-4 w-4" />}
+      aria-label={label}
+      title={title}
+      variant="ghost"
+      size="sm"
       onClick={() => void handleClick()}
-      className={`shrink-0 border bg-cyber-panel/70 px-3 text-xs uppercase tracking-widest transition-all ${tone}`}
-      aria-label={ariaLabel ?? strings.copy.aria}
-    >
-      {label}
-    </button>
+      className={tone}
+    />
   );
 }
 
