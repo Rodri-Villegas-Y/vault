@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { NeonButton } from "./NeonButton";
 
 // ConfirmDialog — reusable cyberpunk modal for destructive-action confirmation.
@@ -24,6 +25,18 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  // AD-07: Escape closes the dialog
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-cyber-bg/80 px-6 font-mono"

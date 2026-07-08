@@ -150,6 +150,24 @@ export function Editor() {
     document.getElementById("title")?.focus();
   }, [isNew, readMode, category]);
 
+  // AD-06: Escape key handler — gated on !confirmingDelete
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key !== "Escape") return;
+      if (confirmingDelete) return; // ConfirmDialog owns Escape
+      if (!isNew && !readMode) {
+        // Existing item in EDIT → revert to VIEW (no navigate)
+        setValues(savedValues);
+        setReadMode(true);
+        return;
+      }
+      // VIEW mode (any category, existing) OR new unsaved → List
+      navigate("List");
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [readMode, confirmingDelete, isNew, savedValues, navigate]);
+
   function setValue(name: string, value: string) {
     setValues((prev) => ({ ...prev, [name]: value }));
   }

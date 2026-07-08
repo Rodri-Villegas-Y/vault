@@ -188,6 +188,78 @@ describe("Editor screen", () => {
     expect(screen.queryByText("Eliminar")).not.toBeInTheDocument();
   });
 
+  // --- H+J.5 — REDEscape: Escape key behavior ---
+  it("Escape on existing note in EDIT reverts to VIEW", async () => {
+    resetStores({ id: "note-1" });
+    vi.mocked(getItem).mockResolvedValue(NOTE_DETAIL);
+    const user = userEvent.setup();
+    render(<Editor />);
+
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+    await user.click(screen.getByText("Editar"));
+    await waitFor(() => expect(screen.getByLabelText("Contenido")).toBeInTheDocument());
+
+    // Modify content
+    await user.type(screen.getByLabelText("Contenido"), "{selectall}modified");
+
+    // Press Escape → revert to VIEW
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+    // Content should be original (not modified)
+    expect(screen.getByText("// setup")).toBeInTheDocument();
+    expect(screen.getByText("docker compose up -d")).toBeInTheDocument();
+  });
+
+  it("Escape on existing card in VIEW navigates to List", async () => {
+    resetStores({ id: "card-1" });
+    vi.mocked(getItem).mockResolvedValue(CARD_DETAIL);
+    const user = userEvent.setup();
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(useViewStore.getState().current).toBe("List"),
+    );
+  });
+
+  it("Escape on new unsaved item navigates to List", async () => {
+    resetStores({ category: "login" });
+    const user = userEvent.setup();
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Nuevo elemento")).toBeInTheDocument());
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(useViewStore.getState().current).toBe("List"),
+    );
+  });
+
+  it("Escape when ConfirmDialog is open closes dialog only", async () => {
+    resetStores({ id: "note-1" });
+    vi.mocked(getItem).mockResolvedValue(NOTE_DETAIL);
+    const user = userEvent.setup();
+    render(<Editor />);
+
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+    await user.click(screen.getByText("Editar"));
+    await waitFor(() => expect(screen.getByLabelText("Contenido")).toBeInTheDocument());
+
+    // Click Delete to open ConfirmDialog
+    await user.click(screen.getByText("Eliminar"));
+    await waitFor(() =>
+      expect(screen.getByText("¿Eliminar este item? Esta acción no se puede deshacer.")).toBeInTheDocument(),
+    );
+
+    // Press Escape — dialog closes, Editor stays in EDIT
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByText("¿Eliminar este item? Esta acción no se puede deshacer.")).not.toBeInTheDocument(),
+    );
+    // Editor still in EDIT mode, not reverted to VIEW
+    expect(screen.getByText("Guardar")).toBeInTheDocument();
+  });
+
   // --- H+J.1 — REDKeystone: existing login opens in VIEW mode ---
   it("opens an existing login in VIEW mode (Editar visible, password masked, show/hide + copy)", async () => {
     resetStores({ id: "abc" });
