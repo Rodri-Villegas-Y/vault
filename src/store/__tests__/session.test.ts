@@ -9,6 +9,8 @@ vi.mock("../../lib/tauri", () => ({
   lockVault: vi.fn(),
   sessionStatus: vi.fn(),
   setSessionConfig: vi.fn(),
+  setQuickPin: vi.fn(),
+  clearQuickPin: vi.fn(),
   onVaultLocked: vi.fn(() => Promise.resolve(vi.fn())),
   onVaultIdling: vi.fn(() => Promise.resolve(vi.fn())),
   onVaultClipboardCleared: vi.fn(() => Promise.resolve(vi.fn())),
@@ -22,7 +24,7 @@ vi.mock("../../lib/tauri", () => ({
   listBackups: vi.fn(),
 }));
 
-import { lockVault, sessionStatus, setupVault, unlockQuick, unlockVault } from "../../lib/tauri";
+import { clearQuickPin, lockVault, sessionStatus, setQuickPin, setupVault, unlockQuick, unlockVault } from "../../lib/tauri";
 import { useSessionStore } from "../session";
 
 function resetStore() {
@@ -187,6 +189,36 @@ describe("session store", () => {
       useSessionStore.setState({ error: "boom" });
       useSessionStore.getState().clearError();
       expect(useSessionStore.getState().error).toBeNull();
+    });
+  });
+
+  describe("setQuickPin / clearQuickPin", () => {
+    it("setQuickPin dispatches invoke('set_quick_pin', {newPin, masterPassword})", async () => {
+      vi.mocked(setQuickPin).mockResolvedValueOnce(undefined);
+      const ok = await useSessionStore.getState().setQuickPin("5678", "master-pw-12");
+      expect(setQuickPin).toHaveBeenCalledWith("5678", "master-pw-12");
+      expect(ok).toBe(true);
+    });
+
+    it("setQuickPin surfaces error on rejection", async () => {
+      vi.mocked(setQuickPin).mockRejectedValueOnce("wrong master");
+      const ok = await useSessionStore.getState().setQuickPin("5678", "wrong-pw");
+      expect(ok).toBe(false);
+      expect(useSessionStore.getState().error).toContain("wrong master");
+    });
+
+    it("clearQuickPin dispatches invoke('clear_quick_pin', {masterPassword})", async () => {
+      vi.mocked(clearQuickPin).mockResolvedValueOnce(undefined);
+      const ok = await useSessionStore.getState().clearQuickPin("master-pw-12");
+      expect(clearQuickPin).toHaveBeenCalledWith("master-pw-12");
+      expect(ok).toBe(true);
+    });
+
+    it("clearQuickPin surfaces error on rejection", async () => {
+      vi.mocked(clearQuickPin).mockRejectedValueOnce("the vault is locked");
+      const ok = await useSessionStore.getState().clearQuickPin("wrong-pw");
+      expect(ok).toBe(false);
+      expect(useSessionStore.getState().error).toContain("locked");
     });
   });
 });

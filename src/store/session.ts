@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import type { IdlingPayload, LockKind, SessionStatus, SetupResult } from "../types";
-import { lockVault, sessionStatus, setupVault, unlockQuick, unlockVault } from "../lib/tauri";
+import { clearQuickPin, lockVault, sessionStatus, setQuickPin, setupVault, unlockQuick, unlockVault } from "../lib/tauri";
 import type { ShortcutUnlockMode } from "../lib/globalShortcutRouter";
 
 // Session store — the frontend's mirror of the Rust `VaultState` session.
@@ -49,6 +49,10 @@ interface SessionState {
   lock: () => Promise<void>;
   /** Local-only: switch phase to locked (used by the vault://locked event). */
   markLocked: () => void;
+  /** Master-password-gated: set/change the quick-PIN. */
+  setQuickPin: (newPin: string, masterPassword: string) => Promise<boolean>;
+  /** Master-password-gated: clear (disable) the quick-PIN. */
+  clearQuickPin: (masterPassword: string) => Promise<boolean>;
   setShortcutRoute: (mode: ShortcutUnlockMode | null, noteId: string | null) => void;
   clearShortcutRoute: () => void;
   /** Set or clear the idle warning shown by <App />. */
@@ -191,6 +195,37 @@ export const useSessionStore = create<SessionState>((set) => ({
   },
 
   markLocked: () => set({ phase: "locked", lockKind: "FullyLocked", idleWarning: null }),
+
+  setQuickPin: async (newPin, masterPassword) => {
+    set({ loading: true, error: null });
+    try {
+      await setQuickPin(newPin, masterPassword);
+      set({ loading: false });
+      return true;
+    } catch (e) {
+      set({
+        loading: false,
+        error: String(e instanceof Error ? e.message : e),
+      });
+      return false;
+    }
+  },
+
+  clearQuickPin: async (masterPassword) => {
+    set({ loading: true, error: null });
+    try {
+      await clearQuickPin(masterPassword);
+      set({ loading: false });
+      return true;
+    } catch (e) {
+      set({
+        loading: false,
+        error: String(e instanceof Error ? e.message : e),
+      });
+      return false;
+    }
+  },
+
   setShortcutRoute: (shortcutUnlockMode, pendingShortcutNoteId) =>
     set({ shortcutUnlockMode, pendingShortcutNoteId }),
   clearShortcutRoute: () =>

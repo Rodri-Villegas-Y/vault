@@ -76,6 +76,22 @@ export function sessionStatus(): Promise<SessionStatus> {
 }
 
 /**
+ * `set_quick_pin(new_pin, master_password)` → `()`.
+ * Master-password-gated: re-mints `quick_wrap` with a new PIN.
+ */
+export function setQuickPin(newPin: string, masterPassword: string): Promise<void> {
+  return invoke<void>("set_quick_pin", { newPin, masterPassword });
+}
+
+/**
+ * `clear_quick_pin(master_password)` → `()`.
+ * Master-password-gated: zeroizes `quick_wrap` + clears `quick_salt`.
+ */
+export function clearQuickPin(masterPassword: string): Promise<void> {
+  return invoke<void>("clear_quick_pin", { masterPassword });
+}
+
+/**
  * `set_session_config(timeout_secs?, clipboard_clear_secs?, idle_lock_enabled?)` → `()`.
  * Both args are optional; pass `undefined` to leave a field unchanged.
  * Backend validates timeout ≥ 5s and clipboard_clear ∈ [10, 30]s.
