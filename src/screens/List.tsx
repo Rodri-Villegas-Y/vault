@@ -1,5 +1,7 @@
 import { useState } from "react";
+import { LayoutGrid, List as ListIcon, Plus } from "lucide-react";
 
+import { IconButton } from "../components/IconButton";
 import { ItemListContainer } from "../containers/ItemListContainer";
 import { NeonButton } from "../components/NeonButton";
 import { NeonInput } from "../components/NeonInput";
@@ -101,36 +103,43 @@ export function List() {
 
         <div className="flex flex-wrap justify-between gap-2">
           <div className="flex gap-2" aria-label="Modo de vista">
-            <button
-              type="button"
+            <IconButton
+              icon={<ListIcon className="h-4 w-4" />}
+              aria-label={strings.list.iconAriaLabels.viewList}
+              title={strings.list.viewList}
+              variant="ghost"
+              size="sm"
               aria-pressed={viewMode === "list"}
               onClick={() => setViewMode("list")}
               className={
-                "border px-3 py-2 text-xs uppercase tracking-widest transition-all " +
-                (viewMode === "list"
+                viewMode === "list"
                   ? "border-cyber-neon text-cyber-neon shadow-neon"
-                  : "border-cyber-neon/20 text-cyber-neon/50 hover:border-cyber-neon/50")
+                  : "border-cyber-neon/20 text-cyber-neon/50 hover:border-cyber-neon/50"
               }
-            >
-              {strings.list.viewList}
-            </button>
-            <button
-              type="button"
+            />
+            <IconButton
+              icon={<LayoutGrid className="h-4 w-4" />}
+              aria-label={strings.list.iconAriaLabels.viewGrid}
+              title={strings.list.viewGrid}
+              variant="ghost"
+              size="sm"
               aria-pressed={viewMode === "grid"}
               onClick={() => setViewMode("grid")}
               className={
-                "border px-3 py-2 text-xs uppercase tracking-widest transition-all " +
-                (viewMode === "grid"
+                viewMode === "grid"
                   ? "border-cyber-neon text-cyber-neon shadow-neon"
-                  : "border-cyber-neon/20 text-cyber-neon/50 hover:border-cyber-neon/50")
+                  : "border-cyber-neon/20 text-cyber-neon/50 hover:border-cyber-neon/50"
               }
-            >
-              {strings.list.viewGrid}
-            </button>
+            />
           </div>
-          <NeonButton variant="primary" onClick={handleNew}>
-            {strings.list.new}
-          </NeonButton>
+          <IconButton
+            icon={<Plus className="h-4 w-4" />}
+            aria-label={strings.list.iconAriaLabels.newItem}
+            title={strings.list.new}
+            variant="primary"
+            size="sm"
+            onClick={handleNew}
+          />
         </div>
 
         <ItemListContainer

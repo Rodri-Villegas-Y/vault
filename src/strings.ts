@@ -76,6 +76,11 @@ export const strings = {
     error: "No se pudieron cargar los elementos.",
     viewList: "Lista",
     viewGrid: "Cuadrícula",
+    iconAriaLabels: {
+      viewList: "Vista de lista",
+      viewGrid: "Vista de cuadrícula",
+      newItem: "Nuevo elemento",
+    },
   },
 
   editor: {

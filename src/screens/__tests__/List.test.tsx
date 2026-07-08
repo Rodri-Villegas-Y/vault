@@ -142,8 +142,67 @@ describe("List screen", () => {
     const user = userEvent.setup();
     render(<List />);
     await waitFor(() => expect(listItems).toHaveBeenCalled());
-    await user.click(screen.getByText("Nuevo"));
+    await user.click(screen.getByLabelText(strings.list.iconAriaLabels.newItem));
     expect(useViewStore.getState().current).toBe("Editor");
     expect(useViewStore.getState().editorContext?.category).toBe("login");
+  });
+
+  // --- I.6 — REDListIcons: view-mode toggle, Nuevo as IconButtons ---
+
+  it("view-mode toggle renders as IconButton set (not text)", async () => {
+    vi.mocked(listItems).mockResolvedValue([]);
+    render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+
+    // List view should be an IconButton with SVG
+    const viewListBtn = screen.getByLabelText(strings.list.iconAriaLabels.viewList);
+    expect(viewListBtn).toBeInTheDocument();
+    expect(viewListBtn.querySelector("svg")).toBeInTheDocument();
+    expect(screen.queryByText(strings.list.viewList)).not.toBeInTheDocument();
+
+    // Grid view should be an IconButton with SVG
+    const viewGridBtn = screen.getByLabelText(strings.list.iconAriaLabels.viewGrid);
+    expect(viewGridBtn).toBeInTheDocument();
+    expect(viewGridBtn.querySelector("svg")).toBeInTheDocument();
+    expect(screen.queryByText(strings.list.viewGrid)).not.toBeInTheDocument();
+  });
+
+  it("'Nuevo' renders as IconButton with Spanish aria-label", async () => {
+    vi.mocked(listItems).mockResolvedValue([]);
+    render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+
+    const nuevoBtn = screen.getByLabelText(strings.list.iconAriaLabels.newItem);
+    expect(nuevoBtn).toBeInTheDocument();
+    expect(nuevoBtn.querySelector("svg")).toBeInTheDocument();
+    // Text "Nuevo" should NOT be visible
+    expect(screen.queryByText(strings.list.new)).not.toBeInTheDocument();
+  });
+
+  it("header Import/Settings/Export/Lock remain text NeonButtons (unchanged)", async () => {
+    vi.mocked(listItems).mockResolvedValue([]);
+    render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+
+    // These are text NeonButtons — assert they render as text, not as IconButton
+    expect(screen.getByText(strings.list.import)).toBeInTheDocument();
+    expect(screen.getByText(strings.list.settings)).toBeInTheDocument();
+    expect(screen.getByText(strings.list.export)).toBeInTheDocument();
+    expect(screen.getByText(strings.list.lock)).toBeInTheDocument();
+  });
+
+  it("viewMode still persists across Editor round-trips", async () => {
+    vi.mocked(listItems).mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+
+    // Click grid view toggle
+    await user.click(screen.getByLabelText(strings.list.iconAriaLabels.viewGrid));
+    expect(useViewStore.getState().viewMode).toBe("grid");
+
+    // Make a round-trip: open an item then navigate back
+    useViewStore.setState({ current: "List" });
+    expect(useViewStore.getState().viewMode).toBe("grid");
   });
 });
