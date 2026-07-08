@@ -395,19 +395,14 @@ describe("Editor screen", () => {
     expect(screen.getByLabelText("Número")).toBeInTheDocument();
   });
 
-  it("locks the category selector for an existing item", async () => {
+  it("hides the category tabs for an existing item (per 2.3)", async () => {
     resetStores({ id: "abc" });
     vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
     render(<Editor />);
-    // Opens in VIEW mode — title appears as h1
     await waitFor(() =>
       expect(screen.getByText("GitHub")).toBeInTheDocument(),
     );
-    // All three category buttons are disabled for an existing item.
-    const tabs = screen
-    .getAllByRole("button")
-    .filter((b) => ["Login", "Tarjeta", "Nota"].includes(b.textContent ?? ""));
-    expect(tabs.every((t) => (t as HTMLButtonElement).disabled)).toBe(true);
+    expect(screen.queryByTestId("editor-category-tabs")).not.toBeInTheDocument();
   });
 
   it("renders Editar then Guardar then read-only on save", async () => {
