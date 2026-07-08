@@ -188,6 +188,24 @@ describe("Editor screen", () => {
     expect(screen.queryByText("Eliminar")).not.toBeInTheDocument();
   });
 
+  // --- H+J.9 — REDTabsHide: tabs hidden for existing, visible for new ---
+  it("hides editor-category-tabs and Categoría label for existing item", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+    expect(screen.queryByTestId("editor-category-tabs")).not.toBeInTheDocument();
+    expect(screen.queryByText("Categoría")).not.toBeInTheDocument();
+  });
+
+  it("shows editor-category-tabs for new item", async () => {
+    resetStores({ category: "login" });
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Nuevo elemento")).toBeInTheDocument());
+    expect(screen.getByTestId("editor-category-tabs")).toBeInTheDocument();
+    expect(screen.getByText("Categoría")).toBeInTheDocument();
+  });
+
   // --- H+J.5 — REDEscape: Escape key behavior ---
   it("Escape on existing note in EDIT reverts to VIEW", async () => {
     resetStores({ id: "note-1" });

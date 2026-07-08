@@ -64,6 +64,8 @@ export function FieldRow({
     "aria-invalid": (invalid || undefined) as boolean | undefined,
   };
 
+  const copyBelow = multiline && onCopy;
+
   return (
     <div className="flex flex-col gap-1">
       <label
@@ -101,9 +103,15 @@ export function FieldRow({
             {revealed ? "Ocultar" : "Mostrar"}
           </button>
         )}
-        {onCopy && <CopyButton onCopy={onCopy} />}
-        {trailing}
+        {!copyBelow && onCopy && <CopyButton onCopy={onCopy} />}
+        {!copyBelow && trailing}
       </div>
+      {copyBelow && (
+        <div className="flex items-stretch gap-2">
+          <CopyButton onCopy={onCopy} />
+          {trailing}
+        </div>
+      )}
     </div>
   );
 }

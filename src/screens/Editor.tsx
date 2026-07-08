@@ -239,12 +239,13 @@ export function Editor() {
           {isNew ? strings.editor.titleNew : showReadMode ? values.title : strings.editor.titleEdit}
         </h1>
 
-        <div className="flex flex-col gap-1">
-          <span className="text-xs uppercase tracking-widest text-cyber-neon/70">
-            {strings.editor.categoryLabel}
-          </span>
-          <div data-testid="editor-category-tabs" className="flex flex-wrap gap-2">
-            {CATEGORY_ORDER.map((c) => {
+        {isNew && (
+          <div className="flex flex-col gap-1">
+            <span className="text-xs uppercase tracking-widest text-cyber-neon/70">
+              {strings.editor.categoryLabel}
+            </span>
+            <div data-testid="editor-category-tabs" className="flex flex-wrap gap-2">
+              {CATEGORY_ORDER.map((c) => {
               // Category is locked for existing items — changing it would
               // orphan the persisted field set. Selectable only for new items.
               const locked = !isNew;
@@ -268,6 +269,7 @@ export function Editor() {
             })}
           </div>
         </div>
+        )}
 
         {showReadMode && category === "note" ? (
           <div className="flex flex-col gap-4">
