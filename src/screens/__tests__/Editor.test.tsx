@@ -151,6 +151,43 @@ describe("Editor screen", () => {
     expect(screen.queryByText("Guardar")).not.toBeInTheDocument();
   });
 
+  // --- H+J.4 — REDDeleteGate ---
+  it("hides Delete in VIEW mode for login", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+    expect(screen.queryByText("Eliminar")).not.toBeInTheDocument();
+  });
+
+  it("hides Delete in VIEW mode for note", async () => {
+    resetStores({ id: "note-1" });
+    vi.mocked(getItem).mockResolvedValue(NOTE_DETAIL);
+    render(<Editor />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("Note read-only view")).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("Eliminar")).not.toBeInTheDocument();
+  });
+
+  it("shows Delete in EDIT mode for existing item", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    const user = userEvent.setup();
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+    await user.click(screen.getByText("Editar"));
+    await waitFor(() => expect(screen.getByText("Guardar")).toBeInTheDocument());
+    expect(screen.getByText("Eliminar")).toBeInTheDocument();
+  });
+
+  it("hides Delete for new item (isNew)", async () => {
+    resetStores({ category: "login" });
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Nuevo elemento")).toBeInTheDocument());
+    expect(screen.queryByText("Eliminar")).not.toBeInTheDocument();
+  });
+
   // --- H+J.1 — REDKeystone: existing login opens in VIEW mode ---
   it("opens an existing login in VIEW mode (Editar visible, password masked, show/hide + copy)", async () => {
     resetStores({ id: "abc" });
