@@ -129,4 +129,27 @@ describe("ScrollToTopButton", () => {
     const button = screen.getByLabelText("Volver arriba");
     expect(button.className).toContain("z-40");
   });
+
+  // --- I.8 — REDScrollRefactor: ScrollToTopButton renders via IconButton ---
+
+  it("renders via IconButton (not plain button)", () => {
+    Object.defineProperty(window, "scrollY", {
+      configurable: true,
+      writable: true,
+      value: 400,
+    });
+    render(<ScrollToTopButton />);
+    window.dispatchEvent(new Event("scroll"));
+
+    const btn = screen.getByLabelText("Volver arriba");
+    // Should have an SVG icon (IconButton renders lucide-react icon)
+    const svg = btn.querySelector("svg");
+    expect(svg).toBeInTheDocument();
+    // Should have lucide-react icon attributes
+    expect(svg).toHaveAttribute("stroke", "currentColor");
+    // Should have aria-label and title from strings.notes.scrollToTop
+    expect(btn).toHaveAttribute("title", "Volver arriba");
+    // Should NOT be a plain text button (no inner text content)
+    expect(btn.textContent).toBe("");
+  });
 });

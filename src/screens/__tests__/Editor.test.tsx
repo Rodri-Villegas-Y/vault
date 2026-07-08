@@ -443,4 +443,47 @@ describe("Editor screen", () => {
     expect(screen.queryByText("Guardar")).not.toBeInTheDocument();
     expect(useViewStore.getState().current).toBe("Editor");
   });
+
+  // --- I.7 — REDFooterAnchor: Editor footer buttons remain text NeonButtons ---
+
+  it("footer Cancel/Editar remain text NeonButtons in VIEW mode", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+
+    // Cancel button is a text NeonButton (no SVG icon)
+    const cancelBtn = screen.getByText("Cancelar").closest("button");
+    expect(cancelBtn).toBeInTheDocument();
+    expect(cancelBtn!.querySelector("svg")).toBeNull();
+
+    // Editar button is a text NeonButton (no SVG icon)
+    const editBtn = screen.getByText("Editar").closest("button");
+    expect(editBtn).toBeInTheDocument();
+    expect(editBtn!.querySelector("svg")).toBeNull();
+  });
+
+  it("footer Cancel/Guardar/Delete remain text NeonButtons in EDIT mode", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    const user = userEvent.setup();
+    render(<Editor />);
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+
+    // Enter EDIT mode
+    await user.click(screen.getByText("Editar"));
+    await waitFor(() => expect(screen.getByText("Guardar")).toBeInTheDocument());
+
+    // Cancel button is text (no SVG)
+    const cancelBtn = screen.getByText("Cancelar").closest("button");
+    expect(cancelBtn!.querySelector("svg")).toBeNull();
+
+    // Guardar button is text (no SVG)
+    const saveBtn = screen.getByText("Guardar").closest("button");
+    expect(saveBtn!.querySelector("svg")).toBeNull();
+
+    // Eliminar button is text (no SVG)
+    const deleteBtn = screen.getByText("Eliminar").closest("button");
+    expect(deleteBtn!.querySelector("svg")).toBeNull();
+  });
 });

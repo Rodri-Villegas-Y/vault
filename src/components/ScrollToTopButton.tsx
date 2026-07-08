@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { ArrowUp } from "lucide-react";
 
+import { IconButton } from "./IconButton";
 import { strings } from "../strings";
 
 export interface ScrollToTopButtonProps {
@@ -11,6 +13,7 @@ export interface ScrollToTopButtonProps {
  * ScrollToTopButton — note-only fixed-position button that scrolls to top.
  *
  * AD-08: z-40 (below idle banner z-50), bottom-4 right-4.
+ * AD-02: Renders via IconButton with always-Spanish aria-label.
  * Renders only when window.scrollY > threshold (default 200).
  */
 export function ScrollToTopButton({ threshold = 200 }: ScrollToTopButtonProps) {
@@ -28,15 +31,15 @@ export function ScrollToTopButton({ threshold = 200 }: ScrollToTopButtonProps) {
   if (!visible) return null;
 
   return (
-    <button
-      type="button"
+    <IconButton
+      icon={<ArrowUp className="h-4 w-4" />}
       aria-label={strings.notes.scrollToTop}
       title={strings.notes.scrollToTop}
+      variant="ghost"
+      size="md"
       onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
-      className="fixed bottom-4 right-4 z-40 border border-cyber-neon/40 bg-cyber-panel/70 px-3 py-2 text-xs uppercase tracking-widest text-cyber-neon hover:shadow-neon"
-    >
-      ↑
-    </button>
+      className="fixed bottom-4 right-4 z-40"
+    />
   );
 }
 
