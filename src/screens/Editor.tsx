@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { CopyButton } from "../components/CopyButton";
 import { FieldRow } from "../components/FieldRow";
 import { GeneratorPanel } from "../containers/GeneratorPanel";
 import { NeonButton } from "../components/NeonButton";
@@ -14,6 +15,7 @@ import {
   getItem,
   updateItem,
 } from "../lib/tauri";
+import { cardBrandIcon, detectCardBrand } from "../lib/cardBrand";
 import type { Category, ItemDetailDto } from "../types";
 
 // Editor screen — create / edit / delete a vault item (item-management spec).
@@ -102,7 +104,7 @@ export function Editor() {
   const [category, setCategory] = useState<Category>(ctx?.category ?? "login");
   const [values, setValues] = useState<Record<string, string>>({});
   const [savedValues, setSavedValues] = useState<Record<string, string>>({});
-  const [noteReadMode, setNoteReadMode] = useState<boolean>(!isNew);
+  const [readMode, setReadMode] = useState<boolean>(!isNew);
   const [loading, setLoading] = useState<boolean>(!!editingId);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -114,7 +116,7 @@ export function Editor() {
   useEffect(() => {
     if (!editingId) {
       setLoading(false);
-      setNoteReadMode(false);
+      setReadMode(false);
       return;
     }
     let cancelled = false;
@@ -126,7 +128,7 @@ export function Editor() {
         setCategory(detail.category as Category);
         setValues(detail.fields);
         setSavedValues(detail.fields);
-        setNoteReadMode(detail.category === "note");
+        setReadMode(true); // ALL existing items open in VIEW
         setLoading(false);
       })
       .catch(() => {
@@ -140,12 +142,13 @@ export function Editor() {
   }, [editingId]);
 
   const existingNote = !isNew && category === "note";
-  const editingExistingNote = existingNote && !noteReadMode;
+  const editingExistingNote = existingNote && !readMode;
 
   useEffect(() => {
-    if (!editingExistingNote) return;
+    const editingExisting = !isNew && !readMode && category === "note";
+    if (!editingExisting) return;
     document.getElementById("title")?.focus();
-  }, [editingExistingNote]);
+  }, [isNew, readMode, category]);
 
   function setValue(name: string, value: string) {
     setValues((prev) => ({ ...prev, [name]: value }));
@@ -165,9 +168,9 @@ export function Editor() {
       } else {
         await updateItem(editingId!, values);
       }
-      if (editingExistingNote) {
+      if (existingNote) {
         setSavedValues(values);
-        setNoteReadMode(true);
+        setReadMode(true);
         return;
       }
       navigate("List");
@@ -201,7 +204,7 @@ export function Editor() {
   }
 
   const defs = FIELDS[category];
-  const showNoteReadMode = existingNote && noteReadMode;
+  const showReadMode = !isNew && readMode;
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col bg-cyber-bg px-6 py-8 font-mono">
@@ -210,7 +213,7 @@ export function Editor() {
         className="panel relative z-10 mx-auto flex w-full max-w-full flex-col gap-5 p-6 md:max-w-2xl"
       >
         <h1 className="text-glow-cyan text-2xl font-bold tracking-widest">
-          {isNew ? strings.editor.titleNew : strings.editor.titleEdit}
+          {isNew ? strings.editor.titleNew : showReadMode ? values.title : strings.editor.titleEdit}
         </h1>
 
         <div className="flex flex-col gap-1">
@@ -243,7 +246,7 @@ export function Editor() {
           </div>
         </div>
 
-        {showNoteReadMode ? (
+        {showReadMode && category === "note" ? (
           <div className="flex flex-col gap-4">
             <div className="rounded border border-cyber-neon/20 bg-cyber-panel/40 px-4 py-3">
               <span className="text-xs uppercase tracking-widest text-cyber-neon/60">
@@ -256,6 +259,10 @@ export function Editor() {
               onCopyLine={(line) => navigator.clipboard.writeText(line)}
             />
           </div>
+        ) : showReadMode && category === "login" ? (
+          <ReadFieldList category="login" values={values} editingId={editingId} />
+        ) : showReadMode && category === "card" ? (
+          <ReadFieldList category="card" values={values} editingId={editingId} />
         ) : (
           defs.map((def) => (
             <div key={def.name}>
@@ -312,9 +319,9 @@ export function Editor() {
           <NeonButton
             variant="ghost"
             onClick={() => {
-              if (editingExistingNote) {
+              if (!isNew && !readMode) {
                 setValues(savedValues);
-                setNoteReadMode(true);
+                setReadMode(true);
                 return;
               }
               navigate("List");
@@ -324,7 +331,7 @@ export function Editor() {
             {strings.editor.cancel}
           </NeonButton>
           <div className="flex gap-3">
-            {!isNew && (
+            {!isNew && !readMode && (
               <NeonButton
                 variant="danger"
                 onClick={() => setConfirmingDelete(true)}
@@ -333,10 +340,10 @@ export function Editor() {
                 {strings.editor.delete}
               </NeonButton>
             )}
-            {showNoteReadMode ? (
+            {showReadMode ? (
               <NeonButton
                 variant="primary"
-                onClick={() => setNoteReadMode(false)}
+                onClick={() => setReadMode(false)}
                 disabled={saving}
               >
                 {strings.editor.edit}
@@ -365,6 +372,117 @@ export function Editor() {
         />
       )}
     </main>
+  );
+}
+
+// ----------------------------------------------------------------
+// ReadFieldList — VIEW-mode read-only renderer for Login and Card.
+// ----------------------------------------------------------------
+
+const READ_FIELDS: Record<
+  Category,
+  Array<{ name: string; label: string; sensitive?: boolean; brand?: boolean }>
+> = {
+  login: [
+    { name: "url", label: strings.editor.fields.url },
+    { name: "username", label: strings.editor.fields.username },
+    { name: "password", label: strings.editor.fields.password, sensitive: true },
+    { name: "notes", label: strings.editor.fields.notes },
+  ],
+  card: [
+    { name: "number", label: strings.editor.fields.number, sensitive: true, brand: true },
+    { name: "cardholder", label: strings.editor.fields.cardholder },
+    { name: "expiry", label: strings.editor.fields.expiry },
+    { name: "cvv", label: strings.editor.fields.cvv, sensitive: true },
+    { name: "notes", label: strings.editor.fields.notes },
+  ],
+  note: [],
+};
+
+function ReadFieldList({
+  category,
+  values,
+  editingId,
+}: {
+  category: "login" | "card";
+  values: Record<string, string>;
+  editingId?: string;
+}) {
+  const defs = READ_FIELDS[category];
+  return (
+    <div className="flex flex-col gap-4">
+      {defs.map((def) => (
+        <ReadField
+          key={def.name}
+          label={def.label}
+          value={values[def.name] ?? ""}
+          sensitive={def.sensitive}
+          brand={def.brand}
+          fieldName={def.name}
+          editingId={editingId}
+        />
+      ))}
+    </div>
+  );
+}
+
+function ReadField({
+  label,
+  value,
+  sensitive = false,
+  brand = false,
+  fieldName,
+  editingId,
+}: {
+  label: string;
+  value: string;
+  sensitive?: boolean;
+  brand?: boolean;
+  fieldName: string;
+  editingId?: string;
+}) {
+  const [revealed, setRevealed] = useState(false);
+  const displayValue = sensitive && !revealed ? "••••••••" : value;
+
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="text-xs uppercase tracking-widest text-cyber-neon/70">
+        {label}
+      </span>
+      <div className="flex items-stretch gap-2">
+        {brand ? (
+          <span className="flex shrink-0 items-center gap-2 rounded border border-cyber-neon/20 bg-cyber-panel/60 px-3 py-2 text-sm text-cyber-neon/90">
+            <img
+              src={cardBrandIcon(detectCardBrand(value))}
+              alt="Card brand"
+              className="h-6 w-10 shrink-0 rounded-sm border border-cyber-neon/20 object-contain"
+            />
+            <span>{displayValue}</span>
+          </span>
+        ) : (
+          <span className="flex min-h-10 flex-1 items-center border border-cyber-neon/30 bg-cyber-panel/60 px-4 py-2 font-mono text-sm text-cyber-neon/90">
+            {displayValue}
+          </span>
+        )}
+        {sensitive && (
+          <button
+            type="button"
+            onClick={() => setRevealed((r) => !r)}
+            className="shrink-0 border border-cyber-purple/40 bg-cyber-panel/70 px-3 text-xs uppercase tracking-widest text-cyber-purple hover:shadow-purple"
+            aria-label={revealed ? "Ocultar" : "Mostrar"}
+            aria-pressed={revealed}
+          >
+            {revealed ? "Ocultar" : "Mostrar"}
+          </button>
+        )}
+        {editingId && (
+          <CopyButton
+            onCopy={() => copyField(editingId, fieldName)}
+            ariaLabel={strings.copy.aria}
+          />
+        )}
+      </div>
+    </div>
   );
 }
 

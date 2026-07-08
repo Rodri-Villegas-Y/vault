@@ -2,6 +2,11 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+vi.mock("../../lib/cardBrand", () => ({
+  detectCardBrand: vi.fn(() => "visa"),
+  cardBrandIcon: vi.fn(() => "brand-visa.svg"),
+}));
+
 vi.mock("../../lib/tauri", () => ({
   setupVault: vi.fn(),
   unlockVault: vi.fn(),
@@ -54,6 +59,22 @@ const LOGIN_DETAIL = {
   },
 };
 
+const CARD_DETAIL = {
+  id: "card-1",
+  category: "card",
+  created_at: 1_700_000_000,
+  updated_at: 1_700_000_000,
+  icon_key: null,
+  fields: {
+    title: "Visa Classic",
+    cardholder: "Yo",
+    number: "4111111111111111",
+    expiry: "12/28",
+    cvv: "123",
+    notes: "",
+  },
+};
+
 const NOTE_DETAIL = {
   id: "note-1",
   category: "note",
@@ -69,6 +90,28 @@ const NOTE_DETAIL = {
 describe("Editor screen", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  // --- H+J.1 — REDKeystone: existing login opens in VIEW mode ---
+  it("opens an existing login in VIEW mode (Editar visible, password masked, show/hide + copy)", async () => {
+    resetStores({ id: "abc" });
+    vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+    render(<Editor />);
+
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+
+    // Password is NOT an editable input in VIEW mode
+    expect(screen.queryByLabelText("Contraseña")).not.toBeInTheDocument();
+    // Masked value with show/hide and copy present
+    expect(screen.getByLabelText("Mostrar")).toBeInTheDocument();
+    // At least one copy button exists (multiple read-only fields have copy)
+    expect(screen.getAllByLabelText("Copiar al portapapeles").length).toBeGreaterThanOrEqual(1);
+
+    // Generar must NOT appear in VIEW mode
+    expect(screen.queryByText("Generar")).not.toBeInTheDocument();
+
+    // User sees Editar not Guardar
+    expect(screen.queryByText("Guardar")).not.toBeInTheDocument();
   });
 
   it("rejects an empty title without calling create_item", async () => {
@@ -106,7 +149,10 @@ describe("Editor screen", () => {
     vi.mocked(updateItem).mockResolvedValue(undefined);
     const user = userEvent.setup();
     render(<Editor />);
-    // Prefilled title appears once getItem resolves.
+    // Opens in VIEW mode — click Editar to enter EDIT
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+    await user.click(screen.getByText("Editar"));
+    // Now in EDIT mode — prefilled title appears.
     await waitFor(() =>
       expect(screen.getByDisplayValue("GitHub")).toBeInTheDocument(),
     );
@@ -114,6 +160,7 @@ describe("Editor screen", () => {
     await user.clear(screen.getByLabelText("Usuario"));
     await user.type(screen.getByLabelText("Usuario"), "newuser");
     await user.click(screen.getByText("Guardar"));
+    // Save for login navigates to List (it's not a note staying in VIEW)
     await waitFor(() => expect(updateItem).toHaveBeenCalled());
     expect(updateItem).toHaveBeenCalledWith(
       "abc",
@@ -128,6 +175,9 @@ describe("Editor screen", () => {
     vi.mocked(deleteItem).mockResolvedValue(undefined);
     const user = userEvent.setup();
     render(<Editor />);
+    // Opens in VIEW mode — click Editar to enter EDIT (Delete only in EDIT)
+    await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+    await user.click(screen.getByText("Editar"));
     await waitFor(() =>
       expect(screen.getByDisplayValue("GitHub")).toBeInTheDocument(),
     );
@@ -163,8 +213,9 @@ describe("Editor screen", () => {
     resetStores({ id: "abc" });
     vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
     render(<Editor />);
+    // Opens in VIEW mode — title appears as h1
     await waitFor(() =>
-      expect(screen.getByDisplayValue("GitHub")).toBeInTheDocument(),
+      expect(screen.getByText("GitHub")).toBeInTheDocument(),
     );
     // All three category buttons are disabled for an existing item.
     const tabs = screen
