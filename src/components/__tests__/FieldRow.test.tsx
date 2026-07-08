@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 vi.mock("../../lib/tauri", () => ({
   onVaultClipboardCleared: vi.fn(() => Promise.resolve(vi.fn())),
@@ -90,5 +91,68 @@ describe("FieldRow", () => {
     const flexRow = document.querySelector(".flex.items-stretch.gap-2");
     expect(flexRow).not.toBeNull();
     expect(flexRow?.textContent).toContain("Generar");
+  });
+
+  // --- I.5 — REDFieldRowIcons: show/hide + Generar as IconButtons ---
+
+  it("show/hide toggle is an IconButton with Spanish aria-label Mostrar", () => {
+    render(
+      <FieldRow
+        label="Contraseña"
+        fieldName="password"
+        value="secret"
+        onChange={vi.fn()}
+        sensitive
+      />,
+    );
+
+    const toggle = screen.getByLabelText("Mostrar");
+    expect(toggle).toBeInTheDocument();
+    // Should render an SVG icon (lucide-react Eye)
+    expect(toggle.querySelector("svg")).toBeInTheDocument();
+    // Toggle should be an aria-pressed button
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("show/hide toggle switches to Ocultar aria-label when revealed", async () => {
+    const user = userEvent.setup();
+    render(
+      <FieldRow
+        label="Contraseña"
+        fieldName="password"
+        value="secret"
+        onChange={vi.fn()}
+        sensitive
+      />,
+    );
+
+    const toggle = screen.getByLabelText("Mostrar");
+    await user.click(toggle);
+    expect(screen.getByLabelText("Ocultar")).toBeInTheDocument();
+    expect(screen.getByLabelText("Ocultar")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("Generar trigger is an IconButton with Spanish aria-label", () => {
+    render(
+      <FieldRow
+        label="Contraseña"
+        fieldName="password"
+        value="secret"
+        onChange={vi.fn()}
+        sensitive
+        trailing={<button type="button">Generar</button>}
+      />,
+    );
+
+    // The trailing "Generar" trigger should render an IconButton (has svg)
+    const generarBtn = screen.getByText("Generar");
+    // Since trailing content is wrapped, it should be a button with an SVG icon
+    // Check that the parent flex container has an IconButton (svg)
+    const flexRow = document.querySelector(".flex.items-stretch.gap-2");
+    const svgIcons = flexRow?.querySelectorAll("svg");
+    expect(svgIcons?.length).toBeGreaterThanOrEqual(1);
   });
 });

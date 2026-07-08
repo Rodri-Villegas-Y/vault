@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from "react";
+import { Eye, EyeOff } from "lucide-react";
 
 import { CopyButton } from "./CopyButton";
+import { IconButton } from "./IconButton";
 import { NeonInput } from "./NeonInput";
 
 // FieldRow — reusable label + input row used by the Editor for every field.
@@ -93,15 +95,15 @@ export function FieldRow({
           />
         )}
         {sensitive && (
-          <button
-            type="button"
-            onClick={() => setRevealed((r) => !r)}
-            className="shrink-0 border border-cyber-purple/40 bg-cyber-panel/70 px-3 text-xs uppercase tracking-widest text-cyber-purple hover:shadow-purple"
+          <IconButton
+            icon={revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             aria-label={revealed ? "Ocultar" : "Mostrar"}
+            title={revealed ? "Ocultar" : "Mostrar"}
+            variant="ghost"
+            size="sm"
             aria-pressed={revealed}
-          >
-            {revealed ? "Ocultar" : "Mostrar"}
-          </button>
+            onClick={() => setRevealed((r) => !r)}
+          />
         )}
         {!copyBelow && onCopy && <CopyButton onCopy={onCopy} />}
         {!copyBelow && trailing}

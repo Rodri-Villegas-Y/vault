@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
 import { FieldRow } from "../components/FieldRow";
 import { ScrollToTopButton } from "../components/ScrollToTopButton";
 import { GeneratorPanel } from "../containers/GeneratorPanel";
+import { IconButton } from "../components/IconButton";
 import { NeonButton } from "../components/NeonButton";
 import { NoteViewer } from "../components/NoteViewer";
 import { strings } from "../strings";
@@ -310,14 +312,14 @@ export function Editor() {
                 }
                 trailing={
                   def.generator ? (
-                    <button
-                      type="button"
-                      onClick={() => setShowGenerator((s) => !s)}
-                      className="shrink-0 border border-cyber-purple/40 bg-cyber-panel/70 px-3 text-xs uppercase tracking-widest text-cyber-purple hover:shadow-purple"
+                    <IconButton
+                      icon={<RefreshCw className="h-4 w-4" />}
                       aria-label={strings.editor.generate}
-                    >
-                      {strings.editor.generate}
-                    </button>
+                      title={strings.editor.generate}
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setShowGenerator((s) => !s)}
+                    />
                   ) : undefined
                 }
               />

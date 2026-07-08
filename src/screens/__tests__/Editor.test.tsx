@@ -133,8 +133,8 @@ describe("Editor screen", () => {
     await waitFor(() => expect(screen.getByText("Editar elemento")).toBeInTheDocument());
     // Guardar visible
     expect(screen.getByText("Guardar")).toBeInTheDocument();
-    // Generar appears (EDIT mode, login password)
-    expect(screen.getByText("Generar")).toBeInTheDocument();
+    // Generar appears (EDIT mode, login password) — now an IconButton
+    expect(screen.getByLabelText("Generar")).toBeInTheDocument();
     // Editar gone
     expect(screen.queryByText("Editar")).not.toBeInTheDocument();
   });
