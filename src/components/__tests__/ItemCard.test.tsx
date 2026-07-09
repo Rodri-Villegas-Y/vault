@@ -169,7 +169,7 @@ describe("ItemCard", () => {
       />,
     );
 
-    expect(screen.getByText("4111 1111 1111 1111")).toBeInTheDocument();
+    expect(screen.getByText("•••• 1111")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Copiar número de Personal Visa" }));
 
     expect(onCopyField).toHaveBeenCalledWith(cardItem, "number");

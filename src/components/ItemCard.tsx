@@ -76,7 +76,7 @@ export function ItemCard({
         {item.category === "card" && cardNumberForBrand ? (
           <span className="flex shrink-0 items-center gap-2 text-xs text-cyber-neon/70">
             <BrandIcon digits={cardNumberForBrand} />
-            <span>{formatCardGrouped(cardNumberForBrand)}</span>
+            <span>{formatCardMasked(cardNumberForBrand)}</span>
           </span>
         ) : null}
         {onCopyField ? (
@@ -163,6 +163,13 @@ function BrandIcon({ digits }: { digits: string }) {
       className="h-6 w-10 shrink-0 rounded-sm border border-cyber-neon/20 object-contain"
     />
   );
+}
+
+/** Show only the last 4 digits masked (e.g. "•••• 5122"). */
+export function formatCardMasked(value: string): string {
+  const digits = value.replace(/\D/g, "");
+  const last4 = digits.slice(-4);
+  return `•••• ${last4}`;
 }
 
 export function formatCardGrouped(value: string): string {

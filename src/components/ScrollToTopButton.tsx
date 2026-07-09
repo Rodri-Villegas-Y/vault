@@ -16,7 +16,7 @@ export interface ScrollToTopButtonProps {
  * AD-02: Renders via IconButton with always-Spanish aria-label.
  * Renders only when window.scrollY > threshold (default 200).
  */
-export function ScrollToTopButton({ threshold = 200 }: ScrollToTopButtonProps) {
+export function ScrollToTopButton({ threshold = 50 }: ScrollToTopButtonProps) {
   const [visible, setVisible] = useState(false);
 
   useEffect(() => {

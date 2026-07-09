@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
@@ -355,7 +355,7 @@ export function Editor() {
             }}
             disabled={saving}
           >
-            {strings.editor.cancel}
+            {showReadMode ? strings.editor.back : strings.editor.cancel}
           </NeonButton>
           <div className="flex gap-3">
             {!isNew && !readMode && (
@@ -495,15 +495,14 @@ function ReadField({
           </span>
         )}
         {sensitive && (
-          <button
-            type="button"
-            onClick={() => setRevealed((r) => !r)}
-            className="shrink-0 border border-cyber-purple/40 bg-cyber-panel/70 px-3 text-xs uppercase tracking-widest text-cyber-purple hover:shadow-purple"
+          <IconButton
+            icon={revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             aria-label={revealed ? "Ocultar" : "Mostrar"}
-            aria-pressed={revealed}
-          >
-            {revealed ? "Ocultar" : "Mostrar"}
-          </button>
+            title={revealed ? "Ocultar" : "Mostrar"}
+            variant="ghost"
+            size="md"
+            onClick={() => setRevealed((r) => !r)}
+          />
         )}
         {editingId && (
           <CopyButton

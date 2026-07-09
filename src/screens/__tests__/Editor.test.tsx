@@ -452,8 +452,8 @@ describe("Editor screen", () => {
     render(<Editor />);
     await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
 
-    // Cancel button is a text NeonButton (no SVG icon)
-    const cancelBtn = screen.getByText("Cancelar").closest("button");
+    // In VIEW mode the Cancel button says "Volver" (text NeonButton, no SVG icon)
+    const cancelBtn = screen.getByText("Volver").closest("button");
     expect(cancelBtn).toBeInTheDocument();
     expect(cancelBtn!.querySelector("svg")).toBeNull();
 

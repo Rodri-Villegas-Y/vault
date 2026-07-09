@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Check, Copy, RefreshCw } from "lucide-react";
 
 import { NeonButton } from "../components/NeonButton";
 import { generatePassword } from "../lib/tauri";
@@ -130,6 +131,7 @@ export function GeneratorPanel({ onUse, onCopy }: GeneratorPanelProps) {
           onClick={handleGenerate}
           disabled={busy || noneEnabled}
         >
+          <RefreshCw className="h-4 w-4" />
           {strings.generator.generate}
         </NeonButton>
       </div>
@@ -147,6 +149,7 @@ export function GeneratorPanel({ onUse, onCopy }: GeneratorPanelProps) {
           </code>
           <div className="flex gap-2">
             <NeonButton variant="primary" onClick={() => onUse(generated)}>
+              <Check className="h-4 w-4" />
               {strings.generator.use}
             </NeonButton>
             {onCopy && (
@@ -164,6 +167,11 @@ export function GeneratorPanel({ onUse, onCopy }: GeneratorPanelProps) {
                     });
                 }}
               >
+                {copied ? (
+                  <Check className="h-4 w-4" />
+                ) : (
+                  <Copy className="h-4 w-4" />
+                )}
                 {copied ? strings.copy.copied : strings.generator.copy}
               </NeonButton>
             )}

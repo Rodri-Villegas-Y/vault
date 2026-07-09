@@ -109,6 +109,7 @@ export const strings = {
       content: "Contenido",
     },
     generate: "Generar",
+    back: "Volver",
   },
 
   generator: {
