@@ -275,12 +275,6 @@ export function Editor() {
 
         {showReadMode && category === "note" ? (
           <div className="flex flex-col gap-4">
-            <div className="rounded border border-cyber-neon/20 bg-cyber-panel/40 px-4 py-3">
-              <span className="text-xs uppercase tracking-widest text-cyber-neon/60">
-                {strings.editor.fields.title}
-              </span>
-              <p className="mt-2 text-cyber-neon/90">{values.title}</p>
-            </div>
             <NoteViewer
               content={values.content ?? ""}
               onCopyLine={(line) => navigator.clipboard.writeText(line)}
@@ -481,7 +475,7 @@ function ReadField({
       </span>
       <div className="flex items-stretch gap-2">
         {brand ? (
-          <span className="flex shrink-0 items-center gap-2 rounded border border-cyber-neon/20 bg-cyber-panel/60 px-3 py-2 text-sm text-cyber-neon/90">
+          <span className="flex flex-1 items-center gap-2 rounded border border-cyber-neon/20 bg-cyber-panel/60 px-3 py-2 text-sm text-cyber-neon/90">
             <img
               src={cardBrandIcon(detectCardBrand(value))}
               alt="Card brand"
@@ -500,7 +494,7 @@ function ReadField({
             aria-label={revealed ? "Ocultar" : "Mostrar"}
             title={revealed ? "Ocultar" : "Mostrar"}
             variant="ghost"
-            size="md"
+            size="sm"
             onClick={() => setRevealed((r) => !r)}
           />
         )}
