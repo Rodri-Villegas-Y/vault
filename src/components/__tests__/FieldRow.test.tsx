@@ -147,10 +147,8 @@ describe("FieldRow", () => {
       />,
     );
 
-    // The trailing "Generar" trigger should render an IconButton (has svg)
-    const generarBtn = screen.getByText("Generar");
-    // Since trailing content is wrapped, it should be a button with an SVG icon
-    // Check that the parent flex container has an IconButton (svg)
+    // The trailing "Generar" trigger renders as an IconButton (has svg).
+    // Check that the parent flex container has an IconButton (svg).
     const flexRow = document.querySelector(".flex.items-stretch.gap-2");
     const svgIcons = flexRow?.querySelectorAll("svg");
     expect(svgIcons?.length).toBeGreaterThanOrEqual(1);

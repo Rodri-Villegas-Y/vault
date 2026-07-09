@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
+import { Eye, EyeOff, RefreshCw } from "lucide-react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
@@ -145,7 +145,6 @@ export function Editor() {
   }, [editingId]);
 
   const existingNote = !isNew && category === "note";
-  const editingExistingNote = existingNote && !readMode;
 
   useEffect(() => {
     const editingExisting = !isNew && !readMode && category === "note";
