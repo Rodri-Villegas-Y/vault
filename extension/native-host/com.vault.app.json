@@ -1,0 +1,12 @@
+{
+  "name": "com.vault.app",
+  "description": "Vault Native Messaging Host — puente seguro al administrador de contraseñas Vault",
+  "path": "vault-nm-host.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://PLACEHOLDER_CHROME_EXTENSION_ID/"
+  ],
+  "allowed_extensions": [
+    "vault@vault.local"
+  ]
+}

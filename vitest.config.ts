@@ -13,7 +13,7 @@ export default defineConfig({
     globals: true,
     forbidOnly: true,
     setupFiles: ["./src/test/setup.ts"],
-    include: ["src/**/*.{test,spec}.{ts,tsx}"],
+    include: ["src/**/*.{test,spec}.{ts,tsx}", "extension/**/*.{test,spec}.{js,ts}"],
     css: false,
   },
 });

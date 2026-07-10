@@ -1,0 +1,32 @@
+{
+  "extName": {
+    "message": "Vault"
+  },
+  "extDescription": {
+    "message": "Extensión de navegador para Vault — autocompletado seguro de contraseñas"
+  },
+  "lockedMessage": {
+    "message": "Vault bloqueado — abre la app de escritorio para desbloquear"
+  },
+  "unlockedLabel": {
+    "message": "Desbloqueado"
+  },
+  "noMatches": {
+    "message": "Sin coincidencias"
+  },
+  "domainLabel": {
+    "message": "Dominio"
+  },
+  "versionLabel": {
+    "message": "Versión"
+  },
+  "errorConnectionMessage": {
+    "message": "Error de conexión — verifica que la app esté abierta"
+  },
+  "authRequiredMessage": {
+    "message": "Autorización requerida — ingresa tu PIN en la app"
+  },
+  "pinNotConfiguredMessage": {
+    "message": "Configurar PIN rápido en la app antes de usar la extensión"
+  }
+}
