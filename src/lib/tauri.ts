@@ -3,12 +3,15 @@ import { type UnlistenFn, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import type {
+  AuthRequestPayload,
   BackupInfo,
   Category,
+  FieldValues,
   GlobalShortcutPayload,
   IdlingPayload,
   ItemDetailDto,
   ItemSummary,
+  LoginSuggestion,
   NoteShortcutBinding,
   PasswordGenOptions,
   SessionStatus,
@@ -36,6 +39,8 @@ export const VAULT_EVENTS = {
   idling: "vault://idling",
   clipboardCleared: "vault://clipboard-cleared",
   globalShortcut: "vault://global-shortcut",
+  externalAuthRequest: "vault://external-auth-request",
+  externalAuthorized: "vault://external-authorized",
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -271,4 +276,73 @@ export function switchToBackup(): Promise<void> {
 /** `list_backups()` → `BackupInfo[]`. At most one backup slot per invariant. */
 export function listBackups(): Promise<BackupInfo[]> {
   return invoke<BackupInfo[]>("list_backups");
+}
+
+// ---------------------------------------------------------------------------
+// Extension commands (Slice D)
+// ---------------------------------------------------------------------------
+
+/**
+ * `search_logins_by_hostname(hostname)` → `LoginSuggestion[]`.
+ * Scans all login items, decrypts the `url` field, extracts the hostname,
+ * and returns matching items with decrypted titles and match_rules.
+ * Requires an unlocked session.
+ */
+export function searchLoginsByHostname(hostname: string): Promise<LoginSuggestion[]> {
+  return invoke<LoginSuggestion[]>("search_logins_by_hostname", { hostname });
+}
+
+/**
+ * `get_login_fields_by_id(item_id, fields)` → `FieldValues`.
+ * Decrypts only the requested fields for a single login item.
+ * Requires an unlocked session.
+ */
+export function getLoginFields(id: string, fields: string[]): Promise<FieldValues> {
+  return invoke<FieldValues>("get_login_fields_by_id", { itemId: id, fields });
+}
+
+// ---------------------------------------------------------------------------
+// Extension commands — PIN-per-domain auth (Slice G)
+// ---------------------------------------------------------------------------
+
+/**
+ * `authorize_extension_domain(hostname, pin)` → `boolean`.
+ * Verifies the quick-PIN and authorizes the domain for credential access.
+ * Returns true if authorized, false if wrong PIN.
+ */
+export function authorizeExtensionDomain(hostname: string, pin: string): Promise<boolean> {
+  return invoke<boolean>("authorize_extension_domain", { hostname, pin });
+}
+
+/**
+ * Subscribe to `vault://external-auth-request` — the pipe server received
+ * a credential request for an unauthorized domain.
+ */
+export function onExternalAuthRequest(
+  cb: (p: AuthRequestPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<AuthRequestPayload>(VAULT_EVENTS.externalAuthRequest, (e) => cb(e.payload));
+}
+
+/**
+ * Subscribe to `vault://external-authorized` — the user authorized a domain
+ * with their quick-PIN.
+ */
+export function onExternalAuthorized(
+  cb: (p: AuthRequestPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<AuthRequestPayload>(VAULT_EVENTS.externalAuthorized, (e) => cb(e.payload));
+}
+
+// ---------------------------------------------------------------------------
+// Extension commands — Registry registration (Slice H.5)
+// ---------------------------------------------------------------------------
+
+/**
+ * `register_extension_browser()` → success message string.
+ * Writes the NM host manifest JSON and Windows registry keys for Chrome and Firefox.
+ * This is the fallback path when the installer post-install script fails.
+ */
+export function registerExtensionBrowser(): Promise<string> {
+  return invoke<string>("register_extension_browser");
 }

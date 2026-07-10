@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-import type { IdlingPayload, LockKind, SessionStatus, SetupResult } from "../types";
+import type { AuthRequestPayload, IdlingPayload, LockKind, SessionStatus, SetupResult } from "../types";
 import { clearQuickPin, lockVault, sessionStatus, setQuickPin, setupVault, unlockQuick, unlockVault } from "../lib/tauri";
 import type { ShortcutUnlockMode } from "../lib/globalShortcutRouter";
 
@@ -36,6 +36,12 @@ interface SessionState {
   idleWarning: IdlingPayload | null;
   shortcutUnlockMode: ShortcutUnlockMode | null;
   pendingShortcutNoteId: string | null;
+  /** Payload for the extension auth dialog (Slice G). null when no dialog. */
+  authRequest: AuthRequestPayload | null;
+  /** True while an auth request is being processed. */
+  authLoading: boolean;
+  /** Error string for the auth dialog. */
+  authError: string | null;
 
   // --- actions ---
   /** On app mount: ask the backend what state we're in. */
@@ -59,6 +65,12 @@ interface SessionState {
   setIdleWarning: (p: IdlingPayload | null) => void;
   /** Clear the last error. */
   clearError: () => void;
+  /** Set the auth request payload (shows the auth dialog). */
+  setAuthRequest: (p: AuthRequestPayload | null) => void;
+  /** Set auth dialog loading state. */
+  setAuthLoading: (loading: boolean) => void;
+  /** Set auth dialog error. */
+  setAuthError: (error: string | null) => void;
 }
 
 const INITIAL_CONFIG: SessionConfig = {
@@ -81,6 +93,9 @@ export const useSessionStore = create<SessionState>((set) => ({
   idleWarning: null,
   shortcutUnlockMode: null,
   pendingShortcutNoteId: null,
+  authRequest: null,
+  authLoading: false,
+  authError: null,
 
   checkStatus: async () => {
     set({ loading: true, error: null });
@@ -232,4 +247,7 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ shortcutUnlockMode: null, pendingShortcutNoteId: null }),
   setIdleWarning: (p) => set({ idleWarning: p }),
   clearError: () => set({ error: null }),
+  setAuthRequest: (p) => set({ authRequest: p, authError: null }),
+  setAuthLoading: (loading) => set({ authLoading: loading }),
+  setAuthError: (error) => set({ authError: error, authLoading: false }),
 }));

@@ -7,6 +7,7 @@ import {
   listBackups,
   listItems,
   listNoteShortcuts,
+  registerExtensionBrowser,
   setNoteShortcut,
   setSessionConfig,
   switchToBackup,
@@ -42,6 +43,28 @@ export function Settings() {
   const [quickPinError, setQuickPinError] = useState<string | null>(null);
   const [quickPinSetOk, setQuickPinSetOk] = useState(false);
   const [quickPinClearOk, setQuickPinClearOk] = useState(false);
+
+  // Extension registration local state (Slice H.5)
+  const [extensionRegistering, setExtensionRegistering] = useState(false);
+  const [extensionRegisterOk, setExtensionRegisterOk] = useState(false);
+  const [extensionRegisterError, setExtensionRegisterError] = useState<string | null>(null);
+
+  async function handleRegisterExtension() {
+    setExtensionRegisterError(null);
+    setExtensionRegisterOk(false);
+    setExtensionRegistering(true);
+    try {
+      const msg = await registerExtensionBrowser();
+      setExtensionRegisterOk(true);
+      console.log("[Settings] extension registered:", msg);
+    } catch (e) {
+      setExtensionRegisterError(
+        String(e instanceof Error ? e.message : e),
+      );
+    } finally {
+      setExtensionRegistering(false);
+    }
+  }
 
   async function handleSetQuickPin() {
     setQuickPinError(null);
@@ -363,6 +386,34 @@ export function Settings() {
             {quickPinError && (
               <p role="alert" className="text-glow-magenta text-sm">
                 {quickPinError}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-4 border border-cyber-neon/20 bg-cyber-panel/60 p-4">
+            <h2 className="text-sm uppercase tracking-widest text-cyber-neon">
+              {strings.settings.extensionTitle}
+            </h2>
+            <p className="text-xs text-cyber-neon/50">
+              {strings.settings.extensionDescription}
+            </p>
+            <NeonButton
+              variant="primary"
+              onClick={() => void handleRegisterExtension()}
+              disabled={extensionRegistering}
+            >
+              {extensionRegistering
+                ? strings.settings.registerLoading
+                : strings.settings.registerButton}
+            </NeonButton>
+            {extensionRegisterOk && (
+              <p role="status" className="text-sm text-cyber-neon">
+                {strings.settings.registerSuccess}
+              </p>
+            )}
+            {extensionRegisterError && (
+              <p role="alert" className="text-glow-magenta text-sm">
+                {strings.settings.registerError}: {extensionRegisterError}
               </p>
             )}
           </div>

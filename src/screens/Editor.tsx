@@ -4,6 +4,7 @@ import { Eye, EyeOff, RefreshCw } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
 import { FieldRow } from "../components/FieldRow";
+import { MatchRuleEditor } from "../components/MatchRuleEditor";
 import { ScrollToTopButton } from "../components/ScrollToTopButton";
 import { GeneratorPanel } from "../containers/GeneratorPanel";
 import { IconButton } from "../components/IconButton";
@@ -327,6 +328,14 @@ export function Editor() {
               )}
             </div>
           ))
+        )}
+
+        {/* Match rules editor — only for Login items, only in edit mode */}
+        {category === "login" && !showReadMode && (
+          <MatchRuleEditor
+            matchRules={values.match_rules ?? null}
+            onChange={(json) => setValue("match_rules", json)}
+          />
         )}
 
         {error && (
