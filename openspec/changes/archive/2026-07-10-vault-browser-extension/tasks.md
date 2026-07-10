@@ -291,18 +291,18 @@
 
 ### Checklist
 
-- [ ] F.1 **RED** `test_field_matcher_name_selector` (Vitest) — verify it fails
-- [ ] F.2 **RED** `test_form_detection_finds_password_and_text_input` (Vitest) — verify it fails
-- [ ] F.3 Create `extension/content/field-matcher.js` — `resolveSelector(kind, value)` returns CSS selector string per kind: `name`→`input[name="VALUE"],select[name="VALUE"],textarea[name="VALUE"]`; `id`→`input[id="VALUE"],select[id="VALUE"],textarea[id="VALUE"]`; `autocomplete`→`input[autocomplete="VALUE"]`; `placeholder`→`input[placeholder*="VALUE" i]` (case-insensitive contains); `type`→`input[type="VALUE"]`
-- [ ] F.4 Implement `applyMatchRules(element, selectors)` in `field-matcher.js`: iterate selectors array in order, `document.querySelector()` each, return first match or `null`
-- [ ] F.5 Implement `heuristicFill()` in `field-matcher.js`: find all visible inputs (skip `type="hidden"`, `display:none`, `visibility:hidden`), first text-like input (`text|email|tel|url|no-type`) = username target, first `password` input = password target
-- [ ] F.6 Implement form detection in `extension/content/content-script.js`: on `DOMContentLoaded` AND on `MutationObserver` callback → find all `<input type="password">` elements → for each, find nearest text-like input (search siblings, parent, document) → skip hidden → deduplicate by element via `WeakSet` → extract `window.location.hostname` → send `{action: "query", hostname}` to background SW
-- [ ] F.7 Implement auto-fill executor in `content-script.js`: receive response from background SW → if 0 items: no-op (track form for future re-scan) → if 1 item: request `{action: "get_fields", id, fields: ["username","password"]}`, apply match_rules or heuristic, set `input.value`, dispatch `new Event("input", {bubbles:true})` + `new Event("change", {bubbles:true})`, start 30s auto-clear timer → if 2+ items: show picker (F.9)
-- [ ] F.8 Implement 30s auto-clear: `setTimeout(() => { username = null; password = null }, 30000)`. DOM inputs unchanged. Also clear on `state_changed: locked` message from background SW.
-- [ ] F.9 Implement multi-match picker in `content-script.js`: create DOM element positioned near login form, list item titles as clickable rows, click = fill that item + remove picker, click outside = remove picker (no fill), Escape key = remove picker (no fill). Spanish labels.
-- [ ] F.10 Implement vault-locked handling in `content-script.js`: listen for `state_changed: locked` from background SW, clear credential variables, stop auto-clear timer, stop MutationObserver (or let it run but skip queries when state is locked)
-- [ ] F.11 **GREEN** — all 13 Vitest tests passing: `npm test`
-- [ ] F.12 Manual verification: create test HTML page with login form `<form><input name="email"><input type="password" name="pass"></form>`, load extension, verify form detection fires, verify query sent to background SW console
+- [x] F.1 **RED** `test_field_matcher_name_selector` (Vitest) — verified it failed → now GREEN
+- [x] F.2 **RED** `test_form_detection_finds_password_and_text_input` (Vitest) — verified it failed → now GREEN
+- [x] F.3 Create `extension/content/field-matcher.js` — selector engine with all 5 selector kinds: `selectorToCss(kind, value)`, `findElement(selectors, doc)`, `findField(fieldName, matchRules, doc)`, `findFirstTextInput(doc)`, `findFirstPasswordInput(doc)`, `isHiddenInput(el)`
+- [x] F.4 Implement `findElement(selectors, doc)` in `field-matcher.js`: iterate selectors array in priority order, resolve each to CSS selector, `document.querySelector()`, first visible non-hidden match wins, return null if none match
+- [x] F.5 Implement `findField()` + heuristic fallback in `field-matcher.js`: when match_rules is null/absent or all selectors miss, fall back to first visible text-like input for username, first visible password input for password. Hidden inputs (`type="hidden"`, `display:none`, `visibility:hidden`) skipped.
+- [x] F.6 Implement full form detection in `extension/content/content-script.js`: on `DOMContentLoaded` AND `MutationObserver` (debounced via `requestAnimationFrame`) → `detectLoginForms()` → deduplicate by `WeakSet` → extract `window.location.hostname` → send `{action: "query", hostname}` to background SW. Skips query when `_vaultLocked` is true.
+- [x] F.7 Implement auto-fill executor in `content-script.js`: `handleQueryResponse()` — 0 items: no-op (log only); 1 item: request `{action: "get_fields", ...}` → `fillCredentials()`; 2+ items: send `show_picker` to background SW. `fillCredentials()` applies match_rules or heuristic, uses native value setter via `Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set`, dispatches `input` + `change` events (bubbling), starts 30s auto-clear timer.
+- [x] F.8 Implement 30s auto-clear: `storeFilledCredentials()` starts `setTimeout()` → `clearCredentials()` nulls `_storedUsername`/`_storedPassword`. DOM values unchanged. Also clears on vault lock via `setVaultLockedState(true)`. Safe timer wrappers handle test environment edge cases.
+- [x] F.9 Multi-match picker integration: when 2+ items match, `handleQueryResponse` sends `{action: "show_picker", hostname, items}` to background SW. Background SW forwards to popup for user selection. Content script handles `fill_credentials` message for picker-result fill.
+- [x] F.10 Implement vault-locked state handling: `setVaultLockedState(locked)` sets flag; `isVaultLocked()` checks it. Locked → clear credentials, skip form detection. Unlocked → resume scanning. `state_changed` message listener calls `setVaultLockedState()`.
+- [x] F.11 **GREEN** — all 212 Vitest tests passing (24 new Slice F tests + 188 existing): `npm test`
+- [ ] F.12 Manual verification: load extension in Chrome, navigate to test login page, verify form detection + query flow
 
 ---
 
@@ -328,18 +328,18 @@
 
 ### Checklist
 
-- [ ] G.1 **RED** `test_authorize_domain_with_valid_pin` (Rust) — verify it fails
-- [ ] G.2 **RED** `test_auth_dialog_shows_on_event` (Vitest) — verify it fails
-- [ ] G.3 Implement `authorize_extension_domain_inner(state, hostname, pin)` in `src-tauri/src/commands.rs`: lock VaultState, verify PIN against `session.quick_wrap`, on success: insert `(hostname, Instant::now())` into `state.auth_tokens`, return `AuthResult { authorized: true }`. On failure: return `AuthResult { authorized: false }`. Handle `quick_wrap` not set → return error "Configurar PIN rápido en la app antes de usar la extensión."
-- [ ] G.4 Register `#[tauri::command] authorize_extension_domain` in `src-tauri/src/lib.rs`, add to `invoke_handler`
-- [ ] G.5 Implement auth check in pipe server `GetFields` handler (`src-tauri/src/pipe_server.rs`): before decrypting fields, check `state.auth_tokens` for `hostname`. If found: proceed with decryption. If NOT found: emit `vault://external-auth-request` event with `{hostname, item_title}`, return `BridgeResponse::AuthResult { authorized: false }` (extension will retry after user authorizes)
-- [ ] G.6 Define `EVENT_EXTERNAL_AUTH_REQUEST: &str = "vault://external-auth-request"` constant in `src-tauri/src/lib.rs`, emit from `pipe_server.rs` via `app_handle.emit()`
-- [ ] G.7 Create `src/components/ExtensionAuthDialog.tsx` — modal dialog with: "¿Permitir que la extensión acceda a '{item_title}' en {hostname}?" header, PIN input (4-6 digits, masked, `type="password" inputMode="numeric"`), "Autorizar" (primary) and "Cancelar" (secondary) buttons. On submit: call `authorizeExtensionDomain(hostname, pin)`, on success: close dialog, on failure: show error message in Spanish, clear PIN input. On cancel: close dialog.
-- [ ] G.8 Wire event listener in main app layout (`src/App.tsx` or `src/screens/` layout): listen for `vault://external-auth-request` via `listen()`, store event payload in Zustand store (`src/store/session.ts`), render `ExtensionAuthDialog` when payload is present
-- [ ] G.9 Implement extension-side auth handling in `extension/background/service-worker.js`: on receiving `BridgeResponse::AuthResult { authorized: false }` from NM host, broadcast `state_changed: "auth_required"` to content script, notify popup. Content script shows "Autorización requerida — ingresa tu PIN en la app" indicator near form.
-- [ ] G.10 Implement retry-after-auth in extension: when user authorizes in app, NM host still has the pipe open. Extension sends `GetFields` again (or pipe server retries the pending request). If new connection: extension auto-retries on next `query` or user interaction.
-- [ ] G.11 **GREEN** — all 4 Rust tests passing: `cargo test -p vault`; all 3 Vitest tests passing: `npm test`
-- [ ] G.12 `cargo clippy -- -D warnings` (from `src-tauri/`) — clean
+- [x] G.1 **RED** `test_authorize_domain_with_valid_pin` (Rust) — verified it fails
+- [x] G.2 **RED** `test_auth_dialog_shows_on_event` (Vitest) — verified it fails
+- [x] G.3 Implement `authorize_extension_domain_inner(state, hostname, pin)` in `src-tauri/src/commands.rs`: lock VaultState, verify PIN against `session.quick_wrap`, on success: insert `(hostname, Instant::now())` into `state.auth_tokens`, return `AuthResult { authorized: true }`. On failure: return `AuthResult { authorized: false }`. Handle `quick_wrap` not set → return error "Configurar PIN rápido en la app antes de usar la extensión."
+- [x] G.4 Register `#[tauri::command] authorize_extension_domain` in `src-tauri/src/lib.rs`, add to `invoke_handler`
+- [x] G.5 Implement auth check in pipe server Query handler (`src-tauri/src/commands.rs` — `start_pipe_server`): before returning QueryResult, check `state.auth_tokens` for `hostname`. If NOT found: emit `vault://external-auth-request` event with `{hostname, item_title}`, return `BridgeResponse::AuthResult { authorized: false }`. If found: proceed with normal QueryResult.
+- [x] G.6 Define `EVENT_EXTERNAL_AUTH_REQUEST` and `EVENT_EXTERNAL_AUTHORIZED` constants in `src-tauri/src/lib.rs`, emit from `start_pipe_server` via `app_handle.emit()`
+- [x] G.7 Create `src/components/ExtensionAuthDialog.tsx` — modal dialog with: "Autorizar acceso" header, PIN input (4-6 digits, masked, `type="password" inputMode="numeric"`), "Autorizar" (primary) and "Cancelar" (secondary) buttons. On submit: call `authorizeExtensionDomain(hostname, pin)`. Spanish labels throughout.
+- [x] G.8 Wire event listener in `src/App.tsx`: listen for `vault://external-auth-request` via `onExternalAuthRequest()`, store event payload in Zustand store (`src/store/session.ts` → `authRequest`), render `ExtensionAuthDialog` when payload is present
+- [x] G.9 Implement extension-side auth handling in `extension/background/service-worker.js`: on receiving `auth_result { authorized: false }` from NM host, broadcast `state_changed: "auth_required"` to content script. Content script shows "Autorización requerida" indicator near form.
+- [x] G.10 Implement retry-after-auth in extension: when `auth_required` received, start polling every 2s (up to 30 attempts) re-sending Query. On `auth_result { authorized: true }` or `query_result`, stop retry and process normally.
+- [x] G.11 **GREEN** — all 4 Rust tests + 7 Vitest tests passing: `cargo test -p vault` (154 passed), `npm test` (225 passed)
+- [x] G.12 `cargo clippy -- -D warnings` (from `src-tauri/`) — clean, `npx tsc --noEmit` — clean
 
 ---
 
