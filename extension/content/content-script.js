@@ -202,24 +202,493 @@ function findTextInputIn(container) {
 }
 
 // ---------------------------------------------------------------------------
+// Slice F: Auto-fill executor — credential state, event dispatch, auto-clear
+// ---------------------------------------------------------------------------
+
+// Capture real timer references at module load time. These are used below
+// instead of the global `setTimeout`/`clearTimeout` so that test mocks
+// (e.g., `vi.useFakeTimers`) or global deletions from other test suites
+// do not break the timer logic. At call time, we fall back to the global
+// if the captured reference turns out to be a mock.
+const _realSetTimeout = globalThis.setTimeout;
+const _realClearTimeout = globalThis.clearTimeout;
+
+/** Safe wrapper: resolve a working `setTimeout` for the current env. */
+function _safeSetTimeout(fn, ms) {
+  // Prefer globalThis (supports vi.useFakeTimers), fall back to captured real.
+  if (typeof globalThis.setTimeout === "function") {
+    return globalThis.setTimeout(fn, ms);
+  }
+  if (typeof _realSetTimeout === "function") {
+    return _realSetTimeout(fn, ms);
+  }
+  return null;
+}
+
+/** Safe wrapper: resolve a working `clearTimeout` for the current env. */
+function _safeClearTimeout(id) {
+  if (id === null || id === undefined) return;
+  if (typeof globalThis.clearTimeout === "function") {
+    globalThis.clearTimeout(id);
+    return;
+  }
+  if (typeof _realClearTimeout === "function") {
+    _realClearTimeout(id);
+  }
+}
+
+/** @type {string|null} In-memory stored username (auto-cleared after 30s). */
+let _storedUsername = null;
+
+/** @type {string|null} In-memory stored password (auto-cleared after 30s). */
+let _storedPassword = null;
+
+/** @type {number|object|null} Timer ID for the 30s auto-clear. */
+let _autoClearTimer = null;
+
+/** Whether the vault is currently locked (extension passive). */
+let _vaultLocked = false;
+
+/** Auth-required visual indicator element (Slice G). */
+let _authIndicator = null;
+
+/** Timer for clearing the auth indicator. */
+let _authIndicatorTimer = null;
+
+// ---------------------------------------------------------------------------
+// Public API — field filling (exported for testing)
+// ---------------------------------------------------------------------------
+
+/**
+ * Fill an input element's value using the native setter, then dispatch
+ * synthetic `input`, `change`, `focus`, and `blur` events so that
+ * React, Angular, Vue, and other frameworks detect the change.
+ *
+ * Uses the native property descriptor to bypass framework-patched setters
+ * (e.g., React's __reactFiber$ value descriptor override).
+ *
+ * @param {HTMLInputElement} input - The input element to fill.
+ * @param {string} value - The value to set.
+ */
+export function fillInputValue(input, value) {
+  if (!input) return;
+
+  // Use the native HTMLInputElement value setter — bypasses React synthetic
+  // value tracking which stores internal state separately from the DOM.
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    "value"
+  )?.set;
+
+  if (nativeSetter) {
+    nativeSetter.call(input, value);
+  } else {
+    // Fallback for environments where the prototype descriptor is unavailable
+    input.value = value;
+  }
+
+  // Dispatch input event (bubbling) — triggers React onChange
+  input.dispatchEvent(
+    new Event("input", { bubbles: true, cancelable: true })
+  );
+
+  // Dispatch change event (bubbling) — triggers native change listeners
+  input.dispatchEvent(
+    new Event("change", { bubbles: true, cancelable: true })
+  );
+
+  // Blur then focus — some framework components validate on blur,
+  // and autofocus fields need the focus event for label animation
+  input.dispatchEvent(
+    new Event("blur", { bubbles: false, cancelable: true })
+  );
+  input.dispatchEvent(
+    new Event("focus", { bubbles: false, cancelable: true })
+  );
+}
+
+/**
+ * Fill credential values into DOM inputs using match rules or heuristic fallback.
+ *
+ * Resolves `username` and `password` fields against the document, sets
+ * values, dispatches framework events, and starts the 30s auto-clear timer.
+ *
+ * @param {Record<string, string>} fields - Decrypted field values
+ *   (e.g., `{ username: "alice", password: "s3cret" }`).
+ * @param {string|null} matchRulesJson - JSON-encoded match_rules or null.
+ * @param {Document} doc - The document to fill into.
+ */
+export function fillCredentials(fields, matchRulesJson, doc) {
+  // Parse match rules (may be a JSON string or already an object)
+  let matchRules = null;
+  if (matchRulesJson) {
+    if (typeof matchRulesJson === "string") {
+      try {
+        matchRules = JSON.parse(matchRulesJson);
+      } catch (_) {
+        matchRules = null;
+      }
+    } else {
+      matchRules = matchRulesJson;
+    }
+  }
+
+  const usernameValue = fields.username;
+  const passwordValue = fields.password;
+
+  // --- Username ---
+  let usernameInput = null;
+  if (matchRules?.username?.selectors?.length) {
+    // Use field-matcher.js selector engine
+    usernameInput = _findElementInDoc(
+      matchRules.username.selectors,
+      doc
+    );
+  }
+  if (!usernameInput) {
+    // Heuristic: first visible text-like input
+    usernameInput = _findFirstVisibleTextInput(doc);
+  }
+
+  if (usernameInput && usernameValue !== undefined) {
+    fillInputValue(usernameInput, usernameValue);
+  }
+
+  // --- Password ---
+  let passwordInput = null;
+  if (matchRules?.password?.selectors?.length) {
+    passwordInput = _findElementInDoc(
+      matchRules.password.selectors,
+      doc
+    );
+  }
+  if (!passwordInput) {
+    // Heuristic: first visible password input
+    passwordInput = _findFirstVisiblePasswordInput(doc);
+  }
+
+  if (passwordInput && passwordValue !== undefined) {
+    fillInputValue(passwordInput, passwordValue);
+  }
+
+  // Store and start auto-clear timer
+  storeFilledCredentials(usernameValue, passwordValue);
+}
+
+/**
+ * Determine whether the multi-match picker should be shown.
+ *
+ * 0 matches → no-op
+ * 1 match  → auto-fill (no picker)
+ * 2+ matches → show picker
+ *
+ * @param {number} count - Number of matching items.
+ * @returns {boolean} True if the picker should be shown.
+ */
+export function shouldShowPicker(count) {
+  return count >= 2;
+}
+
+/**
+ * Store filled credential values in memory and start the 30s auto-clear timer.
+ *
+ * Only the JavaScript variable references are cleared after 30s — DOM input
+ * values remain unchanged so the user can still submit the form.
+ *
+ * @param {string|null} username - The filled username.
+ * @param {string|null} password - The filled password.
+ */
+export function storeFilledCredentials(username, password) {
+  _storedUsername = username ?? null;
+  _storedPassword = password ?? null;
+
+  // Clear any existing timer
+  if (_autoClearTimer !== null) {
+    _safeClearTimeout(_autoClearTimer);
+    _autoClearTimer = null;
+  }
+
+  // Start 30s auto-clear
+  if (username || password) {
+    _autoClearTimer = _safeSetTimeout(() => {
+      clearCredentials();
+    }, 30000);
+  }
+}
+
+/**
+ * Clear stored credential values from memory (not DOM inputs).
+ *
+ * Also cancels the auto-clear timer. Called by the 30s timer,
+ * on vault lock, or via state_changed messages.
+ */
+export function clearCredentials() {
+  _storedUsername = null;
+  _storedPassword = null;
+
+  if (_autoClearTimer !== null) {
+    clearTimeout(_autoClearTimer);
+    _autoClearTimer = null;
+  }
+}
+
+/**
+ * Get the currently stored username (for testing).
+ *
+ * @returns {string|null}
+ */
+export function getStoredUsername() {
+  return _storedUsername;
+}
+
+/**
+ * Get the currently stored password (for testing).
+ *
+ * @returns {string|null}
+ */
+export function getStoredPassword() {
+  return _storedPassword;
+}
+
+/**
+ * Set the vault locked state. When locked, the extension is passive:
+ * no form detection queries are sent.
+ *
+ * @param {boolean} locked - True when vault is locked.
+ */
+export function setVaultLockedState(locked) {
+  _vaultLocked = !!locked;
+
+  if (locked) {
+    clearCredentials();
+  }
+}
+
+/**
+ * Check whether the vault is currently locked.
+ *
+ * @returns {boolean}
+ */
+export function isVaultLocked() {
+  return _vaultLocked;
+}
+
+/**
+ * Find a text-like input near a specific password input, using match_rules
+ * if available, falling back to the existing `findNearestTextInput` heuristic.
+ *
+ * This handles pages with multiple forms (e.g., a search form + login form)
+ * by scoping the text-input search to the context of the password field.
+ *
+ * @param {string} fieldName - "username" or "password".
+ * @param {string|null} matchRulesJson - JSON match rules string or null.
+ * @param {HTMLInputElement} passwordInput - The password input element.
+ * @param {Document} doc - The document.
+ * @returns {Element|null} The matching input element, or null.
+ */
+export function findFieldWithPassword(
+  fieldName,
+  matchRulesJson,
+  passwordInput,
+  doc
+) {
+  // Parse match rules
+  let matchRules = null;
+  if (matchRulesJson) {
+    if (typeof matchRulesJson === "string") {
+      try {
+        matchRules = JSON.parse(matchRulesJson);
+      } catch (_) {
+        matchRules = null;
+      }
+    } else {
+      matchRules = matchRulesJson;
+    }
+  }
+
+  // For password field itself, just return the password input
+  if (fieldName === "password") {
+    return passwordInput;
+  }
+
+  // For username: try match rules → fall back to nearest text input
+  if (matchRules?.username?.selectors?.length) {
+    const el = _findElementInDoc(matchRules.username.selectors, doc);
+    if (el) return el;
+  }
+
+  return findNearestTextInput(passwordInput);
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (re-export of selector resolution for self-contained use)
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply selectors within a document, returning the first visible match.
+ *
+ * Mirrors field-matcher.js#findElement but is self-contained so the
+ * content script doesn't require a dynamic import for the matcher.
+ *
+ * @param {Array<{kind: string, value: string}>} selectors
+ * @param {Document} doc
+ * @returns {Element|null}
+ */
+function _findElementInDoc(selectors, doc) {
+  for (const sel of selectors) {
+    const css = _selectorToCss(sel.kind, sel.value);
+    if (!css) continue;
+
+    try {
+      const el = doc.querySelector(css);
+      if (el && !isHidden(el)) return el;
+    } catch (_) {
+      continue;
+    }
+  }
+  return null;
+}
+
+/**
+ * Convert a selector rule to a CSS selector string (same logic as field-matcher.js).
+ *
+ * @param {string} kind
+ * @param {string} value
+ * @returns {string|null}
+ */
+function _selectorToCss(kind, value) {
+  const escaped = CSS.escape(value);
+  switch (kind) {
+    case "name":
+      return `input[name="${escaped}"],select[name="${escaped}"],textarea[name="${escaped}"]`;
+    case "id":
+      return `input[id="${escaped}"],select[id="${escaped}"],textarea[id="${escaped}"]`;
+    case "autocomplete":
+      return `input[autocomplete="${escaped}"]`;
+    case "placeholder":
+      return `input[placeholder*="${escaped}" i]`;
+    case "type":
+      return `input[type="${escaped}"]`;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Find the first visible text-like input in the document.
+ *
+ * @param {Document} doc
+ * @returns {Element|null}
+ */
+function _findFirstVisibleTextInput(doc) {
+  const inputs = doc.querySelectorAll('input:not([type="password"])');
+  for (const input of inputs) {
+    const type = (input.type || "").toLowerCase();
+    if (
+      (type === "text" || type === "email" || type === "tel" ||
+       type === "url" || type === "") &&
+      !isHidden(input)
+    ) {
+      return input;
+    }
+  }
+  return null;
+}
+
+/**
+ * Find the first visible password input in the document.
+ *
+ * @param {Document} doc
+ * @returns {Element|null}
+ */
+function _findFirstVisiblePasswordInput(doc) {
+  const inputs = doc.querySelectorAll('input[type="password"]');
+  for (const input of inputs) {
+    if (!isHidden(input)) return input;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Auth-required indicator (Slice G)
+// ---------------------------------------------------------------------------
+
+/**
+ * Show a visual indicator on the page telling the user that authorization
+ * is required to auto-fill credentials. The indicator auto-removes after 15
+ * seconds.
+ */
+export function showAuthRequiredIndicator() {
+  // Remove any existing indicator
+  removeAuthRequiredIndicator();
+
+  const hostname = window.location.hostname || "este sitio";
+
+  _authIndicator = document.createElement("div");
+  _authIndicator.setAttribute("data-vault-auth-indicator", "true");
+  _authIndicator.style.cssText = `
+    position: fixed; bottom: 16px; right: 16px; z-index: 2147483647;
+    background: #0d1117; border: 1px solid #58a6ff; border-radius: 8px;
+    padding: 12px 16px; max-width: 320px; font-family: monospace;
+    font-size: 13px; color: #58a6ff; box-shadow: 0 0 16px rgba(88,166,255,0.2);
+    line-height: 1.4;
+  `;
+  _authIndicator.textContent = `Autorización requerida — ingresa tu PIN en la app de Vault para acceder a ${hostname}`;
+
+  document.body.appendChild(_authIndicator);
+
+  // Auto-remove after 15 seconds
+  _authIndicatorTimer = _safeSetTimeout(() => {
+    removeAuthRequiredIndicator();
+  }, 15000);
+}
+
+/**
+ * Remove the auth-required indicator from the DOM.
+ */
+export function removeAuthRequiredIndicator() {
+  if (_authIndicator) {
+    _authIndicator.remove();
+    _authIndicator = null;
+  }
+  if (_authIndicatorTimer !== null) {
+    _safeClearTimeout(_authIndicatorTimer);
+    _authIndicatorTimer = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Runtime: when injected as a content script
 // ---------------------------------------------------------------------------
 
 if (typeof chrome !== "undefined" && chrome.runtime) {
+  // Track processed forms to avoid duplicate queries (WeakSet for GC safety)
+  const _processedForms = new WeakSet();
+
   /**
-   * Send the current hostname to the background service worker.
+   * Send the current hostname to the background service worker
+   * to query for matching login items.
    */
   function notifyBackground() {
+    // Skip queries when vault is locked
+    if (_vaultLocked) return;
+
     const hostname = extractHostname(window.location);
+    if (!hostname) return;
 
     chrome.runtime.sendMessage(
       { action: "query", hostname },
       (response) => {
         if (chrome.runtime.lastError) {
-          // Background SW may not be ready — that's fine for stub
+          // Background SW may not be ready
           return;
         }
         if (response) {
+          // Check for auth_required before processing
+          if (response.action === "auth_result" && !response.authorized) {
+            showAuthRequiredIndicator();
+            return;
+          }
           handleQueryResponse(response);
         }
       }
@@ -227,32 +696,153 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
   }
 
   /**
-   * Handle responses from the background service worker.
+   * Handle query_result responses from the background service worker.
+   *
+   * - 0 items → no-op
+   * - 1 item  → auto-fill (request fields, apply match_rules, fill DOM)
+   * - 2+ items → send message to popup for picker selection
    *
    * @param {object} response
    */
   function handleQueryResponse(response) {
-    // Phase 1 stub: log matching items
-    if (response.action === "query_result" && response.items) {
-      console.log("[Vault CS] Found", response.items.length, "matching logins for", window.location.hostname);
+    if (response.action !== "query_result") return;
+
+    const items = response.items;
+    if (!items || !Array.isArray(items)) return;
+
+    const count = items.length;
+
+    if (count === 0) {
+      // No-op: zero matches, no visible action
+      console.log("[Vault CS] No matching logins for", window.location.hostname);
+      return;
+    }
+
+    if (count === 1) {
+      // Single match → auto-fill immediately
+      const item = items[0];
+
+      chrome.runtime.sendMessage(
+        {
+          action: "get_fields",
+          id: item.id,
+          fields: ["username", "password"],
+        },
+        (fieldsResponse) => {
+          if (chrome.runtime.lastError) return;
+
+          if (fieldsResponse?.action === "get_fields_result" && fieldsResponse.fields) {
+            fillCredentials(
+              fieldsResponse.fields,
+              item.match_rules,
+              document
+            );
+            console.log(
+              "[Vault CS] Auto-filled credentials for",
+              item.title || item.id
+            );
+          }
+        }
+      );
+    } else {
+      // Multiple matches → notify popup to show picker
+      console.log(
+        "[Vault CS] Multiple matches (",
+        count,
+        ") — picker required"
+      );
+
+      chrome.runtime.sendMessage({
+        action: "show_picker",
+        hostname: window.location.hostname,
+        items,
+      });
     }
   }
 
-  // Scan for forms when the DOM is ready
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", notifyBackground);
-  } else {
-    notifyBackground();
+  /**
+   * Scan the DOM for login forms and send queries for newly detected ones.
+   * Uses a WeakSet to deduplicate forms that have already been queried.
+   */
+  function scanAndQueryForms() {
+    if (_vaultLocked) return;
+
+    const forms = detectLoginForms(document);
+    for (const form of forms) {
+      // Deduplicate: only query each form (via its password input) once
+      if (_processedForms.has(form.passwordInput)) continue;
+      _processedForms.add(form.passwordInput);
+
+      notifyBackground();
+    }
   }
 
-  // Listen for messages from the background SW (e.g., fill_credentials, state_changed)
+  // --- DOMContentLoaded: scan initial page ---
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", scanAndQueryForms);
+  } else {
+    scanAndQueryForms();
+  }
+
+  // --- MutationObserver: detect dynamically injected forms (SPAs) ---
+  const _observer = new MutationObserver(() => {
+    // Debounce: rapid mutations (framework re-renders) are coalesced
+    if (_observer._pending) return;
+    _observer._pending = true;
+    requestAnimationFrame(() => {
+      _observer._pending = false;
+      scanAndQueryForms();
+    });
+  });
+
+  _observer.observe(document.body || document.documentElement, {
+    subtree: true,
+    childList: true,
+  });
+
+  // --- Message listener: handle fill_credentials, state_changed ---
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message.action === "state_changed") {
-      console.log("[Vault CS] State changed to:", message.state);
+      if (message.state === "locked") {
+        setVaultLockedState(true);
+        console.log("[Vault CS] Vault locked — extension passive");
+      } else if (message.state === "unlocked") {
+        setVaultLockedState(false);
+        // Re-scan forms now that vault is unlocked
+        scanAndQueryForms();
+        console.log("[Vault CS] Vault unlocked — resuming form detection");
+      } else if (message.state === "auth_required") {
+        // Auth required for current domain — show visual indicator
+        console.log("[Vault CS] Auth required for", window.location.hostname);
+        showAuthRequiredIndicator();
+      }
     }
+
     if (message.action === "fill_credentials") {
-      console.log("[Vault CS] Received fill_credentials (stub — full impl in Slice F)");
+      if (message.fields) {
+        fillCredentials(
+          message.fields,
+          message.match_rules ?? null,
+          document
+        );
+        console.log("[Vault CS] Filled credentials from picker selection");
+      }
     }
+
+    // Handle query responses — check for auth_result
+    if (message.action === "auth_result") {
+      if (!message.authorized) {
+        console.log("[Vault CS] Auth required for", window.location.hostname);
+        showAuthRequiredIndicator();
+      }
+    }
+
+    // Handle query_result — process matching items for auto-fill
+    if (message.action === "query_result") {
+      handleQueryResponse(message);
+      removeAuthRequiredIndicator();
+    }
+
     sendResponse?.({ received: true });
   });
 }

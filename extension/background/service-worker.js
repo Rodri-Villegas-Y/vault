@@ -22,6 +22,12 @@ const NM_HOST_NAME = "com.vault.app";
 /** Reconnect delay in milliseconds. */
 const RECONNECT_DELAY_MS = 5000;
 
+/** Auth retry interval in milliseconds — polls after receiving auth_required. */
+const AUTH_RETRY_INTERVAL_MS = 2000;
+
+/** Maximum number of auth retry attempts before giving up. */
+const AUTH_RETRY_MAX_ATTEMPTS = 30; // 60 seconds total (30 × 2s)
+
 // ---------------------------------------------------------------------------
 // Module-level state
 // ---------------------------------------------------------------------------
@@ -40,6 +46,9 @@ let pendingMessages = [];
 
 /** Reconnect timer ID. */
 let reconnectTimer = null;
+
+/** Auth retry state — tracks pending auth for a hostname. */
+let authRetryState = null; // { hostname, attempts, timerId }
 
 // ---------------------------------------------------------------------------
 // Public API (exported for testing)
@@ -205,10 +214,32 @@ export function handleNmPortMessage(response) {
 
     case "auth_result": {
       if (!response.authorized) {
+        // Emit auth_required state to content scripts
         broadcastToContentScripts({
           action: "state_changed",
           state: "auth_required",
         });
+
+        // Start auth retry polling if we have a pending hostname
+        if (currentDomain && !authRetryState) {
+          startAuthRetry(currentDomain);
+        }
+      } else {
+        // Auth succeeded — stop retry and process queued requests
+        stopAuthRetry();
+
+        // Re-query the current domain to get the now-authorized results
+        if (currentDomain) {
+          handleMessage(
+            { action: "query", hostname: currentDomain },
+            { tab: {} },
+            (response) => {
+              if (response && response.action === "query_result") {
+                broadcastToContentScripts(response);
+              }
+            }
+          );
+        }
       }
       break;
     }
@@ -250,6 +281,87 @@ export function handleNmPortDisconnect() {
 
   // Schedule reconnection
   scheduleReconnect();
+}
+
+// ---------------------------------------------------------------------------
+// Auth retry helpers (Slice G)
+// ---------------------------------------------------------------------------
+
+/**
+ * Start polling for authorization. The extension received `auth_required`
+ * when querying for a hostname. This polls the NM host every
+ * `AUTH_RETRY_INTERVAL_MS` until the user authorizes in the vault app.
+ *
+ * @param {string} hostname - The domain awaiting authorization.
+ */
+export function startAuthRetry(hostname) {
+  stopAuthRetry();
+
+  authRetryState = {
+    hostname,
+    attempts: 0,
+    timerId: null,
+  };
+
+  scheduleAuthRetry();
+}
+
+/**
+ * Schedule the next auth retry attempt. Called recursively until auth
+ * succeeds or max attempts are reached.
+ */
+function scheduleAuthRetry() {
+  if (!authRetryState) return;
+
+  authRetryState.timerId = setTimeout(() => {
+    if (!authRetryState) return;
+
+    authRetryState.attempts += 1;
+
+    if (authRetryState.attempts > AUTH_RETRY_MAX_ATTEMPTS) {
+      console.warn("[Vault SW] Auth retry max attempts reached for", authRetryState.hostname);
+      stopAuthRetry();
+      return;
+    }
+
+    // Re-send query to check if auth was granted
+    const hostname = authRetryState.hostname;
+    if (!nmPort) {
+      connectNmPort();
+    }
+
+    if (nmPort) {
+      try {
+        nmPort.postMessage(buildQuery(hostname));
+        // Schedule next attempt (even if this one might succeed,
+        // the response handler will stop the retry)
+        scheduleAuthRetry();
+      } catch (error) {
+        console.error("[Vault SW] Auth retry failed:", error);
+        scheduleAuthRetry();
+      }
+    } else {
+      scheduleAuthRetry();
+    }
+  }, AUTH_RETRY_INTERVAL_MS);
+}
+
+/**
+ * Stop the auth retry polling and clean up state.
+ */
+export function stopAuthRetry() {
+  if (authRetryState?.timerId !== null && authRetryState?.timerId !== undefined) {
+    clearTimeout(authRetryState.timerId);
+  }
+  authRetryState = null;
+}
+
+/**
+ * Get the current auth retry state (for testing).
+ * @returns {object|null}
+ */
+export function getAuthRetryState() {
+  return authRetryState;
 }
 
 // ---------------------------------------------------------------------------
