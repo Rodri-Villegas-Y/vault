@@ -14,11 +14,13 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use tauri::Emitter;
 
 use crate::clipboard::guarded_copy;
 use crate::crypto::{self, Argon2Params, PasswordGenOptions};
 use crate::db::{self, ItemDetail, VaultMeta};
 use crate::format;
+use crate::pipe_server;
 use crate::session::{
     config_from_meta, now_unix_secs, params_from_meta, AppSession, LockKind, LockSessionKind,
     VaultError, VaultState, MAX_CLIPBOARD_CLEAR_SEC, MIN_CLIPBOARD_CLEAR_SEC, MIN_MASTER_PW_LEN,
@@ -95,6 +97,21 @@ pub struct BackupInfo {
 pub struct IdlingPayload {
     pub idle_secs: u64,
     pub timeout_secs: u32,
+}
+
+/// A login item suggestion returned by `search_logins_by_hostname`.
+/// Includes decrypted title and match_rules for the content script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginSuggestion {
+    pub id: String,
+    pub title: String,
+    pub match_rules: Option<String>,
+}
+
+/// Decrypted field values returned by `get_login_fields_by_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldValues {
+    pub fields: HashMap<String, String>,
 }
 
 /// Outcome of [`copy_field_inner`]: the shared clipboard-ownership handle plus
@@ -580,6 +597,8 @@ pub fn create_item_inner(
     category: String,
     fields: HashMap<String, String>,
 ) -> Result<String, VaultError> {
+    // Validate match_rules if provided
+    validate_match_rules_in_fields(&fields).map_err(VaultError::InvalidConfig)?;
     let now = now_unix_secs();
     let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
     let dek = sess.dek.as_slice().to_vec();
@@ -597,6 +616,8 @@ pub fn update_item_inner(
     id: String,
     fields: HashMap<String, String>,
 ) -> Result<(), VaultError> {
+    // Validate match_rules if provided
+    validate_match_rules_in_fields(&fields).map_err(VaultError::InvalidConfig)?;
     let now = now_unix_secs();
     let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
     let dek = sess.dek.as_slice().to_vec();
@@ -945,6 +966,515 @@ pub fn clear_quick_wrap_inner(
     }
 }
 
+// ===========================================================================
+// Match rules validation (Slice C)
+// ===========================================================================
+
+/// Valid selector kinds for match rules.
+const VALID_SELECTOR_KINDS: &[&str] = &["name", "id", "autocomplete", "placeholder", "type"];
+
+/// Valid field keys in match rules.
+const VALID_FIELD_KEYS: &[&str] = &["username", "password"];
+
+/// Validate a match_rules JSON string. Returns `Ok(())` on success or an error
+/// message string on failure. Error messages are in Spanish.
+pub fn validate_match_rules(json: &str) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("JSON inválido: {e}"))?;
+
+    let obj = value.as_object().ok_or_else(|| {
+        "match_rules debe ser un objeto JSON".to_string()
+    })?;
+
+    // Validate field keys
+    for key in obj.keys() {
+        if !VALID_FIELD_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "Campo no reconocido: {key}. Solo 'username' y 'password' son válidos."
+            ));
+        }
+    }
+
+    // Validate each field's selectors
+    for key in VALID_FIELD_KEYS {
+        if let Some(field_val) = obj.get(*key) {
+            let field_obj = field_val.as_object().ok_or_else(|| {
+                format!("El valor de '{key}' debe ser un objeto")
+            })?;
+
+            let selectors = field_obj.get("selectors").and_then(|v| v.as_array()).ok_or_else(|| {
+                format!("'{key}' debe contener un array 'selectors'")
+            })?;
+
+            if selectors.is_empty() {
+                return Err(format!(
+                    "'{key}' debe tener al menos un selector"
+                ));
+            }
+
+            for (i, sel) in selectors.iter().enumerate() {
+                let sel_obj = sel.as_object().ok_or_else(|| {
+                    format!("El selector {i} debe ser un objeto")
+                })?;
+
+                let kind = sel_obj.get("kind").and_then(|v| v.as_str()).ok_or_else(|| {
+                    format!("El selector {i} debe tener un campo 'kind' de tipo string")
+                })?;
+
+                if !VALID_SELECTOR_KINDS.contains(&kind) {
+                    return Err(format!(
+                        "Tipo de selector no válido: {kind}"
+                    ));
+                }
+
+                let value = sel_obj.get("value").and_then(|v| v.as_str()).ok_or_else(|| {
+                    format!("El selector {i} debe tener un campo 'value' de tipo string")
+                })?;
+
+                if value.trim().is_empty() {
+                    return Err("El valor del selector no puede estar vacío".to_string());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Call `validate_match_rules` if `fields` contains a "match_rules" entry.
+/// Returns `Ok(())` if no match_rules field is present.
+pub fn validate_match_rules_in_fields(fields: &HashMap<String, String>) -> Result<(), String> {
+    if let Some(mr) = fields.get("match_rules") {
+        if !mr.is_empty() {
+            validate_match_rules(mr)?;
+        }
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// Extension registry registration (Slice H.5)
+// ===========================================================================
+
+/// Register the NM host with the browser via Windows registry keys and
+/// NM host manifest JSON. This is the fallback path for when the installer
+/// post-install script fails or the user reinstalls the extension.
+///
+/// On Windows:
+/// 1. Writes `com.vault.app.json` manifest to the vault app data directory
+/// 2. Writes Chrome registry key: `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.vault.app`
+/// 3. Writes Firefox registry key: `HKCU\Software\Mozilla\NativeMessagingHosts\com.vault.app`
+///
+/// On non-Windows: returns an error (NM host is Windows-only in Phase 1).
+pub fn register_extension_browser_inner(state: &VaultState) -> Result<String, VaultError> {
+    #[cfg(not(windows))]
+    {
+        return Err(VaultError::InvalidConfig(
+            "El registro de la extensión solo es compatible con Windows.".into(),
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        // 1. Determine NM host binary path
+        let nm_host_path = resolve_nm_host_path()?;
+
+        // 2. Write NM host manifest JSON to vault dir
+        let manifest_path = state.vault_dir.join("com.vault.app.json");
+        write_nm_host_manifest(&manifest_path, &nm_host_path)
+            .map_err(|e| VaultError::Io(format!("no se pudo escribir el manifiesto: {e}")))?;
+
+        // 3. Write registry keys
+        let manifest_str = manifest_path.to_string_lossy().to_string();
+
+        // Chrome
+        run_reg_add(
+            r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.vault.app",
+            &manifest_str,
+        )
+        .map_err(|e| VaultError::Io(format!("no se pudo registrar en Chrome: {e}")))?;
+
+        // Firefox
+        run_reg_add(
+            r"HKCU\Software\Mozilla\NativeMessagingHosts\com.vault.app",
+            &manifest_str,
+        )
+        .map_err(|e| VaultError::Io(format!("no se pudo registrar en Firefox: {e}")))?;
+
+        Ok(format!(
+            "Extensión registrada. Manifiesto: {}",
+            manifest_str
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn resolve_nm_host_path() -> Result<std::path::PathBuf, VaultError> {
+    // Try to find the NM host binary. Priority:
+    // 1. Same directory as the current executable (Tauri install dir)
+    // 2. Development location: src-tauri/native-host/target/release/
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| VaultError::Io(format!("no se pudo determinar ruta del ejecutable: {e}")))?;
+
+    let exe_dir = current_exe.parent().unwrap_or(std::path::Path::new("."));
+
+    let candidates = [
+        exe_dir.join("vault-nm-host.exe"),
+        exe_dir.join("binaries").join("vault-nm-host-x86_64-pc-windows-msvc.exe"),
+        std::path::PathBuf::from(
+            r"C:\Program Files\Vault\vault-nm-host.exe",
+        ),
+        std::path::PathBuf::from(
+            format!(
+                "{}\\Programs\\Vault\\vault-nm-host.exe",
+                std::env::var("LOCALAPPDATA").unwrap_or_default()
+            ),
+        ),
+    ];
+
+    for candidate in &candidates {
+        if candidate.exists() {
+            return Ok(candidate.clone());
+        }
+    }
+
+    Err(VaultError::Io(
+        "No se encontró vault-nm-host.exe. Compilá el NM host con 'cargo build -p vault-nm-host --release'.".into(),
+    ))
+}
+
+#[cfg(windows)]
+pub fn write_nm_host_manifest(manifest_path: &std::path::Path, nm_host_path: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+
+    let manifest = serde_json::json!({
+        "name": "com.vault.app",
+        "description": "Vault Native Messaging Host — puente seguro al administrador de contraseñas Vault",
+        "path": nm_host_path.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": [
+            "chrome-extension://PLACEHOLDER_CHROME_EXTENSION_ID/"
+        ],
+        "allowed_extensions": [
+            "vault@vault.local"
+        ]
+    });
+
+    let json_str = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("JSON error: {e}"))?;
+
+    // Ensure parent directory exists
+    if let Some(parent) = manifest_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("no se pudo crear directorio: {e}"))?;
+    }
+
+    let mut file = std::fs::File::create(manifest_path)
+        .map_err(|e| format!("no se pudo crear archivo: {e}"))?;
+    file.write_all(json_str.as_bytes())
+        .map_err(|e| format!("no se pudo escribir archivo: {e}"))?;
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_reg_add(key_path: &str, value: &str) -> Result<(), String> {
+    use std::process::Command;
+
+    let output = Command::new("reg.exe")
+        .args(["add", key_path, "/ve", "/d", value, "/f"])
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar reg.exe: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("reg.exe error: {stderr}"))
+    }
+}
+
+// ===========================================================================
+// Extension services (Slice G — PIN-per-domain authorization)
+// ===========================================================================
+
+/// `authorize_extension_domain`. Verifies the quick-PIN against the session's
+/// `quick_wrap`. On success, inserts `(hostname, Instant::now())` into
+/// `auth_tokens` and returns `true`. On wrong PIN, returns `false`. If no
+/// quick-PIN is configured, returns an error suggesting the user configure one.
+pub fn authorize_extension_domain_inner(
+    state: &mut VaultState,
+    hostname: &str,
+    pin: &str,
+) -> Result<bool, VaultError> {
+    // Session must be unlocked
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+
+    let quick_wrap = match &sess.quick_wrap {
+        Some(w) => w,
+        None => {
+            return Err(VaultError::InvalidConfig(
+                "Configurar PIN rápido en la app antes de usar la extensión.".into(),
+            ));
+        }
+    };
+
+    // Validate PIN shape before crypto
+    if pin.len() < 4 || pin.len() > 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(false);
+    }
+
+    let quick_kek = crypto::derive_quick_kek(pin.as_bytes(), &sess.quick_salt)?;
+    match crypto::unwrap_dek(quick_wrap.as_slice(), quick_kek.as_slice()) {
+        Ok(_) => {
+            state
+                .auth_tokens
+                .insert(hostname.to_string(), std::time::Instant::now());
+            state.quick_failure.reset();
+            Ok(true)
+        }
+        Err(_) => {
+            state.quick_failure.record_failure();
+            Ok(false)
+        }
+    }
+}
+
+// ===========================================================================
+// Extension services (Slice D — search + get_fields commands)
+// ===========================================================================
+
+/// `search_logins_by_hostname`. Requires an unlocked session (needs DEK to
+/// decrypt the url field). Scans all login items and returns matching
+/// suggestions with decrypted titles and match_rules.
+pub fn search_logins_by_hostname_inner(
+    state: &mut VaultState,
+    hostname: &str,
+) -> Result<Vec<LoginSuggestion>, VaultError> {
+    let now = now_unix_secs();
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let items = db::search_by_hostname(conn, &dek, hostname)?;
+    bump_activity(state, now);
+    Ok(items
+        .into_iter()
+        .map(|item| LoginSuggestion {
+            id: item.id,
+            title: item.title,
+            match_rules: item.match_rules,
+        })
+        .collect())
+}
+
+/// `get_login_fields_by_id`. Decrypts only the requested fields for a single
+/// item and returns them as a `FieldValues` map. Requires unlocked session.
+pub fn get_login_fields_inner(
+    state: &mut VaultState,
+    item_id: &str,
+    fields: Vec<String>,
+) -> Result<FieldValues, VaultError> {
+    let now = now_unix_secs();
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let result = db::get_login_fields(conn, &dek, item_id, &fields)?;
+    bump_activity(state, now);
+    Ok(FieldValues { fields: result })
+}
+
+// ===========================================================================
+// Extension services (Slice B — pipe server + NM host lifecycle)
+// ===========================================================================
+
+/// Start the named pipe server for NM host communication.
+///
+/// Called after a successful vault unlock. Reads (or generates) the NM token,
+/// creates the named pipe server with a dispatch closure that captures
+/// `Arc<Mutex<VaultState>>`, and stores the handle in `VaultState`.
+///
+/// The `app_handle` is captured so the dispatch closure can emit Tauri events
+/// (e.g., `vault://external-auth-request` for the PIN-per-domain auth flow).
+pub fn start_pipe_server(
+    state: &mut VaultState,
+    vault_arc: std::sync::Arc<std::sync::Mutex<crate::session::VaultState>>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), VaultError> {
+    use crate::pipe_server::{BridgeRequest, BridgeResponse, DispatchFn, LoginSuggestion};
+
+    let token = pipe_server::ensure_nm_token(&state.vault_dir)
+        .map_err(|e| VaultError::Io(e.to_string()))?;
+
+    let dispatch: DispatchFn = std::sync::Arc::new(move |request: BridgeRequest| -> BridgeResponse {
+        let s = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
+        match request {
+            BridgeRequest::Ping => BridgeResponse::Pong,
+            BridgeRequest::Query { hostname } => {
+                // Require unlocked session (DEK is needed to decrypt url field)
+                let sess = match s.session.as_ref() {
+                    Some(sess) => sess,
+                    None => {
+                        return BridgeResponse::Error {
+                            message: "Vault locked".into(),
+                        };
+                    }
+                };
+                let dek = sess.dek.as_slice().to_vec();
+                let conn = match s.conn.as_ref() {
+                    Some(c) => c,
+                    None => {
+                        return BridgeResponse::Error {
+                            message: "No database connection".into(),
+                        };
+                    }
+                };
+                match crate::db::search_by_hostname(conn, &dek, &hostname) {
+                    Ok(items) => {
+                        // --- Slice G: PIN-per-domain auth check ---
+                        // If we found matching items but the hostname is not
+                        // authorized, emit the auth-request event and return
+                        // AuthResult instead of QueryResult.
+                        if !items.is_empty() && !s.auth_tokens.contains_key(&hostname) {
+                            // Drop the lock before emitting event (event emission
+                            // shouldn't hold the mutex)
+                            let item_title = items[0].title.clone();
+                            drop(s);
+
+                            let _ = app_handle.emit(
+                                crate::EVENT_EXTERNAL_AUTH_REQUEST,
+                                crate::ExternalAuthRequestPayload {
+                                    hostname: hostname.clone(),
+                                    item_title,
+                                },
+                            );
+
+                            return BridgeResponse::AuthResult {
+                                authorized: false,
+                            };
+                        }
+
+                        let suggestions: Vec<LoginSuggestion> = items
+                            .into_iter()
+                            .map(|item| LoginSuggestion {
+                                id: item.id,
+                                title: item.title,
+                                match_rules: item.match_rules,
+                            })
+                            .collect();
+                        BridgeResponse::QueryResult {
+                            items: suggestions,
+                        }
+                    }
+                    Err(e) => BridgeResponse::Error {
+                        message: format!("query error: {e}"),
+                    },
+                }
+            }
+            BridgeRequest::GetFields {
+                item_id,
+                fields: requested_fields,
+            } => {
+                let sess = match s.session.as_ref() {
+                    Some(sess) => sess,
+                    None => {
+                        return BridgeResponse::Error {
+                            message: "Vault locked".into(),
+                        };
+                    }
+                };
+                let dek = sess.dek.as_slice().to_vec();
+                let conn = match s.conn.as_ref() {
+                    Some(c) => c,
+                    None => {
+                        return BridgeResponse::Error {
+                            message: "No database connection".into(),
+                        };
+                    }
+                };
+                match crate::db::get_login_fields(conn, &dek, &item_id, &requested_fields) {
+                    Ok(fields) => BridgeResponse::FieldValues { fields },
+                    Err(e) => BridgeResponse::Error {
+                        message: format!("get_fields error: {e}"),
+                    },
+                }
+            }
+            BridgeRequest::Authorize { hostname, pin } => {
+                // Pipe-level authorize: extension can send PIN directly through
+                // the NM host bridge for authorization.
+                let sess = match s.session.as_ref() {
+                    Some(sess) => sess,
+                    None => {
+                        return BridgeResponse::Error {
+                            message: "Vault locked".into(),
+                        };
+                    }
+                };
+
+                let quick_wrap = match &sess.quick_wrap {
+                    Some(w) => w,
+                    None => {
+                        return BridgeResponse::Error {
+                            message: "Configurar PIN rápido en la app antes de usar la extensión."
+                                .into(),
+                        };
+                    }
+                };
+
+                let quick_salt = sess.quick_salt;
+                // Drop the session borrow before derive_quick_kek (which needs &[u8])
+                let wrap_bytes = quick_wrap.clone();
+                let _ = sess;
+                // We need to re-lock for mutation. Use the vault_arc.
+                drop(s);
+
+                let authorized = match crate::crypto::derive_quick_kek(
+                    pin.as_bytes(),
+                    &quick_salt,
+                ) {
+                    Ok(quick_kek) => crate::crypto::unwrap_dek(
+                        wrap_bytes.as_slice(),
+                        quick_kek.as_slice(),
+                    )
+                    .is_ok(),
+                    Err(_) => false,
+                };
+
+                // Re-lock to mutate state
+                {
+                    let mut s2 = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    if authorized {
+                        s2.auth_tokens
+                            .insert(hostname.clone(), std::time::Instant::now());
+                        s2.quick_failure.reset();
+
+                        let _ = app_handle.emit(
+                            crate::EVENT_EXTERNAL_AUTHORIZED,
+                            crate::ExternalAuthRequestPayload {
+                                hostname: hostname.clone(),
+                                item_title: String::new(),
+                            },
+                        );
+                    } else {
+                        s2.quick_failure.record_failure();
+                    }
+                }
+
+                BridgeResponse::AuthResult { authorized }
+            }
+        }
+    });
+
+    let handle = pipe_server::create_pipe_server(
+        pipe_server::DEFAULT_PIPE_NAME,
+        token,
+        dispatch,
+    )
+    .map_err(|e| VaultError::Io(e.to_string()))?;
+    state.pipe_server = Some(handle);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1249,5 +1779,267 @@ mod tests {
             matches!(&result.unwrap_err(), VaultError::Locked),
             "fully-locked clear must yield Locked"
         );
+    }
+
+    // =========================================================================
+    // Slice C: Match rules field tests (RED — must fail before implementation)
+    // =========================================================================
+
+    const MATCH_RULES_JSON: &str = r#"{"username":{"selectors":[{"kind":"name","value":"email"}]},"password":{"selectors":[{"kind":"type","value":"password"}]}}"#;
+
+    /// Helper: create a login item with optional match_rules field.
+    fn create_login_with_fields(
+        state: &mut VaultState,
+        extra_fields: Vec<(&str, &str)>,
+    ) -> String {
+        let mut fields: HashMap<String, String> = [
+            ("title".to_string(), "GitHub".to_string()),
+            ("url".to_string(), "https://github.com".to_string()),
+            ("username".to_string(), "alice".to_string()),
+            ("password".to_string(), "s3cret".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        for (k, v) in extra_fields {
+            fields.insert(k.to_string(), v.to_string());
+        }
+        create_item_inner(state, "login".to_string(), fields).unwrap()
+    }
+
+    #[test]
+    fn test_create_login_with_match_rules() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(
+            &mut state, "correct horse battery staple", &fast_params(),
+        ).unwrap();
+
+        let id = create_login_with_fields(&mut state, vec![("match_rules", MATCH_RULES_JSON)]);
+
+        let detail = get_item_inner(&mut state, id).unwrap();
+        let mr = detail.fields.get("match_rules");
+        assert!(mr.is_some(), "match_rules must be present in decrypted fields");
+        assert_eq!(mr.unwrap(), MATCH_RULES_JSON, "match_rules JSON must round-trip intact");
+    }
+
+    #[test]
+    fn test_login_without_match_rules_is_null() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(
+            &mut state, "correct horse battery staple", &fast_params(),
+        ).unwrap();
+
+        let id = create_login_with_fields(&mut state, vec![]);
+
+        let detail = get_item_inner(&mut state, id).unwrap();
+        assert!(
+            !detail.fields.contains_key("match_rules"),
+            "match_rules key must be absent when not provided"
+        );
+    }
+
+    #[test]
+    fn test_match_rules_survives_lock_unlock() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        let pw = "correct horse battery staple";
+        setup_vault_with_params(&mut state, pw, &fast_params()).unwrap();
+
+        let id = create_login_with_fields(&mut state, vec![("match_rules", MATCH_RULES_JSON)]);
+
+        // Lock
+        lock_vault_inner(&mut state).unwrap();
+        assert_eq!(state.lock_kind(), LockKind::FullyLocked);
+
+        // Unlock
+        unlock_vault_inner(&mut state, pw, None).unwrap();
+        assert_eq!(state.lock_kind(), LockKind::Unlocked);
+
+        // Verify match_rules survived
+        let detail = get_item_inner(&mut state, id).unwrap();
+        let mr = detail.fields.get("match_rules");
+        assert!(mr.is_some(), "match_rules must survive lock/unlock");
+        assert_eq!(mr.unwrap(), MATCH_RULES_JSON, "match_rules JSON must survive lock/unlock");
+    }
+
+    #[test]
+    fn test_match_rules_survives_export_import() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        let pw = "correct horse battery staple";
+        setup_vault_with_params(&mut state, pw, &fast_params()).unwrap();
+
+        let _id = create_login_with_fields(&mut state, vec![("match_rules", MATCH_RULES_JSON)]);
+
+        // Export to a temp path
+        let export_path = dir.path().join("export.vault");
+        let export_path_str = export_path.to_string_lossy().to_string();
+        export_vault_inner(&mut state, export_path_str, pw.to_string()).unwrap();
+
+        // Create a second vault state for import
+        let import_dir = TestDir::new();
+        let mut import_state = VaultState::new(import_dir.path().to_path_buf(), Arc::new(TestClipboard));
+
+        // Import
+        import_vault_inner(&mut import_state, export_path.to_string_lossy().to_string(), pw.to_string()).unwrap();
+
+        // The imported vault has a different UUID, so we need to search for the item by title
+        let items = list_items_inner(&mut import_state, Some("login".to_string())).unwrap();
+        let imported = items.iter().find(|i| i.title == "GitHub").expect("imported item must exist");
+
+        let detail = get_item_inner(&mut import_state, imported.id.clone()).unwrap();
+        let mr = detail.fields.get("match_rules");
+        assert!(mr.is_some(), "match_rules must survive export/import");
+        assert_eq!(mr.unwrap(), MATCH_RULES_JSON, "match_rules JSON must survive export/import");
+    }
+
+    // =========================================================================
+    // Slice G: PIN-per-Domain Authorization tests (RED)
+    // =========================================================================
+
+    /// Helper: set up an unlocked vault with a known quick-PIN, then create
+    /// a login item at a given URL. Returns the state + the login item id.
+    fn setup_unlocked_with_login(
+        quick_pin: &str,
+        url: &str,
+    ) -> (VaultState, String) {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params_and_quick_pin(
+            &mut state, "correct horse battery staple", Some(quick_pin), &fast_params(),
+        ).unwrap();
+        let fields: HashMap<String, String> = [
+            ("title".to_string(), "GitHub Personal".to_string()),
+            ("url".to_string(), url.to_string()),
+            ("username".to_string(), "alice".to_string()),
+            ("password".to_string(), "s3cret".to_string()),
+        ].into_iter().collect();
+        let item_id = create_item_inner(&mut state, "login".to_string(), fields).unwrap();
+        (state, item_id)
+    }
+
+    #[test]
+    fn test_authorize_domain_with_valid_pin() {
+        let (mut state, _item_id) = setup_unlocked_with_login("123456", "https://github.com");
+
+        assert!(state.auth_tokens.is_empty(), "auth_tokens must start empty");
+
+        let result = authorize_extension_domain_inner(&mut state, "github.com", "123456");
+        assert!(result.is_ok(), "valid PIN must authorize domain");
+        assert!(result.unwrap(), "authorization must return true");
+
+        assert!(state.auth_tokens.contains_key("github.com"), "auth_tokens must contain authorized hostname");
+        assert!(state.auth_tokens.len() == 1);
+    }
+
+    #[test]
+    fn test_authorize_domain_with_wrong_pin() {
+        let (mut state, _item_id) = setup_unlocked_with_login("123456", "https://github.com");
+
+        assert!(state.auth_tokens.is_empty());
+
+        let result = authorize_extension_domain_inner(&mut state, "github.com", "999999");
+        // Wrong PIN should return false, not an error
+        assert!(result.is_ok(), "wrong PIN should not be an Err — it returns false");
+        assert!(!result.unwrap(), "wrong PIN must return false");
+
+        assert!(
+            state.auth_tokens.is_empty(),
+            "auth_tokens must remain empty after wrong PIN"
+        );
+        // Quick-pin rate-limit should have incremented
+        assert_eq!(state.quick_failure.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn test_authorize_domain_rejects_when_no_quick_pin_set() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(
+            &mut state, "correct horse battery staple", &fast_params(),
+        ).unwrap();
+        // No quick_pin set — quick_wrap is None
+
+        let result = authorize_extension_domain_inner(&mut state, "github.com", "123456");
+        assert!(result.is_err(), "must reject when no quick_pin configured");
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("Configurar PIN rápido"),
+            "error must mention PIN configuration: {err}"
+        );
+    }
+
+    #[test]
+    fn test_authorize_domain_requires_unlocked_session() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params_and_quick_pin(
+            &mut state, "correct horse battery staple", Some("123456"), &fast_params(),
+        ).unwrap();
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
+
+        let result = authorize_extension_domain_inner(&mut state, "github.com", "123456");
+        assert!(result.is_err(), "must reject when locked");
+        assert!(matches!(result.unwrap_err(), VaultError::Locked));
+    }
+
+    #[test]
+    fn test_auth_tokens_cleared_on_lock_with_domain_authorized() {
+        let (mut state, _item_id) = setup_unlocked_with_login("123456", "https://github.com");
+
+        // Authorize domain first
+        authorize_extension_domain_inner(&mut state, "github.com", "123456").unwrap();
+        assert!(state.auth_tokens.contains_key("github.com"));
+
+        // Full lock
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
+        assert!(state.auth_tokens.is_empty(), "auth_tokens must be cleared on full lock");
+    }
+
+    // =========================================================================
+    // Slice C: Match rules validation tests (RED)
+    // =========================================================================
+
+    #[test]
+    fn test_match_rules_validation_valid() {
+        // Valid JSON should pass validation
+        let valid = r#"{"username":{"selectors":[{"kind":"name","value":"email"}]},"password":{"selectors":[{"kind":"type","value":"password"}]}}"#;
+        assert!(validate_match_rules(valid).is_ok(), "valid match_rules must pass");
+    }
+
+    #[test]
+    fn test_match_rules_validation_invalid_kind() {
+        let invalid = r#"{"username":{"selectors":[{"kind":"css","value":"email"}]}}"#;
+        let err = validate_match_rules(invalid).unwrap_err();
+        assert!(err.contains("Tipo de selector no válido"), "should reject invalid kind");
+    }
+
+    #[test]
+    fn test_match_rules_validation_empty_selectors() {
+        let empty = r#"{"username":{"selectors":[]}}"#;
+        let err = validate_match_rules(empty).unwrap_err();
+        assert!(err.contains("al menos un selector"), "should reject empty selectors: {err}");
+    }
+
+    #[test]
+    fn test_match_rules_validation_unknown_field() {
+        let unknown = r#"{"email":{"selectors":[{"kind":"name","value":"email"}]}}"#;
+        let err = validate_match_rules(unknown).unwrap_err();
+        assert!(err.contains("Campo no reconocido"), "should reject unknown field key");
+    }
+
+    #[test]
+    fn test_match_rules_validation_empty_value() {
+        let empty_val = r#"{"username":{"selectors":[{"kind":"name","value":""}]}}"#;
+        let err = validate_match_rules(empty_val).unwrap_err();
+        assert!(err.contains("vacío"), "should reject empty selector value");
+    }
+
+    #[test]
+    fn test_match_rules_validation_malformed_json() {
+        let malformed = "not-json-at-all";
+        let err = validate_match_rules(malformed).unwrap_err();
+        assert!(err.contains("JSON"), "should reject malformed JSON");
     }
 }

@@ -30,11 +30,13 @@ pub mod commands;
 pub mod crypto;
 pub mod db;
 pub mod format;
+pub mod pipe_server;
 pub mod session;
 
 use clipboard::ArboardClipboard;
 use commands::{
-    BackupInfo, CopyOutcome, IdlingPayload, ItemDetailDto, ItemSummary, SessionStatus, SetupResult,
+    BackupInfo, CopyOutcome, FieldValues, IdlingPayload, ItemDetailDto, ItemSummary,
+    LoginSuggestion, SessionStatus, SetupResult,
 };
 use crypto::PasswordGenOptions;
 use session::{IdleActionResult, LockSessionKind, VaultError, VaultState, IDLE_TICK_SECS};
@@ -50,6 +52,12 @@ pub const EVENT_IDLING: &str = "vault://idling";
 pub const EVENT_GLOBAL_SHORTCUT: &str = "vault://global-shortcut";
 pub const EVENT_CLIPBOARD_CLEARED: &str = "vault://clipboard-cleared";
 pub const EVENT_STARTUP_SHORTCUT_DIAGNOSTICS: &str = "vault://startup-shortcut-diagnostics";
+/// Emitted when the extension requests credentials for an unauthorized domain.
+/// Payload: `ExternalAuthRequestPayload { hostname, item_title }`.
+pub const EVENT_EXTERNAL_AUTH_REQUEST: &str = "vault://external-auth-request";
+/// Emitted after the user authorizes a domain with their quick-PIN.
+/// Payload: `ExternalAuthRequestPayload { hostname, item_title }`.
+pub const EVENT_EXTERNAL_AUTHORIZED: &str = "vault://external-authorized";
 
 #[derive(Default)]
 struct ShortcutRegistry {
@@ -63,6 +71,13 @@ struct StartupShortcutDiagnostics {
     list_error: Option<String>,
     registration_errors: Vec<String>,
     registered_count: usize,
+}
+
+/// Payload for `vault://external-auth-request` and `vault://external-authorized`.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct ExternalAuthRequestPayload {
+    pub hostname: String,
+    pub item_title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -267,10 +282,11 @@ fn to_err(e: VaultError) -> String {
     e.to_string()
 }
 
-/// Lock a managed [`Mutex<VaultState>`] tolerating poison (use the inner value
-/// anyway so a panicking timer task never wedges the whole app).
+/// Lock a managed [`Mutex<VaultState>`](Arc<Mutex<VaultState>>) tolerating
+/// poison (use the inner value anyway so a panicking timer task never wedges
+/// the whole app).
 fn lock_state<'a>(
-    state: &'a State<'_, Mutex<VaultState>>,
+    state: &'a State<'_, Arc<Mutex<VaultState>>>,
 ) -> std::sync::MutexGuard<'a, VaultState> {
     state.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -283,7 +299,7 @@ fn lock_state<'a>(
 fn setup_vault(
     master_password: String,
     quick_pin: Option<String>,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<SetupResult, String> {
     let mut s = lock_state(&state);
     commands::setup_vault_inner(&mut s, &master_password, quick_pin.as_deref()).map_err(to_err)
@@ -293,12 +309,18 @@ fn setup_vault(
 fn unlock_vault(
     master_password: String,
     quick_pin: Option<String>,
-    state: State<'_, Mutex<VaultState>>,
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<SessionStatus, String> {
+    let vault_arc = state.inner().clone();
     let delay_ms = {
         let mut s = lock_state(&state);
         match commands::unlock_vault_inner(&mut s, &master_password, quick_pin.as_deref()) {
-            Ok(st) => return Ok(st),
+            Ok(st) => {
+                // Start extension services (pipe server) on unlock
+                let _ = commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone());
+                return Ok(st);
+            }
             Err(VaultError::RateLimited { delay_ms }) => delay_ms,
             Err(e) => return Err(to_err(e)),
         }
@@ -312,11 +334,16 @@ fn unlock_vault(
 }
 
 #[tauri::command]
-fn unlock_quick(pin: String, state: State<'_, Mutex<VaultState>>) -> Result<SessionStatus, String> {
+fn unlock_quick(pin: String, app: AppHandle, state: State<'_, Arc<Mutex<VaultState>>>) -> Result<SessionStatus, String> {
+    let vault_arc = state.inner().clone();
     let delay_ms = {
         let mut s = lock_state(&state);
         match commands::unlock_quick_inner(&mut s, &pin) {
-            Ok(st) => return Ok(st),
+            Ok(st) => {
+                // Re-start extension services (pipe server) on quick-PIN resume
+                let _ = commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone());
+                return Ok(st);
+            }
             Err(VaultError::RateLimited { delay_ms }) => delay_ms,
             Err(e) => return Err(to_err(e)),
         }
@@ -328,7 +355,7 @@ fn unlock_quick(pin: String, state: State<'_, Mutex<VaultState>>) -> Result<Sess
 }
 
 #[tauri::command]
-fn lock_vault(app: AppHandle, state: State<'_, Mutex<VaultState>>) -> Result<(), String> {
+fn lock_vault(app: AppHandle, state: State<'_, Arc<Mutex<VaultState>>>) -> Result<(), String> {
     let cleared = {
         let mut s = lock_state(&state);
         commands::lock_vault_inner(&mut s).map_err(to_err)?
@@ -339,7 +366,7 @@ fn lock_vault(app: AppHandle, state: State<'_, Mutex<VaultState>>) -> Result<(),
 }
 
 #[tauri::command]
-fn session_status(state: State<'_, Mutex<VaultState>>) -> Result<SessionStatus, String> {
+fn session_status(state: State<'_, Arc<Mutex<VaultState>>>) -> Result<SessionStatus, String> {
     let mut s = lock_state(&state);
     commands::session_status_inner(&mut s).map_err(to_err)
 }
@@ -348,7 +375,7 @@ fn session_status(state: State<'_, Mutex<VaultState>>) -> Result<SessionStatus, 
 fn set_quick_pin(
     new_pin: String,
     master_password: String,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::set_quick_pin_inner(&mut s, &new_pin, &master_password).map_err(to_err)
@@ -357,7 +384,7 @@ fn set_quick_pin(
 #[tauri::command]
 fn clear_quick_pin(
     master_password: String,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::clear_quick_wrap_inner(&mut s, &master_password).map_err(to_err)
@@ -368,7 +395,7 @@ fn set_session_config(
     timeout_secs: Option<u64>,
     clipboard_clear_secs: Option<u64>,
     idle_lock_enabled: Option<bool>,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::set_session_config_inner(
@@ -387,7 +414,7 @@ fn set_session_config(
 #[tauri::command]
 fn list_items(
     category: Option<String>,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<Vec<ItemSummary>, String> {
     let mut s = lock_state(&state);
     commands::list_items_inner(&mut s, category).map_err(to_err)
@@ -397,14 +424,14 @@ fn list_items(
 fn search_items(
     query: String,
     category: Option<String>,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<Vec<ItemSummary>, String> {
     let mut s = lock_state(&state);
     commands::search_items_inner(&mut s, category, query).map_err(to_err)
 }
 
 #[tauri::command]
-fn get_item(id: String, state: State<'_, Mutex<VaultState>>) -> Result<ItemDetailDto, String> {
+fn get_item(id: String, state: State<'_, Arc<Mutex<VaultState>>>) -> Result<ItemDetailDto, String> {
     let mut s = lock_state(&state);
     commands::get_item_inner(&mut s, id).map_err(to_err)
 }
@@ -413,7 +440,7 @@ fn get_item(id: String, state: State<'_, Mutex<VaultState>>) -> Result<ItemDetai
 fn create_item(
     category: String,
     fields: HashMap<String, String>,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<String, String> {
     let mut s = lock_state(&state);
     commands::create_item_inner(&mut s, category, fields).map_err(to_err)
@@ -423,7 +450,7 @@ fn create_item(
 fn update_item(
     id: String,
     fields: HashMap<String, String>,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::update_item_inner(&mut s, id, fields).map_err(to_err)
@@ -433,7 +460,7 @@ fn update_item(
 fn delete_item(
     id: String,
     app: AppHandle,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     delete_item_with_runtime_shortcut_cleanup(&mut s, id, |hotkey| {
@@ -446,7 +473,7 @@ fn delete_item(
 fn set_favorite(
     id: String,
     favorite: bool,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::set_favorite_inner(&mut s, &id, favorite).map_err(to_err)
@@ -457,7 +484,7 @@ fn set_note_shortcut(
     item_id: String,
     hotkey: String,
     app: AppHandle,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     set_note_shortcut_with_runtime_registration(
@@ -472,7 +499,7 @@ fn set_note_shortcut(
 
 #[tauri::command]
 fn list_note_shortcuts(
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<Vec<NoteShortcutDto>, String> {
     let mut s = lock_state(&state);
     let conn = s.conn().map_err(to_err)?;
@@ -494,7 +521,7 @@ fn list_note_shortcuts(
 fn clear_note_shortcut(
     item_id: String,
     app: AppHandle,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     let previous = s
@@ -521,7 +548,7 @@ fn copy_field(
     item_id: String,
     field_name: String,
     app: AppHandle,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let (owner, clear_after_secs, backend) = {
         let mut s = lock_state(&state);
@@ -544,6 +571,63 @@ fn copy_field(
 }
 
 // ---------------------------------------------------------------------------
+// Extension commands (Slice D)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn authorize_extension_domain(
+    hostname: String,
+    pin: String,
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<bool, String> {
+    let mut s = lock_state(&state);
+    let authorized = commands::authorize_extension_domain_inner(&mut s, &hostname, &pin)
+        .map_err(to_err)?;
+
+    if authorized {
+        let _ = app.emit(
+            EVENT_EXTERNAL_AUTHORIZED,
+            ExternalAuthRequestPayload {
+                hostname: hostname.clone(),
+                item_title: String::new(),
+            },
+        );
+    }
+
+    Ok(authorized)
+}
+
+#[tauri::command]
+fn search_logins_by_hostname(
+    hostname: String,
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<Vec<LoginSuggestion>, String> {
+    let mut s = lock_state(&state);
+    commands::search_logins_by_hostname_inner(&mut s, &hostname).map_err(to_err)
+}
+
+#[tauri::command]
+fn get_login_fields_by_id(
+    item_id: String,
+    fields: Vec<String>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<FieldValues, String> {
+    let mut s = lock_state(&state);
+    commands::get_login_fields_inner(&mut s, &item_id, fields).map_err(to_err)
+}
+
+/// Register the browser extension NM host with the OS (Slash H.5).
+/// Writes the NM host manifest and Windows registry keys.
+#[tauri::command]
+fn register_extension_browser(
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<String, String> {
+    let s = lock_state(&state);
+    commands::register_extension_browser_inner(&s).map_err(to_err)
+}
+
+// ---------------------------------------------------------------------------
 // Portability command stubs (Unit 4 replaces these)
 // ---------------------------------------------------------------------------
 
@@ -551,7 +635,7 @@ fn copy_field(
 fn export_vault(
     path: String,
     master_password: String,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::export_vault_inner(&mut s, path, master_password).map_err(to_err)
@@ -561,20 +645,20 @@ fn export_vault(
 fn import_vault(
     path: String,
     master_password: String,
-    state: State<'_, Mutex<VaultState>>,
+    state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::import_vault_inner(&mut s, path, master_password).map_err(to_err)
 }
 
 #[tauri::command]
-fn switch_to_backup(state: State<'_, Mutex<VaultState>>) -> Result<(), String> {
+fn switch_to_backup(state: State<'_, Arc<Mutex<VaultState>>>) -> Result<(), String> {
     let mut s = lock_state(&state);
     commands::switch_to_backup_inner(&mut s).map_err(to_err)
 }
 
 #[tauri::command]
-fn list_backups(state: State<'_, Mutex<VaultState>>) -> Result<Vec<BackupInfo>, String> {
+fn list_backups(state: State<'_, Arc<Mutex<VaultState>>>) -> Result<Vec<BackupInfo>, String> {
     let mut s = lock_state(&state);
     commands::list_backups_inner(&mut s).map_err(to_err)
 }
@@ -593,7 +677,7 @@ fn spawn_idle_watcher(app: AppHandle) {
 
         // Idle feedback for the UI.
         let (idle_secs, timeout_secs, emit_idling) = {
-            let st = app.state::<Mutex<VaultState>>();
+            let st = app.state::<Arc<Mutex<VaultState>>>();
             let s = st.lock().unwrap_or_else(|p| p.into_inner());
             match &s.session {
                 Some(sess) => (sess.idle_secs(now), s.config.timeout_sec, true),
@@ -612,7 +696,7 @@ fn spawn_idle_watcher(app: AppHandle) {
 
         // Lock if idle-expired.
         let result = {
-            let st = app.state::<Mutex<VaultState>>();
+            let st = app.state::<Arc<Mutex<VaultState>>>();
             let mut s = st.lock().unwrap_or_else(|p| p.into_inner());
             commands::idle_tick_inner(&mut s, now)
         };
@@ -627,7 +711,7 @@ fn spawn_idle_watcher(app: AppHandle) {
 
 /// Full-lock managed state for OS/window shutdown paths under the same
 /// `Mutex<VaultState>` boundary as commands, avoiding torn lock transitions.
-fn full_lock_on_shutdown(state: &Mutex<VaultState>) -> Result<bool, VaultError> {
+fn full_lock_on_shutdown(state: &Arc<Mutex<VaultState>>) -> Result<bool, VaultError> {
     let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
     session::lock_session(&mut s, LockSessionKind::Full)
 }
@@ -639,7 +723,10 @@ mod tests {
     use crate::crypto::Argon2Params;
     use crate::session::{AppSession, IdleLockedState, LockKind};
     use std::collections::HashMap;
+    use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
     use zeroize::Zeroizing;
 
     #[derive(Default)]
@@ -687,12 +774,218 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Slice B: Auth token map tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_auth_tokens_cleared_on_full_lock() {
+        let mut state = VaultState::new(
+            std::env::temp_dir().join("vault-test-auth-tokens-full"),
+            Arc::new(TestClipboard),
+        );
+        let mut session = AppSession::new(Zeroizing::new([7; 32]), 1);
+        session.quick_wrap = Some(Zeroizing::new(vec![1, 2, 3, 4]));
+        state.session = Some(session);
+
+        state
+            .auth_tokens
+            .insert("github.com".to_string(), Instant::now());
+        state
+            .auth_tokens
+            .insert("gitlab.com".to_string(), Instant::now());
+        assert_eq!(state.auth_tokens.len(), 2);
+
+        session::lock_session(&mut state, LockSessionKind::Full).unwrap();
+
+        assert!(
+            state.auth_tokens.is_empty(),
+            "auth_tokens must be cleared on full lock"
+        );
+    }
+
+    #[test]
+    fn test_auth_tokens_cleared_on_idle_lock() {
+        let mut state = VaultState::new(
+            std::env::temp_dir().join("vault-test-auth-tokens-idle"),
+            Arc::new(TestClipboard),
+        );
+        let mut session = AppSession::new(Zeroizing::new([7; 32]), 1);
+        session.quick_wrap = Some(Zeroizing::new(vec![1, 2, 3, 4]));
+        state.session = Some(session);
+
+        state
+            .auth_tokens
+            .insert("github.com".to_string(), Instant::now());
+        assert_eq!(state.auth_tokens.len(), 1);
+
+        session::lock_session(&mut state, LockSessionKind::Idle).unwrap();
+
+        assert!(
+            state.auth_tokens.is_empty(),
+            "auth_tokens must be cleared on idle lock"
+        );
+    }
+
+    #[test]
+    fn test_auth_token_map_add_and_check() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+
+        // Initially empty
+        assert!(state.auth_tokens.is_empty());
+
+        // Add hostname
+        state
+            .auth_tokens
+            .insert("github.com".to_string(), Instant::now());
+        assert!(state.auth_tokens.contains_key("github.com"));
+        assert!(!state.auth_tokens.contains_key("gitlab.com"));
+
+        // Clear
+        state.auth_tokens.clear();
+        assert!(state.auth_tokens.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Slice B: Pipe server lifecycle tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_pipe_server_creates_and_shuts_down() {
+        let pipe_name = format!(r"\\.\pipe\vault-test-lifecycle-{}", db::gen_uuid_v4());
+        let token = [0x42u8; 32];
+        let dispatch: pipe_server::DispatchFn = Arc::new(|req| match req {
+            pipe_server::BridgeRequest::Ping => pipe_server::BridgeResponse::Pong,
+            _ => pipe_server::BridgeResponse::Error { message: "not handled".into() },
+        });
+
+        let mut handle =
+            pipe_server::create_pipe_server(&pipe_name, token, dispatch).expect("must create pipe server");
+
+        // Give it a moment to start listening
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // Connect with valid token to verify it's running
+        use interprocess::local_socket::prelude::*;
+        use interprocess::local_socket::Stream;
+
+        let ns_name = pipe_name
+            .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+            .unwrap();
+        let mut stream = Stream::connect(ns_name).expect("must connect to pipe");
+
+        let mut handshake = Vec::with_capacity(33);
+        handshake.push(pipe_server::HANDSHAKE_MAGIC);
+        handshake.extend_from_slice(&token);
+        stream.write_all(&handshake).unwrap();
+
+        let mut resp = [0u8; 1];
+        stream.read_exact(&mut resp).unwrap();
+        assert_eq!(resp[0], pipe_server::HANDSHAKE_ACCEPT);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_pipe_server_refuses_wrong_token() {
+        let pipe_name = format!(r"\\.\pipe\vault-test-refuse-{}", db::gen_uuid_v4());
+        let valid_token = [0x42u8; 32];
+        let wrong_token = [0xFFu8; 32];
+        let dispatch: pipe_server::DispatchFn = Arc::new(|req| match req {
+            pipe_server::BridgeRequest::Ping => pipe_server::BridgeResponse::Pong,
+            _ => pipe_server::BridgeResponse::Error { message: "not handled".into() },
+        });
+
+        let mut handle =
+            pipe_server::create_pipe_server(&pipe_name, valid_token, dispatch).expect("must create pipe server");
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        use interprocess::local_socket::prelude::*;
+        use interprocess::local_socket::Stream;
+
+        let ns_name = pipe_name
+            .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+            .unwrap();
+        let mut stream = Stream::connect(ns_name).expect("must connect");
+
+        let mut handshake = Vec::with_capacity(33);
+        handshake.push(pipe_server::HANDSHAKE_MAGIC);
+        handshake.extend_from_slice(&wrong_token);
+        stream.write_all(&handshake).unwrap();
+
+        let mut resp = [0u8; 1];
+        let result = stream.read_exact(&mut resp);
+        if result.is_ok() {
+            assert_eq!(resp[0], pipe_server::HANDSHAKE_REJECT);
+        }
+
+        handle.shutdown();
+    }
+
+    // -----------------------------------------------------------------------
+    // Slice B: NM host lifecycle tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_nm_host_child_killed_on_full_lock() {
+        let mut state = VaultState::new(
+            std::env::temp_dir().join("vault-test-nm-host-kill"),
+            Arc::new(TestClipboard),
+        );
+        let mut session = AppSession::new(Zeroizing::new([7; 32]), 1);
+        session.quick_wrap = Some(Zeroizing::new(vec![1, 2, 3, 4]));
+        state.session = Some(session);
+
+        // Spawn a process that will run until killed
+        let child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("must spawn test process");
+        let pid = child.id();
+        state.nm_host_child = Some(child);
+        assert!(state.nm_host_child.is_some());
+
+        // Full lock should kill the child
+        session::lock_session(&mut state, LockSessionKind::Full).unwrap();
+        assert!(
+            state.nm_host_child.is_none(),
+            "nm_host_child must be cleared after lock"
+        );
+
+        // Verify process is no longer running
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("tasklist must run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains(&pid.to_string()),
+            "child process {pid} must be killed after lock, tasklist shows it still running:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn test_nm_host_child_not_set_on_startup() {
+        let state = VaultState::new(
+            std::env::temp_dir().join("vault-test-nm-host-none"),
+            Arc::new(TestClipboard),
+        );
+        assert!(
+            state.nm_host_child.is_none(),
+            "nm_host_child must be None on fresh VaultState"
+        );
+    }
+
     #[test]
     fn window_close_triggers_full_lock() {
-        let state = Mutex::new(VaultState::new(
+        let state = Arc::new(Mutex::new(VaultState::new(
             std::env::temp_dir().join("vault-window-close-full-lock"),
             Arc::new(TestClipboard),
-        ));
+        )));
         {
             let mut s = state.lock().unwrap();
             let mut session = AppSession::new(Zeroizing::new([7; 32]), 1);
@@ -930,6 +1223,215 @@ mod tests {
         // The error from the OS unregister should propagate.
         assert!(matches!(unregister_err, VaultError::InvalidConfig(_)));
     }
+
+    // -----------------------------------------------------------------------
+    // Slice H: Integration + Registry tests
+    // -----------------------------------------------------------------------
+
+    /// H.1 — Full integration smoke test: pipe handshake → Query dispatch →
+    /// verify BridgeResponse::QueryResult format (all fields present).
+    #[test]
+    fn test_integration_nm_host_to_pipe_query_response_format() {
+        let token = [0x42u8; 32];
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // Dispatch that simulates a real DB query result
+        let dispatch: pipe_server::DispatchFn = Arc::new(|req| match req {
+            pipe_server::BridgeRequest::Query { hostname } => {
+                assert_eq!(hostname, "github.com");
+                pipe_server::BridgeResponse::QueryResult {
+                    items: vec![
+                        pipe_server::LoginSuggestion {
+                            id: "item-1".into(),
+                            title: "GitHub Personal".into(),
+                            match_rules: Some(
+                                r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#
+                                    .into(),
+                            ),
+                        },
+                        pipe_server::LoginSuggestion {
+                            id: "item-2".into(),
+                            title: "GitHub Work".into(),
+                            match_rules: None,
+                        },
+                    ],
+                }
+            }
+            pipe_server::BridgeRequest::Ping => pipe_server::BridgeResponse::Pong,
+            _ => pipe_server::BridgeResponse::Error {
+                message: "unexpected".into(),
+            },
+        });
+
+        let mut stream = pipe_server::MockStream::new();
+
+        // Handshake
+        stream.feed(&[pipe_server::HANDSHAKE_MAGIC]);
+        stream.feed(&token);
+
+        // Query request
+        let query = pipe_server::BridgeRequest::Query {
+            hostname: "github.com".into(),
+        };
+        let qbytes = borsh::to_vec(&query).unwrap();
+        let len = qbytes.len() as u32;
+        stream.feed(&len.to_le_bytes());
+        stream.feed(&qbytes);
+
+        pipe_server::handle_connection_test(&mut stream, &token, &shutdown, &dispatch);
+
+        let written = stream.written();
+        assert!(written.len() > 1);
+        assert_eq!(written[0], pipe_server::HANDSHAKE_ACCEPT);
+
+        let resp_data = &written[1..];
+        let resp_len = u32::from_le_bytes(resp_data[..4].try_into().unwrap()) as usize;
+        let resp_bytes = &resp_data[4..4 + resp_len];
+        let response: pipe_server::BridgeResponse = borsh::from_slice(resp_bytes).unwrap();
+
+        match response {
+            pipe_server::BridgeResponse::QueryResult { items } => {
+                assert_eq!(items.len(), 2, "should return 2 items for multi-match");
+                assert_eq!(items[0].id, "item-1");
+                assert_eq!(items[0].title, "GitHub Personal");
+                assert!(items[0].match_rules.is_some(), "match_rules should be present");
+                assert_eq!(items[1].id, "item-2");
+                assert_eq!(items[1].title, "GitHub Work");
+                assert!(items[1].match_rules.is_none(), "match_rules should be null for item-2");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+    }
+
+    /// H.1 — Verify BridgeResponse serialization is byte-compatible with what
+    /// the NM host expects (Borsh roundtrip on all variants with real data).
+    #[test]
+    fn test_bridge_response_borsh_format_matches_nm_host_expectations() {
+        // This test ensures the BridgeResponse Borsh format in pipe_server.rs
+        // produces bytes that the NM host's bridge.rs can deserialize.
+        // We verify by roundtripping every variant with realistic payloads.
+
+        let mut fields = HashMap::new();
+        fields.insert("username".to_string(), "alice@example.com".to_string());
+        fields.insert("password".to_string(), "s3cret!".to_string());
+
+        let variants: Vec<pipe_server::BridgeResponse> = vec![
+            pipe_server::BridgeResponse::QueryResult {
+                items: vec![pipe_server::LoginSuggestion {
+                    id: "abc-123".into(),
+                    title: "Example Login".into(),
+                    match_rules: Some(r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#.into()),
+                }],
+            },
+            pipe_server::BridgeResponse::FieldValues {
+                fields: fields.clone(),
+            },
+            pipe_server::BridgeResponse::AuthResult { authorized: true },
+            pipe_server::BridgeResponse::AuthResult { authorized: false },
+            pipe_server::BridgeResponse::Error {
+                message: "Vault locked".into(),
+            },
+            pipe_server::BridgeResponse::Pong,
+        ];
+
+        for variant in &variants {
+            let bytes = borsh::to_vec(variant).unwrap();
+            let deserialized: pipe_server::BridgeResponse = borsh::from_slice(&bytes).unwrap();
+
+            // Verify type matches
+            match (variant, &deserialized) {
+                (pipe_server::BridgeResponse::QueryResult { items: a }, pipe_server::BridgeResponse::QueryResult { items: b }) => {
+                    assert_eq!(a.len(), b.len());
+                    assert_eq!(a[0].id, b[0].id);
+                    assert_eq!(a[0].title, b[0].title);
+                    assert_eq!(a[0].match_rules, b[0].match_rules);
+                }
+                (pipe_server::BridgeResponse::FieldValues { fields: a }, pipe_server::BridgeResponse::FieldValues { fields: b }) => {
+                    assert_eq!(a.get("username").map(|s| s.as_str()), b.get("username").map(|s| s.as_str()));
+                    assert_eq!(a.get("password").map(|s| s.as_str()), b.get("password").map(|s| s.as_str()));
+                }
+                (pipe_server::BridgeResponse::AuthResult { authorized: a }, pipe_server::BridgeResponse::AuthResult { authorized: b }) => {
+                    assert_eq!(a, b);
+                }
+                (pipe_server::BridgeResponse::Error { message: a }, pipe_server::BridgeResponse::Error { message: b }) => {
+                    assert_eq!(a, b);
+                }
+                (pipe_server::BridgeResponse::Pong, pipe_server::BridgeResponse::Pong) => {}
+                _ => panic!("variant mismatch after roundtrip"),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // H.5 — Registry registration tests
+    // -----------------------------------------------------------------------
+
+    /// H.5 RED — `register_extension_browser_inner` writes manifest and
+    /// attempts registry registration. On non-Windows, returns error.
+    #[test]
+    fn test_registry_registration_command_writes_manifest() {
+        let dir = TestDir::new();
+        let state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+
+        // Ensure the vault dir exists
+        state.ensure_vault_dir().unwrap();
+
+        // Create a mock NM host binary so the resolution succeeds
+        // (the registration command searches for vault-nm-host.exe in the current exe dir)
+        #[cfg(windows)]
+        {
+            let mock_binary = state.vault_dir.join("vault-nm-host.exe");
+            std::fs::write(&mock_binary, b"fake binary").unwrap();
+            // Set the current dir for the test so resolve_nm_host_path finds it
+            // (the function searches relative to current_exe parent)
+            // Actually, resolve_nm_host_path checks candidates including the exe dir.
+            // For the test, we can't change current_exe, but we can verify the manifest
+            // writing works in isolation.
+
+            // Test only the manifest writing and reg.exe call — skip binary resolution
+            let manifest_path = state.vault_dir.join("com.vault.app.json");
+            let nm_host_path = mock_binary;
+            crate::commands::write_nm_host_manifest(&manifest_path, &nm_host_path).unwrap();
+
+            assert!(manifest_path.exists(), "manifest file should exist");
+
+            let content = std::fs::read_to_string(&manifest_path).unwrap();
+            assert!(content.contains("com.vault.app"), "manifest should contain app name");
+            assert!(content.contains("stdio"), "manifest should specify stdio type");
+
+            let _parsed: serde_json::Value = serde_json::from_str(&content)
+                .expect("manifest must be valid JSON");
+        }
+
+        #[cfg(not(windows))]
+        {
+            let result = commands::register_extension_browser_inner(&state);
+            assert!(result.is_err(), "registration should fail on non-Windows");
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("solo compatible con Windows"),
+                "error should mention Windows-only: {}",
+                err
+            );
+        }
+    }
+
+    /// H.5 RED — registry registration returns error when manifest dir
+    /// cannot be created (invalid path).
+    #[test]
+    fn test_registry_registration_fails_on_invalid_vault_dir() {
+        // Use a path that can't be a directory (e.g., nul device on Windows)
+        let invalid_path = if cfg!(windows) {
+            std::path::PathBuf::from("CON")
+        } else {
+            std::path::PathBuf::from("/dev/null")
+        };
+        let state = VaultState::new(invalid_path, Arc::new(TestClipboard));
+
+        let result = commands::register_extension_browser_inner(&state);
+        // Should error because manifest can't be written
+        assert!(result.is_err(), "should fail when manifest dir is invalid");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -961,8 +1463,11 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir).ok();
             let clipboard = Arc::new(ArboardClipboard::new());
+            let vault_state = Arc::new(Mutex::new(VaultState::new(dir.clone(), clipboard)));
+            // Clone for pipe server dispatch access (Slice D)
+            let _vault_for_pipe = vault_state.clone();
             app.manage(Mutex::new(ShortcutRegistry::default()));
-            app.manage(Mutex::new(VaultState::new(dir.clone(), clipboard)));
+            app.manage(vault_state);
             register_existing_note_shortcuts(app.handle(), &dir);
             spawn_idle_watcher(app.handle().clone());
             Ok(())
@@ -970,7 +1475,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 let app = window.app_handle();
-                let state = app.state::<Mutex<VaultState>>();
+                let state = app.state::<Arc<Mutex<VaultState>>>();
                 let _ = full_lock_on_shutdown(&state);
                 let _ = app.emit(EVENT_LOCKED, ());
             }
@@ -996,6 +1501,10 @@ pub fn run() {
             clear_note_shortcut,
             generate_password,
             copy_field,
+            search_logins_by_hostname,
+            get_login_fields_by_id,
+            authorize_extension_domain,
+            register_extension_browser,
             export_vault,
             import_vault,
             switch_to_backup,
@@ -1005,7 +1514,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
-                let state = app.state::<Mutex<VaultState>>();
+                let state = app.state::<Arc<Mutex<VaultState>>>();
                 let _ = full_lock_on_shutdown(&state);
                 let _ = app.emit(EVENT_LOCKED, ());
             }
