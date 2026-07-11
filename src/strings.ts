@@ -208,6 +208,13 @@ export const strings = {
     switchMessage: "¿Cambiar la bóveda activa por el backup? La actual pasará a backup.",
     back: "Volver",
     error: "No se pudo cambiar al backup.",
+    extensionTitle: "Extensión de navegador",
+    extensionDescription:
+      "Registra la extensión en Chrome/Firefox para que pueda comunicarse con Vault. Hacé esto después de instalar la extensión.",
+    registerButton: "Registrar extensión en el navegador",
+    registerSuccess: "Extensión registrada correctamente.",
+    registerError: "No se pudo registrar la extensión.",
+    registerLoading: "Registrando…",
   },
 
   idle: {
@@ -218,6 +225,47 @@ export const strings = {
     unknown: "Ocurrió un error inesperado.",
     tauriUnavailable:
       "El motor nativo no está disponible. Ejecuta la app desde Tauri.",
+  },
+
+  matchRules: {
+    title: "Reglas de autocompletado",
+    description:
+      "Configurá cómo la extensión encuentra los campos en cada sitio. Si no ponés reglas, se usa autodetección.",
+    fieldUsername: "Usuario",
+    fieldPassword: "Contraseña",
+    empty: "Sin reglas — se usará autodetección.",
+    addSelector: "Agregar selector",
+    removeSelector: "Quitar",
+    moveUp: "Subir",
+    moveDown: "Bajar",
+    kindLabel: "Tipo",
+    valueLabel: "Valor",
+    add: "Agregar",
+    cancelAdd: "Cancelar",
+    kindName: "name (nombre del input)",
+    kindId: "id",
+    kindAutocomplete: "autocomplete",
+    kindPlaceholder: "placeholder (contiene)",
+    kindType: "type",
+    validation: {
+      kindRequired: "Seleccioná un tipo de selector.",
+      valueRequired: "El valor del selector no puede estar vacío.",
+      invalidKind: "Tipo de selector no válido.",
+      unknownField: "Campo no reconocido.",
+    },
+  },
+
+  extAuth: {
+    title: "Autorizar acceso",
+    message: (title: string, hostname: string) =>
+      `La extensión quiere acceder a '${title}' en ${hostname}`,
+    pinLabel: "PIN rápido",
+    pinPlaceholder: "4 a 6 dígitos",
+    authorize: "Autorizar",
+    cancel: "Cancelar",
+    errorWrongPin: "PIN incorrecto.",
+    errorNoPin: "Configurá un PIN rápido en la app antes de usar la extensión.",
+    errorGeneric: "No se pudo autorizar el acceso.",
   },
 } as const;
 

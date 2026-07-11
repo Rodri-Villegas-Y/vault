@@ -38,11 +38,23 @@ vi.mock("../lib/tauri", () => ({
     return Promise.resolve(vi.fn());
   }),
   parseRateLimitDelay: vi.fn(() => null),
+  setQuickPin: vi.fn(),
+  clearQuickPin: vi.fn(),
+  setNoteShortcut: vi.fn(),
+  listNoteShortcuts: vi.fn().mockResolvedValue([]),
+  clearNoteShortcut: vi.fn(),
+  searchLoginsByHostname: vi.fn().mockResolvedValue([]),
+  getLoginFields: vi.fn().mockResolvedValue({ fields: {} }),
+  onExternalAuthRequest: vi.fn().mockResolvedValue(vi.fn()),
+  onExternalAuthorized: vi.fn().mockResolvedValue(vi.fn()),
+  authorizeExtensionDomain: vi.fn().mockResolvedValue(true),
   VAULT_EVENTS: {
     locked: "vault://locked",
     idling: "vault://idling",
     clipboardCleared: "vault://clipboard-cleared",
     globalShortcut: "vault://global-shortcut",
+    externalAuthRequest: "vault://external-auth-request",
+    externalAuthorized: "vault://external-authorized",
   },
 }));
 

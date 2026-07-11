@@ -111,3 +111,54 @@ export interface NoteShortcutBinding {
   item_id: string;
   hotkey: string;
 }
+
+// ---------------------------------------------------------------------------
+// Browser extension DTOs — match rules (Slice C)
+// ---------------------------------------------------------------------------
+
+/** Valid selector kinds for auto-fill field matching. */
+export type SelectorKind = "name" | "id" | "autocomplete" | "placeholder" | "type";
+
+/** One selector rule: what to match and the value to match against. */
+export interface SelectorRule {
+  kind: SelectorKind;
+  value: string;
+}
+
+/** Selectors for one vault field (username or password). */
+export interface FieldSelectors {
+  selectors: SelectorRule[];
+}
+
+/** Match rules for a Login item: maps vault field names to selector lists. */
+export interface MatchRules {
+  username?: FieldSelectors;
+  password?: FieldSelectors;
+}
+
+// ---------------------------------------------------------------------------
+// Browser extension DTOs — pipe protocol (Slice D)
+// ---------------------------------------------------------------------------
+
+/** A login item suggestion returned by `search_logins_by_hostname`. */
+export interface LoginSuggestion {
+  id: string;
+  title: string;
+  /** Decrypted match_rules JSON string or null. */
+  match_rules: string | null;
+}
+
+/** Decrypted field values returned by `get_login_fields_by_id`. */
+export interface FieldValues {
+  fields: Record<string, string>;
+}
+
+// ---------------------------------------------------------------------------
+// Browser extension DTOs — PIN-per-domain auth (Slice G)
+// ---------------------------------------------------------------------------
+
+/** Payload for `vault://external-auth-request` and `vault://external-authorized` events. */
+export interface AuthRequestPayload {
+  hostname: string;
+  item_title: string;
+}

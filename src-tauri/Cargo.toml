@@ -1,3 +1,6 @@
+[workspace]
+members = ["native-host"]
+
 [package]
 name = "vault"
 version = "0.1.0"
@@ -30,6 +33,8 @@ rand = "0.8"
 zeroize = { version = "1.7", features = ["derive"] }
 # --- Data layer deps wired early per task 1.1 (first used in Units 2/4) ---
 borsh = { version = "1.0", features = ["derive"] }
+# --- Browser extension IPC (Slice B) ---
+interprocess = "2"
 rusqlite = { version = "0.31", features = ["bundled"] }
 # --- Command surface (Unit 3) ---
 arboard = "3"

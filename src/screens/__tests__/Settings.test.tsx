@@ -14,6 +14,7 @@ vi.mock("../../lib/tauri", async (importOriginal) => {
     clearNoteShortcut: vi.fn(),
     setQuickPin: vi.fn(),
     clearQuickPin: vi.fn(),
+    registerExtensionBrowser: vi.fn(),
     parseRateLimitDelay: actual!.parseRateLimitDelay,
   };
 });
@@ -34,6 +35,7 @@ import {
   listBackups,
   listItems,
   listNoteShortcuts,
+  registerExtensionBrowser,
   setNoteShortcut,
   setQuickPin,
   setSessionConfig,
@@ -379,5 +381,66 @@ describe("Settings screen", () => {
 
     await waitFor(() => expect(switchToBackup).toHaveBeenCalled());
     expect(currentView).toBe("Unlock");
+  });
+
+  // -----------------------------------------------------------------------
+  // H.5 RED — Registration button tests
+  // -----------------------------------------------------------------------
+
+  it("test_settings_has_register_button — renders register extension button", async () => {
+    vi.mocked(listBackups).mockResolvedValue([]);
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText("Extensión de navegador"),
+      ).toBeInTheDocument(),
+    );
+
+    expect(
+      screen.getByRole("button", { name: /Registrar extensión en el navegador/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("test_register_button_calls_command — click register invokes registerExtensionBrowser", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(registerExtensionBrowser).mockResolvedValue("Extensión registrada. Manifiesto: ...");
+
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Registrar extensión en el navegador/i }),
+      ).toBeInTheDocument(),
+    );
+
+    const btn = screen.getByRole("button", { name: /Registrar extensión en el navegador/i });
+    await user.click(btn);
+
+    await waitFor(() =>
+      expect(registerExtensionBrowser).toHaveBeenCalled(),
+    );
+  });
+
+  it("test_register_button_shows_error_on_failure", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(registerExtensionBrowser).mockRejectedValue("no se pudo registrar en Chrome");
+
+    render(<Settings />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Registrar extensión en el navegador/i }),
+      ).toBeInTheDocument(),
+    );
+
+    const btn = screen.getByRole("button", { name: /Registrar extensión en el navegador/i });
+    await user.click(btn);
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(/No se pudo registrar/),
+    );
   });
 });

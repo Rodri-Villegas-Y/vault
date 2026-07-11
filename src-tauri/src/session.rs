@@ -18,11 +18,12 @@
 //! never persists the DEK or master password to disk in any form (per the
 //! vault-session spec).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -448,6 +449,20 @@ pub struct VaultState {
     pub quick_failure: FailureState,
     /// Clipboard backend (real `arboard` in production; mockable in tests).
     pub clipboard: Arc<dyn ClipboardBackend>,
+
+    // -----------------------------------------------------------------------
+    // Browser extension state (Slice B)
+    // -----------------------------------------------------------------------
+
+    /// Handle to the named pipe server thread (started on unlock, killed on lock).
+    pub pipe_server: Option<crate::pipe_server::PipeServerHandle>,
+
+    /// Authorized extension domains with in-memory expiry timestamps.
+    /// Cleared on every lock event.
+    pub auth_tokens: HashMap<String, Instant>,
+
+    /// Handle to the spawned NM host child process (started on unlock, killed on lock).
+    pub nm_host_child: Option<std::process::Child>,
 }
 
 impl VaultState {
@@ -463,6 +478,9 @@ impl VaultState {
             failure: FailureState::default(),
             quick_failure: FailureState::default(),
             clipboard,
+            pipe_server: None,
+            auth_tokens: HashMap::new(),
+            nm_host_child: None,
         }
     }
 
@@ -569,6 +587,16 @@ pub enum IdleActionResult {
 ///
 /// Returns whether the vault-owned clipboard was cleared.
 pub fn lock_session(state: &mut VaultState, kind: LockSessionKind) -> Result<bool, VaultError> {
+    // Extension cleanup: shut down pipe server, kill NM host, clear auth tokens.
+    if let Some(mut ps) = state.pipe_server.take() {
+        ps.shutdown();
+    }
+    if let Some(mut child) = state.nm_host_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    state.auth_tokens.clear();
+
     let removed = state.session.take();
     state.failure.reset();
     if matches!(kind, LockSessionKind::Full) {

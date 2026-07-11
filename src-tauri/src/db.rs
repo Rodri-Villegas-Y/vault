@@ -1178,6 +1178,112 @@ pub fn switch_to_backup(dir: &Path) -> Result<Registry, DbError> {
 }
 
 // ===========================================================================
+// Slice D: search_by_hostname + get_login_fields
+// ===========================================================================
+
+/// A login item match returned by [`search_by_hostname`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginSuggestion {
+    pub id: String,
+    pub title: String,
+    pub match_rules: Option<String>,
+}
+
+/// Extract the hostname from a URL string.
+///
+/// Strips protocol (`https://`, `http://`), path, query, and port.
+/// For Phase 1, this is a simple string-slicing implementation.
+pub fn extract_hostname(url: &str) -> &str {
+    let s = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    s.split('/').next().unwrap_or(s)
+        .split(':').next().unwrap_or(s)
+}
+
+/// Decrypt one named field from an item, returning `None` if the field row
+/// does not exist (the item doesn't have that field).
+fn decrypt_field(
+    conn: &Connection,
+    dek: &[u8],
+    item_id: &str,
+    field_name: &str,
+) -> Result<Option<String>, DbError> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT ciphertext FROM item_fields WHERE item_id = ?1 AND name = ?2",
+            params![item_id, field_name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match blob {
+        Some(b) => {
+            let aad = field_aad(item_id, field_name);
+            let pt = crypto::open(dek, &b, &aad)?;
+            Ok(Some(String::from_utf8(pt).unwrap_or_default()))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Search login items by exact hostname match against the decrypted `url`
+/// field. Returns matching items with decrypted titles and match_rules.
+///
+/// Performance note: O(n) scan over all login items. Acceptable for
+/// vaults with < 1000 items in Phase 1.
+pub fn search_by_hostname(
+    conn: &Connection,
+    dek: &[u8],
+    hostname: &str,
+) -> Result<Vec<LoginSuggestion>, DbError> {
+    let items = list_items(conn, dek, CATEGORY_LOGIN)?;
+    let mut results = Vec::new();
+    for item in items {
+        let url = match decrypt_field(conn, dek, &item.id, "url")? {
+            Some(u) => u,
+            None => continue,
+        };
+        if extract_hostname(&url) == hostname {
+            let match_rules = decrypt_field(conn, dek, &item.id, "match_rules")?;
+            results.push(LoginSuggestion {
+                id: item.id,
+                title: item.title,
+                match_rules,
+            });
+        }
+    }
+    Ok(results)
+}
+
+/// Decrypt only the requested fields for a single item and return them as
+/// a `(field_name, decrypted_value)` map.
+pub fn get_login_fields(
+    conn: &Connection,
+    dek: &[u8],
+    item_id: &str,
+    fields: &[String],
+) -> Result<::std::collections::HashMap<String, String>, DbError> {
+    // Verify the item exists
+    let exists: Option<i64> = conn
+        .query_row("SELECT 1 FROM items WHERE id = ?1", params![item_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if exists.is_none() {
+        return Err(DbError::ItemNotFound {
+            id: item_id.to_string(),
+        });
+    }
+    let mut out = ::std::collections::HashMap::new();
+    for field_name in fields {
+        if let Some(value) = decrypt_field(conn, dek, item_id, field_name)? {
+            out.insert(field_name.clone(), value);
+        }
+    }
+    Ok(out)
+}
+
+// ===========================================================================
 // Tests  (task 2.6)
 // ===========================================================================
 
@@ -2252,5 +2358,269 @@ mod tests {
         let reg = set_active(dir.path(), active_path, "db-newer".to_string()).unwrap();
         assert_eq!(reg.active.as_ref().unwrap().db_id, "db-newer");
         assert_eq!(reg.backup.as_ref().unwrap().db_id, "db-new");
+    }
+
+    // --- Slice D Tests ---
+
+    #[test]
+    fn test_extract_hostname_strips_protocol() {
+        assert_eq!(extract_hostname("https://github.com"), "github.com");
+        assert_eq!(extract_hostname("http://github.com"), "github.com");
+    }
+
+    #[test]
+    fn test_extract_hostname_strips_path() {
+        assert_eq!(
+            extract_hostname("https://github.com/login"),
+            "github.com"
+        );
+        assert_eq!(
+            extract_hostname("https://github.com/a/b/c?q=1"),
+            "github.com"
+        );
+    }
+
+    #[test]
+    fn test_extract_hostname_strips_port() {
+        assert_eq!(extract_hostname("http://localhost:8080/admin"), "localhost");
+        assert_eq!(extract_hostname("https://example.com:443/path"), "example.com");
+    }
+
+    #[test]
+    fn test_extract_hostname_preserves_subdomain() {
+        assert_eq!(
+            extract_hostname("https://login.example.com/path"),
+            "login.example.com"
+        );
+    }
+
+    #[test]
+    fn test_extract_hostname_plain_hostname() {
+        assert_eq!(extract_hostname("github.com"), "github.com");
+    }
+
+    #[test]
+    fn test_search_by_hostname_exact_match() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "GitHub Personal".to_string()),
+                ("url".to_string(), "https://github.com".to_string()),
+                ("username".to_string(), "octocat".to_string()),
+                ("password".to_string(), "s3cret".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_hostname(&conn, &dek, "github.com").unwrap();
+        assert_eq!(results.len(), 1, "exact hostname match must be found");
+        assert_eq!(results[0].id, id);
+        assert_eq!(results[0].title, "GitHub Personal");
+    }
+
+    #[test]
+    fn test_search_by_hostname_no_match() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "GitHub".to_string()),
+                ("url".to_string(), "https://github.com".to_string()),
+                ("username".to_string(), "user".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_hostname(&conn, &dek, "google.com").unwrap();
+        assert!(
+            results.is_empty(),
+            "non-matching hostname must return empty"
+        );
+    }
+
+    #[test]
+    fn test_search_by_hostname_multiple_matches() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "GitHub Work".to_string()),
+                ("url".to_string(), "https://github.com".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "GitHub Personal".to_string()),
+                ("url".to_string(), "https://github.com/login".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_hostname(&conn, &dek, "github.com").unwrap();
+        assert_eq!(results.len(), 2, "both items match hostname");
+    }
+
+    #[test]
+    fn test_search_by_hostname_ignores_port_and_path() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Local Dev".to_string()),
+                ("url".to_string(), "http://localhost:8080/admin".to_string()),
+                ("username".to_string(), "admin".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_hostname(&conn, &dek, "localhost").unwrap();
+        assert_eq!(results.len(), 1, "hostname match must ignore port/path");
+        assert_eq!(results[0].id, id);
+    }
+
+    #[test]
+    fn test_search_by_hostname_with_match_rules() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let match_rules_json =
+            r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#;
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Site With Rules".to_string()),
+                ("url".to_string(), "https://example.com".to_string()),
+                ("match_rules".to_string(), match_rules_json.to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_hostname(&conn, &dek, "example.com").unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, id);
+        assert!(results[0].match_rules.is_some());
+        assert_eq!(results[0].match_rules.as_deref().unwrap(), match_rules_json);
+    }
+
+    #[test]
+    fn test_search_by_hostname_skips_items_without_url() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "No URL".to_string()),
+                ("username".to_string(), "user".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_hostname(&conn, &dek, "example.com").unwrap();
+        assert!(
+            results.is_empty(),
+            "items without url field must be skipped"
+        );
+    }
+
+    #[test]
+    fn test_get_login_fields_returns_decrypted() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Test".to_string()),
+                ("url".to_string(), "https://test.com".to_string()),
+                ("username".to_string(), "alice".to_string()),
+                ("password".to_string(), "s3cret!".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let fields = get_login_fields(
+            &conn,
+            &dek,
+            &id,
+            &["username".to_string(), "password".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(fields.get("username").map(|s| s.as_str()), Some("alice"));
+        assert_eq!(fields.get("password").map(|s| s.as_str()), Some("s3cret!"));
+        assert_eq!(fields.len(), 2);
+    }
+
+    #[test]
+    fn test_get_login_fields_unknown_id_errors() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let err = get_login_fields(
+            &conn,
+            &dek,
+            "nonexistent-id",
+            &["username".to_string()],
+        )
+        .unwrap_err();
+        assert!(matches!(err, DbError::ItemNotFound { .. }));
+    }
+
+    #[test]
+    fn test_get_login_fields_missing_field_returns_empty_value() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Test".to_string()),
+                ("username".to_string(), "bob".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        // Request a field that doesn't exist on this item
+        let fields = get_login_fields(
+            &conn,
+            &dek,
+            &id,
+            &["username".to_string(), "password".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(fields.get("username").map(|s| s.as_str()), Some("bob"));
+        // password field does not exist → not in the map
+        assert!(!fields.contains_key("password"));
     }
 }

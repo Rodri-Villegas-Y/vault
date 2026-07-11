@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="popup.css">
+  <title>Vault</title>
+</head>
+<body>
+  <div id="popup-root">
+    <!-- Domain header -->
+    <header id="popup-header">
+      <div id="domain-display">
+        <span id="domain-label">Cargando...</span>
+      </div>
+      <div id="state-indicator">
+        <span id="state-dot" class="dot locked"></span>
+        <span id="state-text">Vault bloqueado</span>
+      </div>
+    </header>
+
+    <!-- Matching items list -->
+    <main id="popup-content">
+      <div id="matches-section">
+        <p id="no-matches-msg">Sin coincidencias</p>
+        <ul id="matches-list"></ul>
+      </div>
+
+      <!-- Locked state message -->
+      <div id="locked-message" class="locked-visible">
+        <p>Vault bloqueado — abre la app de escritorio para desbloquear</p>
+      </div>
+    </main>
+
+    <!-- Footer -->
+    <footer id="popup-footer">
+      <span id="version-label">Versión 0.1.0</span>
+    </footer>
+  </div>
+
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

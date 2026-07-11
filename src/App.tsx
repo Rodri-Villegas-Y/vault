@@ -6,6 +6,8 @@ import {
   onVaultGlobalShortcut,
   onVaultIdling,
   onVaultLocked,
+  onExternalAuthRequest,
+  authorizeExtensionDomain,
   sessionStatus,
 } from "./lib/tauri";
 import { resolveGlobalShortcutRoute } from "./lib/globalShortcutRouter";
@@ -20,6 +22,7 @@ import { Lock } from "./screens/Lock";
 import { Settings } from "./screens/Settings";
 import { Setup } from "./screens/Setup";
 import { Unlock } from "./screens/Unlock";
+import { ExtensionAuthDialog } from "./components/ExtensionAuthDialog";
 
 // Vault root component — session-driven state machine router.
 //
@@ -48,6 +51,14 @@ function App() {
   const view = useViewStore((s) => s.current);
   const navigate = useViewStore((s) => s.navigate);
   const forceLock = useViewStore((s) => s.forceLock);
+
+  // Extension auth dialog state
+  const authRequest = useSessionStore((s) => s.authRequest);
+  const authLoading = useSessionStore((s) => s.authLoading);
+  const authError = useSessionStore((s) => s.authError);
+  const setAuthRequest = useSessionStore((s) => s.setAuthRequest);
+  const setAuthLoading = useSessionStore((s) => s.setAuthLoading);
+  const setAuthError = useSessionStore((s) => s.setAuthError);
 
   // First mount: ask the backend what state we're in.
   useEffect(() => {
@@ -114,6 +125,27 @@ function App() {
     };
   }, [setIdleWarning]);
 
+  // Extension auth request listener — shows PIN-per-domain dialog.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    onExternalAuthRequest((payload) => {
+      if (cancelled) return;
+      setAuthRequest(payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // Not running inside Tauri — ignore.
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [setAuthRequest]);
+
   // Global shortcuts are OS-level and not deterministic in CI, so the routing
   // decision is kept as a pure seam (`resolveGlobalShortcutRoute`) and this
   // listener only applies its result to the app stores.
@@ -166,6 +198,30 @@ function App() {
     }
   }, [phase, view, navigate]);
 
+  // Authorize extension domain with PIN
+  const handleAuthSubmit = async (pin: string) => {
+    if (!authRequest) return;
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const ok = await authorizeExtensionDomain(authRequest.hostname, pin);
+      if (ok) {
+        setAuthRequest(null);
+      } else {
+        setAuthError(strings.extAuth.errorWrongPin);
+      }
+    } catch (e) {
+      const msg = String(e instanceof Error ? e.message : e);
+      if (msg.includes("Configurar PIN")) {
+        setAuthError(strings.extAuth.errorNoPin);
+      } else {
+        setAuthError(strings.extAuth.errorGeneric);
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
   if (phase === "unknown") {
     return (
       <main className="scanlines relative flex min-h-screen items-center justify-center bg-cyber-bg font-mono">
@@ -192,6 +248,16 @@ function App() {
         <div className="fixed bottom-0 left-0 right-0 z-50 border-t border-cyber-magenta/40 bg-cyber-bg/90 px-6 py-2 text-center font-mono text-xs uppercase tracking-widest text-cyber-magenta">
           {strings.idle.warning}
         </div>
+      )}
+      {authRequest && (
+        <ExtensionAuthDialog
+          hostname={authRequest.hostname}
+          itemTitle={authRequest.item_title}
+          onAuthorize={handleAuthSubmit}
+          onCancel={() => setAuthRequest(null)}
+          error={authError}
+          loading={authLoading}
+        />
       )}
     </>
   );
