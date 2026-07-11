@@ -29,7 +29,7 @@ const TEXT_INPUT_TYPES = new Set(["text", "email", "tel", "url", ""]);
  * @param {string} value - The value to match against.
  * @returns {string|null} A CSS selector string, or null if kind is unknown.
  */
-export function selectorToCss(kind, value) {
+function selectorToCss(kind, value) {
   // CSS.escape handles special chars in attribute values safely
   const escaped = CSS.escape(value);
 
@@ -64,7 +64,7 @@ export function selectorToCss(kind, value) {
  * @param {Document} doc - The document to query.
  * @returns {Element|null} The first matching element, or null.
  */
-export function findElement(selectors, doc) {
+function findElement(selectors, doc) {
   for (const sel of selectors) {
     const css = selectorToCss(sel.kind, sel.value);
     if (!css) continue; // unknown kind → skip
@@ -94,7 +94,7 @@ export function findElement(selectors, doc) {
  * @param {Document} doc - The document to search.
  * @returns {Element|null} The matching DOM element, or null.
  */
-export function findField(fieldName, matchRules, doc) {
+function findField(fieldName, matchRules, doc) {
   // Try explicit match rules first
   if (matchRules) {
     const fieldRules = matchRules[fieldName];
@@ -124,7 +124,7 @@ export function findField(fieldName, matchRules, doc) {
  * @param {Document} doc - The document to search.
  * @returns {Element|null}
  */
-export function findFirstTextInput(doc) {
+function findFirstTextInput(doc) {
   const inputs = doc.querySelectorAll('input:not([type="password"])');
   for (const input of inputs) {
     if (_isTextLike(input) && !isHiddenInput(input)) return input;
@@ -138,7 +138,7 @@ export function findFirstTextInput(doc) {
  * @param {Document} doc - The document to search.
  * @returns {Element|null}
  */
-export function findFirstPasswordInput(doc) {
+function findFirstPasswordInput(doc) {
   const passwords = doc.querySelectorAll('input[type="password"]');
   for (const input of passwords) {
     if (!isHiddenInput(input)) return input;
@@ -158,7 +158,7 @@ export function findFirstPasswordInput(doc) {
  * @param {Element} el - The element to check.
  * @returns {boolean} True if the element should be skipped.
  */
-export function isHiddenInput(el) {
+function isHiddenInput(el) {
   if (!el) return true;
 
   // type="hidden" is never fillable
@@ -173,6 +173,15 @@ export function isHiddenInput(el) {
 
   return false;
 }
+
+globalThis.VaultFieldMatcher = {
+  selectorToCss,
+  findElement,
+  findField,
+  findFirstTextInput,
+  findFirstPasswordInput,
+  isHiddenInput,
+};
 
 // ---------------------------------------------------------------------------
 // Internal helpers

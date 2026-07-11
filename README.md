@@ -60,6 +60,55 @@ El comando genera:
 MSI requiere permisos de administrador para instalación por máquina. NSIS permite
 instalación por usuario sin elevación. Ambos se generan en la misma ejecución.
 
+## Extensión del navegador
+
+Vault usa una extensión de navegador para autocompletar logins. La instalación
+se divide en dos partes:
+
+1. **La app de Vault** se instala con el `.msi` o `.nsis`.
+   - Ese instalador incluye el *Native Messaging Host* (`vault-nm-host.exe`).
+   - También deja preparado el registro de Windows para que Chrome/Firefox
+     puedan encontrar el host.
+
+2. **La extensión del navegador** se instala aparte.
+   - En desarrollo: cargarla como extensión descomprimida desde
+     `chrome://extensions` apuntando a `C:\projectjs\vault\extension`.
+   - En producción: publicar la extensión en la tienda del navegador
+     (Chrome Web Store / Firefox Add-ons).
+
+### Instalación rápida en desarrollo
+
+**Paso 1**: instala Vault con el `.msi` o ejecuta la app en modo desarrollo.
+
+**Paso 2**: carga la extensión descomprimida.
+
+```text
+chrome://extensions
+```
+
+- Activa **Modo desarrollador**.
+- Pulsa **Cargar descomprimida**.
+- Selecciona `C:\projectjs\vault\extension`.
+
+**Paso 3**: registra el host nativo.
+
+Desde la raíz del repo:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "C:\projectjs\vault\src-tauri\target\release\vault-nm-host.exe"
+```
+
+**Paso 4**: abre Vault y desbloquéalo.
+
+### Fallback desde Settings
+
+Si el registro automático falla, Vault incluye la opción:
+
+**Settings → Registrar extensión en el navegador**
+
+Esa acción escribe el manifiesto del host nativo y las llaves de registro del
+usuario actual.
+
 ## Modelo de amenazas (resumen)
 
 Consulta el modelo completo en [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).

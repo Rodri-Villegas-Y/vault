@@ -47,6 +47,9 @@ let pendingMessages = [];
 /** Reconnect timer ID. */
 let reconnectTimer = null;
 
+/** Fatal Native Messaging configuration error. Reconnects are disabled until reload. */
+let nmFatalError = null;
+
 /** Auth retry state — tracks pending auth for a hostname. */
 let authRetryState = null; // { hostname, attempts, timerId }
 
@@ -69,6 +72,11 @@ export function init() {
  * @returns {chrome.runtime.Port} The connected port.
  */
 export function connectNmPort() {
+  if (nmFatalError) {
+    console.error("[Vault SW] NM connection disabled:", nmFatalError);
+    return null;
+  }
+
   try {
     nmPort = chrome.runtime.connectNative(NM_HOST_NAME);
 
@@ -258,7 +266,15 @@ export function handleNmPortMessage(response) {
  * Handle NM port disconnection.
  */
 export function handleNmPortDisconnect() {
-  console.warn("[Vault SW] NM port disconnected");
+  const lastError = chrome.runtime?.lastError?.message || "";
+  console.warn("[Vault SW] NM port disconnected", lastError);
+
+  if (lastError.toLowerCase().includes("forbidden")) {
+    nmFatalError = lastError;
+    console.error(
+      "[Vault SW] Native Messaging host is forbidden. Re-register com.vault.app with the current extension ID."
+    );
+  }
 
   if (nmPort) {
     nmPort.onMessage.removeListener(handleNmPortMessage);
@@ -279,8 +295,12 @@ export function handleNmPortDisconnect() {
   // Clear pending response callbacks
   _pendingResponses.clear();
 
-  // Schedule reconnection
-  scheduleReconnect();
+  // Schedule reconnection only for recoverable errors. "Forbidden" means the
+  // native host manifest does not allow this extension ID, so reconnect loops
+  // will never recover until the registry/manifest is fixed.
+  if (!nmFatalError) {
+    scheduleReconnect();
+  }
 }
 
 // ---------------------------------------------------------------------------

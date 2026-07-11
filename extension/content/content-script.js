@@ -16,7 +16,7 @@
 // ---------------------------------------------------------------------------
 
 /** Types of input elements considered "text-like" for username detection. */
-const TEXT_INPUT_TYPES = new Set([
+const VAULT_CONTENT_TEXT_INPUT_TYPES = new Set([
   "text",
   "email",
   "tel",
@@ -34,9 +34,29 @@ const TEXT_INPUT_TYPES = new Set([
  * @param {object} location - Window.location or similar { hostname } object.
  * @returns {string} The hostname (e.g., "github.com").
  */
-export function extractHostname(location) {
+function extractHostname(location) {
   return location?.hostname || "";
 }
+
+globalThis.VaultContentScript = {
+  extractHostname,
+  findPasswordInputs,
+  detectLoginForms,
+  findNearestTextInput,
+  isHidden,
+  fillInputValue,
+  fillCredentials,
+  shouldShowPicker,
+  storeFilledCredentials,
+  clearCredentials,
+  getStoredUsername,
+  getStoredPassword,
+  setVaultLockedState,
+  isVaultLocked,
+  findFieldWithPassword,
+  showAuthRequiredIndicator,
+  removeAuthRequiredIndicator,
+};
 
 /**
  * Find all password-type input elements in the document.
@@ -44,7 +64,7 @@ export function extractHostname(location) {
  * @param {Document} doc - The document to search.
  * @returns {HTMLInputElement[]} Array of password input elements.
  */
-export function findPasswordInputs(doc) {
+function findPasswordInputs(doc) {
   const inputs = doc.querySelectorAll('input[type="password"]');
   return Array.from(inputs).filter((el) => !isHidden(el));
 }
@@ -56,7 +76,7 @@ export function findPasswordInputs(doc) {
  * @param {Document} doc - The document to scan.
  * @returns {Array<{passwordInput: HTMLInputElement, textInput: HTMLInputElement}>}
  */
-export function detectLoginForms(doc) {
+function detectLoginForms(doc) {
   const forms = [];
   const passwordInputs = findPasswordInputs(doc);
 
@@ -80,7 +100,7 @@ export function detectLoginForms(doc) {
  * @param {HTMLElement} passwordInput - The password input element.
  * @returns {HTMLElement|null} The nearest text-like input, or null.
  */
-export function findNearestTextInput(passwordInput) {
+function findNearestTextInput(passwordInput) {
   // Strategy 1: Check previous siblings
   let sibling = passwordInput.previousElementSibling;
   while (sibling) {
@@ -102,7 +122,7 @@ export function findNearestTextInput(passwordInput) {
   while (parent) {
     const inputs = parent.querySelectorAll("input:not([type='password'])");
     for (const input of inputs) {
-      if (TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
+      if (VAULT_CONTENT_TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
         return input;
       }
     }
@@ -114,7 +134,7 @@ export function findNearestTextInput(passwordInput) {
     "input:not([type='password'])"
   );
   for (const input of allTextInputs) {
-    if (TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
+    if (VAULT_CONTENT_TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
       return input;
     }
   }
@@ -128,7 +148,7 @@ export function findNearestTextInput(passwordInput) {
  * @param {HTMLElement} el - The element to check.
  * @returns {boolean} True if the element is hidden.
  */
-export function isHidden(el) {
+function isHidden(el) {
   if (!el) return true;
 
   // type="hidden"
@@ -184,7 +204,7 @@ function findTextInputIn(container) {
   if (!container) return null;
 
   if (container.tagName === "INPUT" && container.type !== "password") {
-    if (TEXT_INPUT_TYPES.has((container.type || "").toLowerCase()) && !isHidden(container)) {
+    if (VAULT_CONTENT_TEXT_INPUT_TYPES.has((container.type || "").toLowerCase()) && !isHidden(container)) {
       return container;
     }
   }
@@ -192,7 +212,7 @@ function findTextInputIn(container) {
   const inputs = container.querySelectorAll?.("input:not([type='password'])");
   if (inputs) {
     for (const input of inputs) {
-      if (TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
+      if (VAULT_CONTENT_TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
         return input;
       }
     }
@@ -270,7 +290,7 @@ let _authIndicatorTimer = null;
  * @param {HTMLInputElement} input - The input element to fill.
  * @param {string} value - The value to set.
  */
-export function fillInputValue(input, value) {
+function fillInputValue(input, value) {
   if (!input) return;
 
   // Use the native HTMLInputElement value setter — bypasses React synthetic
@@ -318,7 +338,7 @@ export function fillInputValue(input, value) {
  * @param {string|null} matchRulesJson - JSON-encoded match_rules or null.
  * @param {Document} doc - The document to fill into.
  */
-export function fillCredentials(fields, matchRulesJson, doc) {
+function fillCredentials(fields, matchRulesJson, doc) {
   // Parse match rules (may be a JSON string or already an object)
   let matchRules = null;
   if (matchRulesJson) {
@@ -385,7 +405,7 @@ export function fillCredentials(fields, matchRulesJson, doc) {
  * @param {number} count - Number of matching items.
  * @returns {boolean} True if the picker should be shown.
  */
-export function shouldShowPicker(count) {
+function shouldShowPicker(count) {
   return count >= 2;
 }
 
@@ -398,7 +418,7 @@ export function shouldShowPicker(count) {
  * @param {string|null} username - The filled username.
  * @param {string|null} password - The filled password.
  */
-export function storeFilledCredentials(username, password) {
+function storeFilledCredentials(username, password) {
   _storedUsername = username ?? null;
   _storedPassword = password ?? null;
 
@@ -422,7 +442,7 @@ export function storeFilledCredentials(username, password) {
  * Also cancels the auto-clear timer. Called by the 30s timer,
  * on vault lock, or via state_changed messages.
  */
-export function clearCredentials() {
+function clearCredentials() {
   _storedUsername = null;
   _storedPassword = null;
 
@@ -437,7 +457,7 @@ export function clearCredentials() {
  *
  * @returns {string|null}
  */
-export function getStoredUsername() {
+function getStoredUsername() {
   return _storedUsername;
 }
 
@@ -446,7 +466,7 @@ export function getStoredUsername() {
  *
  * @returns {string|null}
  */
-export function getStoredPassword() {
+function getStoredPassword() {
   return _storedPassword;
 }
 
@@ -456,7 +476,7 @@ export function getStoredPassword() {
  *
  * @param {boolean} locked - True when vault is locked.
  */
-export function setVaultLockedState(locked) {
+function setVaultLockedState(locked) {
   _vaultLocked = !!locked;
 
   if (locked) {
@@ -469,7 +489,7 @@ export function setVaultLockedState(locked) {
  *
  * @returns {boolean}
  */
-export function isVaultLocked() {
+function isVaultLocked() {
   return _vaultLocked;
 }
 
@@ -486,7 +506,7 @@ export function isVaultLocked() {
  * @param {Document} doc - The document.
  * @returns {Element|null} The matching input element, or null.
  */
-export function findFieldWithPassword(
+function findFieldWithPassword(
   fieldName,
   matchRulesJson,
   passwordInput,
@@ -618,7 +638,7 @@ function _findFirstVisiblePasswordInput(doc) {
  * is required to auto-fill credentials. The indicator auto-removes after 15
  * seconds.
  */
-export function showAuthRequiredIndicator() {
+function showAuthRequiredIndicator() {
   // Remove any existing indicator
   removeAuthRequiredIndicator();
 
@@ -646,7 +666,7 @@ export function showAuthRequiredIndicator() {
 /**
  * Remove the auth-required indicator from the DOM.
  */
-export function removeAuthRequiredIndicator() {
+function removeAuthRequiredIndicator() {
   if (_authIndicator) {
     _authIndicator.remove();
     _authIndicator = null;

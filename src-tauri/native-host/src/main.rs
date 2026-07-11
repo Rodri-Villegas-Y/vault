@@ -40,7 +40,7 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut pipe_name = crate::bridge::DEFAULT_PIPE_NAME.to_string();
-    let mut token_path = std::path::PathBuf::new();
+    let mut token_path = default_token_path();
     let mut verbose = false;
 
     let mut iter = args.into_iter();
@@ -79,6 +79,14 @@ where
         token_path,
         verbose,
     }
+}
+
+fn default_token_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("com.vault.app").join("nm_token.bin");
+    }
+
+    PathBuf::from("nm_token.bin")
 }
 
 /// Parse CLI arguments from the real environment.
