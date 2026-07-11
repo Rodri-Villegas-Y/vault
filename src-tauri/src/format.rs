@@ -326,10 +326,54 @@ pub struct VaultPayloadV1 {
     pub clipboard_clear_sec: u32,
 }
 
+/// Short-lived compatibility shape for the reverted quick-PIN export experiment.
+/// These fields are intentionally dropped on import so portable vaults remain
+/// master-password-only.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+struct VaultPayloadV1WithQuickUnlock {
+    pub db_id: String,
+    pub created_at: i64,
+    pub items: Vec<ItemDtoV1>,
+    pub argon2_m: u32,
+    pub argon2_t: u32,
+    pub argon2_p: u32,
+    pub pw_wrap: Vec<u8>,
+    pub mnem_wrap: Vec<u8>,
+    pub mnemonic_ack: bool,
+    pub session_timeout_sec: u32,
+    pub clipboard_clear_sec: u32,
+    pub quick_wrap: Vec<u8>,
+    pub quick_salt: Vec<u8>,
+}
+
+impl From<VaultPayloadV1WithQuickUnlock> for VaultPayloadV1 {
+    fn from(value: VaultPayloadV1WithQuickUnlock) -> Self {
+        Self {
+            db_id: value.db_id,
+            created_at: value.created_at,
+            items: value.items,
+            argon2_m: value.argon2_m,
+            argon2_t: value.argon2_t,
+            argon2_p: value.argon2_p,
+            pw_wrap: value.pw_wrap,
+            mnem_wrap: vec![],
+            mnemonic_ack: false,
+            session_timeout_sec: value.session_timeout_sec,
+            clipboard_clear_sec: value.clipboard_clear_sec,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum VaultPayloadVersioned {
     V0(VaultPayloadV0),
     V1(VaultPayloadV1),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+enum VaultPayloadVersionedWithQuickUnlock {
+    V0(VaultPayloadV0),
+    V1(VaultPayloadV1WithQuickUnlock),
 }
 
 impl VaultPayloadVersioned {
@@ -471,6 +515,18 @@ pub fn import_vault_from_bytes(
 
     let payload_bytes = crypto::open(kek.as_slice(), &blob, VAULT_FILE_AAD)?;
     VaultPayloadVersioned::try_from_slice(&payload_bytes)
+        .or_else(|_| {
+            VaultPayloadVersionedWithQuickUnlock::try_from_slice(&payload_bytes).map(|payload| {
+                match payload {
+                    VaultPayloadVersionedWithQuickUnlock::V0(payload) => {
+                        VaultPayloadVersioned::V0(payload)
+                    }
+                    VaultPayloadVersionedWithQuickUnlock::V1(payload) => {
+                        VaultPayloadVersioned::V1(payload.into())
+                    }
+                }
+            })
+        })
         .or_else(|_| VaultPayloadV0::try_from_slice(&payload_bytes).map(VaultPayloadVersioned::V0))
         .map_err(|e| FormatError::PayloadDecode(e.to_string()))
 }
@@ -839,6 +895,55 @@ mod tests {
             VaultPayloadVersioned::V1(_) => {
                 panic!("legacy payload must import through V0 fallback")
             }
+        }
+    }
+
+    #[test]
+    fn import_legacy_v1_with_quick_unlock_strips_quick_material() {
+        let (pw_salt, mnem_salt) = fixed_salts();
+        let params = fast_params();
+        let legacy = VaultPayloadVersionedWithQuickUnlock::V1(VaultPayloadV1WithQuickUnlock {
+            db_id: "legacy-v1q-db".to_string(),
+            created_at: 7,
+            items: vec![],
+            argon2_m: params.m_cost,
+            argon2_t: params.t_cost,
+            argon2_p: params.p_cost,
+            pw_wrap: vec![0xaau8; 60],
+            mnem_wrap: vec![0xbbu8; 60],
+            mnemonic_ack: true,
+            session_timeout_sec: 180,
+            clipboard_clear_sec: 25,
+            quick_wrap: vec![0xccu8; 60],
+            quick_salt: vec![0xddu8; 32],
+        });
+        let payload_bytes = borsh::to_vec(&legacy).unwrap();
+        let kek = crypto::derive_key(b"correct horse battery staple", &pw_salt, &params).unwrap();
+        let blob = crypto::seal(kek.as_slice(), &payload_bytes, VAULT_FILE_AAD).unwrap();
+        let (nonce_bytes, ct_with_tag) = blob.split_at(crypto::NONCE_LEN);
+        let mut nonce = [0u8; crypto::NONCE_LEN];
+        nonce.copy_from_slice(nonce_bytes);
+        let bytes = encode(
+            SUPPORTED_VERSION,
+            params.m_cost,
+            params.t_cost,
+            params.p_cost,
+            &pw_salt,
+            &mnem_salt,
+            &nonce,
+            ct_with_tag,
+        );
+
+        let recovered = import_vault_from_bytes(&bytes, "correct horse battery staple").unwrap();
+
+        match recovered {
+            VaultPayloadVersioned::V1(payload) => {
+                assert!(payload.mnem_wrap.is_empty());
+                assert!(!payload.mnemonic_ack);
+                assert_eq!(payload.session_timeout_sec, 180);
+                assert_eq!(payload.clipboard_clear_sec, 25);
+            }
+            VaultPayloadVersioned::V0(_) => panic!("legacy quick V1 must map into current V1"),
         }
     }
 }

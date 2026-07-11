@@ -25,6 +25,7 @@ function resetStores() {
   useSessionStore.setState({
     phase: "setup-needed",
     config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
+    quickPinConfigured: false,
     loading: false,
     error: null,
   });

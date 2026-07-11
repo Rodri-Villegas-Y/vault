@@ -16,6 +16,8 @@ export interface SessionStatus {
   lock_kind: LockKind;
   /** `true` when a vault database exists on this device. */
   setup: boolean;
+  /** `true` when a persistent quick-PIN is configured for this vault. */
+  quick_pin_configured: boolean;
   /** Current idle-timeout setting (seconds). */
   timeout_secs: number;
   /** Current clipboard auto-clear setting (seconds). */

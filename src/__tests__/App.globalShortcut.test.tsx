@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import type { GlobalShortcutPayload, SessionStatus } from "../types";
 
 const mocks = vi.hoisted(() => ({
   globalShortcutHandler: null as ((payload: GlobalShortcutPayload) => void) | null,
+  authorizeExtensionDomain: vi.fn(),
   focusMainWindow: vi.fn(),
   sessionStatus: vi.fn<() => Promise<SessionStatus>>(),
 }));
@@ -37,7 +38,11 @@ vi.mock("../lib/tauri", () => ({
     mocks.globalShortcutHandler = cb;
     return Promise.resolve(vi.fn());
   }),
-  parseRateLimitDelay: vi.fn(() => null),
+  parseRateLimitDelay: vi.fn((error: unknown) => {
+    if (typeof error !== "string") return null;
+    const m = error.match(/retry after\s+(\d+)\s+ms/i);
+    return m ? Number(m[1]) : null;
+  }),
   setQuickPin: vi.fn(),
   clearQuickPin: vi.fn(),
   setNoteShortcut: vi.fn(),
@@ -47,7 +52,7 @@ vi.mock("../lib/tauri", () => ({
   getLoginFields: vi.fn().mockResolvedValue({ fields: {} }),
   onExternalAuthRequest: vi.fn().mockResolvedValue(vi.fn()),
   onExternalAuthorized: vi.fn().mockResolvedValue(vi.fn()),
-  authorizeExtensionDomain: vi.fn().mockResolvedValue(true),
+  authorizeExtensionDomain: mocks.authorizeExtensionDomain,
   VAULT_EVENTS: {
     locked: "vault://locked",
     idling: "vault://idling",
@@ -67,6 +72,7 @@ function status(lock_kind: SessionStatus["lock_kind"]): SessionStatus {
     locked: lock_kind !== "Unlocked",
     lock_kind,
     setup: true,
+    quick_pin_configured: lock_kind !== "FullyLocked",
     timeout_secs: 300,
     clipboard_clear_secs: 20,
     idle_lock_enabled: true,
@@ -80,11 +86,15 @@ describe("App global shortcut handoff", () => {
     useSessionStore.setState({
       phase: "unknown",
       lockKind: "FullyLocked",
+      quickPinConfigured: false,
       loading: false,
       error: null,
       idleWarning: null,
       shortcutUnlockMode: null,
       pendingShortcutNoteId: null,
+      authRequest: null,
+      authLoading: false,
+      authError: null,
     });
     useViewStore.setState({ current: "Setup", editorContext: null });
   });
@@ -125,5 +135,77 @@ describe("App global shortcut handoff", () => {
     });
     // The editor should be showing the note directly.
     expect(useViewStore.getState().current).toBe("Editor");
+  });
+
+  it("renders extension auth in master-password mode when no quick PIN is configured", async () => {
+    mocks.sessionStatus.mockResolvedValueOnce({
+      locked: false,
+      lock_kind: "Unlocked",
+      setup: true,
+      quick_pin_configured: false,
+      timeout_secs: 300,
+      clipboard_clear_secs: 20,
+      idle_lock_enabled: true,
+    });
+
+    useSessionStore.setState({
+      phase: "unlocked",
+      lockKind: "Unlocked",
+      quickPinConfigured: false,
+      authRequest: { hostname: "github.com", item_title: "GitHub Personal" },
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("Contraseña maestra")).toBeInTheDocument();
+    expect(screen.queryByText("PIN rápido")).not.toBeInTheDocument();
+  });
+
+  it("renders extension auth in quick-pin mode when a quick PIN is configured", async () => {
+    mocks.sessionStatus.mockResolvedValueOnce(status("Unlocked"));
+
+    useSessionStore.setState({
+      phase: "unlocked",
+      lockKind: "Unlocked",
+      quickPinConfigured: true,
+      authRequest: { hostname: "github.com", item_title: "GitHub Personal" },
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("PIN rápido")).toBeInTheDocument();
+  });
+
+  it("shows a rate-limited auth error instead of a generic wrong-master message", async () => {
+    mocks.sessionStatus.mockResolvedValueOnce({
+      locked: false,
+      lock_kind: "Unlocked",
+      setup: true,
+      quick_pin_configured: false,
+      timeout_secs: 300,
+      clipboard_clear_secs: 20,
+      idle_lock_enabled: true,
+    });
+    mocks.authorizeExtensionDomain.mockRejectedValueOnce(
+      "unlock failed; rate-limited, retry after 1500 ms",
+    );
+
+    useSessionStore.setState({
+      phase: "unlocked",
+      lockKind: "Unlocked",
+      quickPinConfigured: false,
+      authRequest: { hostname: "github.com", item_title: "GitHub Personal" },
+    });
+
+    render(<App />);
+
+    fireEvent.change(await screen.findByTestId("ext-auth-pin-input"), {
+      target: { value: "master-password" },
+    });
+    fireEvent.click(screen.getByTestId("ext-auth-authorize"));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/1\.5 s/);
+    });
   });
 });

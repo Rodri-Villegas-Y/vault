@@ -28,6 +28,7 @@ interface SessionState {
   phase: SessionPhase;
   lockKind: LockKind;
   config: SessionConfig;
+  quickPinConfigured: boolean;
   /** True while any async session action is in flight. */
   loading: boolean;
   /** Last user-facing error string (Spanish, already localized at source). */
@@ -46,6 +47,8 @@ interface SessionState {
   // --- actions ---
   /** On app mount: ask the backend what state we're in. */
   checkStatus: () => Promise<void>;
+  /** Apply an authoritative backend session snapshot immediately. */
+  syncFromStatus: (status: SessionStatus) => void;
   /** First-run setup: master password → backend creates vault. */
   setup: (masterPassword: string) => Promise<SetupResult | null>;
   /** Daily unlock: master password → backend re-derives key. */
@@ -84,10 +87,25 @@ function derivePhase(s: SessionStatus): SessionPhase {
   return s.locked ? "locked" : "unlocked";
 }
 
+function sessionPatch(s: SessionStatus) {
+  return {
+    phase: derivePhase(s),
+    lockKind: s.lock_kind,
+    config: {
+      timeout_secs: s.timeout_secs,
+      clipboard_clear_secs: s.clipboard_clear_secs,
+      idle_lock_enabled: s.idle_lock_enabled,
+    },
+    quickPinConfigured: s.quick_pin_configured,
+    loading: false,
+  } as const;
+}
+
 export const useSessionStore = create<SessionState>((set) => ({
   phase: "unknown",
   lockKind: "FullyLocked",
   config: INITIAL_CONFIG,
+  quickPinConfigured: false,
   loading: false,
   error: null,
   idleWarning: null,
@@ -97,20 +115,13 @@ export const useSessionStore = create<SessionState>((set) => ({
   authLoading: false,
   authError: null,
 
+  syncFromStatus: (status) => set(sessionPatch(status)),
+
   checkStatus: async () => {
     set({ loading: true, error: null });
     try {
       const s = await sessionStatus();
-      set({
-        phase: derivePhase(s),
-        lockKind: s.lock_kind,
-        config: {
-          timeout_secs: s.timeout_secs,
-          clipboard_clear_secs: s.clipboard_clear_secs,
-          idle_lock_enabled: s.idle_lock_enabled,
-        },
-        loading: false,
-      });
+      set(sessionPatch(s));
     } catch (e) {
       // If the IPC layer itself fails (not running inside Tauri), surface a
       // generic error and leave the phase as unknown so <App /> can show a
@@ -129,6 +140,7 @@ export const useSessionStore = create<SessionState>((set) => ({
       set({
         phase: "unlocked",
         lockKind: "Unlocked",
+        quickPinConfigured: false,
         loading: false,
       });
       return result;
@@ -145,16 +157,7 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ loading: true, error: null });
     try {
       const s = await unlockVault(masterPassword);
-      set({
-        phase: derivePhase(s),
-        lockKind: s.lock_kind,
-        config: {
-          timeout_secs: s.timeout_secs,
-          clipboard_clear_secs: s.clipboard_clear_secs,
-          idle_lock_enabled: s.idle_lock_enabled,
-        },
-        loading: false,
-      });
+      set(sessionPatch(s));
       return !s.locked;
     } catch (e) {
       // The backend returns a Display string for VaultError; for
@@ -172,16 +175,7 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ loading: true, error: null });
     try {
       const s = await unlockQuick(pin);
-      set({
-        phase: derivePhase(s),
-        lockKind: s.lock_kind,
-        config: {
-          timeout_secs: s.timeout_secs,
-          clipboard_clear_secs: s.clipboard_clear_secs,
-          idle_lock_enabled: s.idle_lock_enabled,
-        },
-        loading: false,
-      });
+      set(sessionPatch(s));
       return !s.locked;
     } catch (e) {
       set({
@@ -215,7 +209,7 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ loading: true, error: null });
     try {
       await setQuickPin(newPin, masterPassword);
-      set({ loading: false });
+      set({ loading: false, quickPinConfigured: true });
       return true;
     } catch (e) {
       set({
@@ -230,7 +224,7 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ loading: true, error: null });
     try {
       await clearQuickPin(masterPassword);
-      set({ loading: false });
+      set({ loading: false, quickPinConfigured: false });
       return true;
     } catch (e) {
       set({

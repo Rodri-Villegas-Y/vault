@@ -45,6 +45,7 @@ pub struct SessionStatus {
     pub lock_kind: LockKind,
     /// `true` when a vault database exists on this device.
     pub setup: bool,
+    pub quick_pin_configured: bool,
     /// Current idle-timeout setting (seconds).
     pub timeout_secs: u32,
     /// Current clipboard auto-clear setting (seconds).
@@ -153,14 +154,8 @@ fn validate_quick_pin(pin: &str) -> Result<(), VaultError> {
 pub fn setup_vault_inner(
     state: &mut VaultState,
     master_password: &str,
-    quick_pin: Option<&str>,
 ) -> Result<SetupResult, VaultError> {
-    setup_vault_with_params_and_quick_pin(
-        state,
-        master_password,
-        quick_pin,
-        &Argon2Params::default(),
-    )
+    setup_vault_with_params_and_quick_pin(state, master_password, None, &Argon2Params::default())
 }
 
 /// First-run vault setup with explicit Argon2id parameters. Tests pass reduced
@@ -217,6 +212,8 @@ pub fn setup_vault_with_params_and_quick_pin(
         session_timeout_sec: state.config.timeout_sec,
         clipboard_clear_sec: state.config.clipboard_clear_sec,
         idle_lock_enabled: state.config.idle_lock_enabled,
+        quick_wrap: Vec::new(),
+        quick_salt: Vec::new(),
     };
     db::write_vault_meta(&conn, &meta)?;
     // Register the freshly-created active vault in the slot registry. Without
@@ -231,6 +228,13 @@ pub fn setup_vault_with_params_and_quick_pin(
     let mut session = AppSession::new(dek, now_u);
     if let Some(pin) = quick_pin {
         mint_quick_wrap(&mut session, pin)?;
+        if let Some(quick_wrap) = session.quick_wrap.as_ref() {
+            db::update_quick_unlock_config(
+                &conn,
+                Some(quick_wrap.as_slice()),
+                Some(&session.quick_salt),
+            )?;
+        }
     }
     state.session = Some(session);
     state.conn = Some(conn);
@@ -268,14 +272,34 @@ fn load_meta_and_config(state: &mut VaultState) -> Result<VaultMeta, VaultError>
     Ok(meta)
 }
 
+fn apply_persisted_quick_unlock(session: &mut AppSession, meta: &VaultMeta) {
+    if meta.quick_wrap.is_empty() || meta.quick_salt.len() != crypto::ARGON2_SALT_LEN {
+        session.quick_wrap = None;
+        session.quick_salt = [0; 32];
+        return;
+    }
+
+    let mut quick_salt = [0u8; crypto::ARGON2_SALT_LEN];
+    quick_salt.copy_from_slice(&meta.quick_salt);
+    session.quick_wrap = Some(meta.quick_wrap.clone().into());
+    session.quick_salt = quick_salt;
+}
+
 /// Build a [`SessionStatus`] snapshot from current state.
 pub fn session_status_inner(state: &mut VaultState) -> Result<SessionStatus, VaultError> {
     let setup = state.is_setup();
     let config = state.config;
+    let quick_pin_configured = if setup {
+        let meta = load_meta_and_config(state)?;
+        !meta.quick_wrap.is_empty() && meta.quick_salt.len() == crypto::ARGON2_SALT_LEN
+    } else {
+        false
+    };
     Ok(SessionStatus {
         locked: state.lock_kind() != LockKind::Unlocked,
         lock_kind: state.lock_kind(),
         setup,
+        quick_pin_configured,
         timeout_secs: config.timeout_sec,
         clipboard_clear_secs: config.clipboard_clear_sec,
         idle_lock_enabled: config.idle_lock_enabled,
@@ -288,7 +312,6 @@ pub fn session_status_inner(state: &mut VaultState) -> Result<SessionStatus, Vau
 pub fn unlock_vault_inner(
     state: &mut VaultState,
     master_password: &str,
-    quick_pin: Option<&str>,
 ) -> Result<SessionStatus, VaultError> {
     let meta = load_meta_and_config(state)?;
     let params = params_from_meta(&meta);
@@ -296,9 +319,7 @@ pub fn unlock_vault_inner(
     match crypto::unwrap_dek(&meta.pw_wrap, pw_kek.as_slice()) {
         Ok(dek) => {
             let mut session = AppSession::new(dek, now_unix_secs());
-            if let Some(pin) = quick_pin {
-                mint_quick_wrap(&mut session, pin)?;
-            }
+            apply_persisted_quick_unlock(&mut session, &meta);
             state.session = Some(session);
             state.idle_locked = None;
             state.failure.reset();
@@ -306,6 +327,8 @@ pub fn unlock_vault_inner(
                 locked: false,
                 lock_kind: LockKind::Unlocked,
                 setup: true,
+                quick_pin_configured: !meta.quick_wrap.is_empty()
+                    && meta.quick_salt.len() == crypto::ARGON2_SALT_LEN,
                 timeout_secs: state.config.timeout_sec,
                 clipboard_clear_secs: state.config.clipboard_clear_sec,
                 idle_lock_enabled: state.config.idle_lock_enabled,
@@ -355,6 +378,11 @@ pub fn unlock_quick_inner(state: &mut VaultState, pin: &str) -> Result<SessionSt
                 locked: false,
                 lock_kind: LockKind::Unlocked,
                 setup: true,
+                quick_pin_configured: state
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.quick_wrap.as_ref())
+                    .is_some(),
                 timeout_secs: state.config.timeout_sec,
                 clipboard_clear_secs: state.config.clipboard_clear_sec,
                 idle_lock_enabled: state.config.idle_lock_enabled,
@@ -695,7 +723,9 @@ pub fn copy_field_inner(
 /// so the file is decryptable on a fresh machine with only the master
 /// password. Per-field ciphertext and the source `pw_wrap` are shipped so the
 /// imported vault keeps the same DEK and remains recoverable by master password
-/// only; legacy mnemonic fields are intentionally emitted empty.
+/// only; legacy mnemonic fields are intentionally emitted empty, and quick-PIN
+/// material is intentionally NOT exported so portable files do not gain a
+/// low-entropy alternate unwrap path.
 pub fn export_vault_inner(
     state: &mut VaultState,
     path: String,
@@ -781,7 +811,7 @@ pub fn import_vault_inner(
     state: &mut VaultState,
     path: String,
     master_password: String,
-) -> Result<(), VaultError> {
+) -> Result<SessionStatus, VaultError> {
     let bytes = std::fs::read(&path)?;
     // Parse the header twice here (once for the salts, once inside
     // `import_vault_from_bytes` for the payload). Header parsing is cheap and
@@ -834,6 +864,8 @@ pub fn import_vault_inner(
         session_timeout_sec: payload.session_timeout_sec,
         clipboard_clear_sec: payload.clipboard_clear_sec,
         idle_lock_enabled: db::DEFAULT_IDLE_LOCK_ENABLED,
+        quick_wrap: vec![],
+        quick_salt: vec![],
     };
     db::write_vault_meta(&conn, &meta)?;
     for item in &payload.items {
@@ -865,8 +897,8 @@ pub fn import_vault_inner(
     // Auto-unlock the freshly-imported vault with the master password that
     // just decrypted the file. We reopen via the live conn so the rate-limit
     // counter never sees a failure.
-    unlock_vault_inner(state, &master_password, None)?;
-    Ok(())
+    let status = unlock_vault_inner(state, &master_password)?;
+    Ok(status)
 }
 
 /// `switch_to_backup`. Swaps the active and backup DB files via the
@@ -931,7 +963,17 @@ pub fn set_quick_pin_inner(
         Ok(_dek) => {
             // step 4 — Master verified; re-mint the quick wrap.
             let session = state.session.as_mut().expect("checked above");
-            mint_quick_wrap(session, new_pin)
+            mint_quick_wrap(session, new_pin)?;
+            let quick_wrap = session
+                .quick_wrap
+                .as_ref()
+                .expect("mint_quick_wrap must populate quick_wrap")
+                .to_vec();
+            let quick_salt = session.quick_salt;
+            let _ = session;
+            let conn = state.conn().map_err(VaultError::from)?;
+            db::update_quick_unlock_config(conn, Some(quick_wrap.as_slice()), Some(&quick_salt))?;
+            Ok(())
         }
         Err(_) => {
             // Wrong master — rate-limit, NO mutation of quick_wrap/quick_salt.
@@ -957,6 +999,8 @@ pub fn clear_quick_wrap_inner(
             let session = state.session.as_mut().expect("checked above");
             session.quick_wrap = None;
             session.quick_salt = [0u8; 32];
+            let conn = state.conn().map_err(VaultError::from)?;
+            db::update_quick_unlock_config(conn, None, None)?;
             Ok(())
         }
         Err(_) => {
@@ -982,9 +1026,9 @@ pub fn validate_match_rules(json: &str) -> Result<(), String> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("JSON inválido: {e}"))?;
 
-    let obj = value.as_object().ok_or_else(|| {
-        "match_rules debe ser un objeto JSON".to_string()
-    })?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "match_rules debe ser un objeto JSON".to_string())?;
 
     // Validate field keys
     for key in obj.keys() {
@@ -998,38 +1042,41 @@ pub fn validate_match_rules(json: &str) -> Result<(), String> {
     // Validate each field's selectors
     for key in VALID_FIELD_KEYS {
         if let Some(field_val) = obj.get(*key) {
-            let field_obj = field_val.as_object().ok_or_else(|| {
-                format!("El valor de '{key}' debe ser un objeto")
-            })?;
+            let field_obj = field_val
+                .as_object()
+                .ok_or_else(|| format!("El valor de '{key}' debe ser un objeto"))?;
 
-            let selectors = field_obj.get("selectors").and_then(|v| v.as_array()).ok_or_else(|| {
-                format!("'{key}' debe contener un array 'selectors'")
-            })?;
+            let selectors = field_obj
+                .get("selectors")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| format!("'{key}' debe contener un array 'selectors'"))?;
 
             if selectors.is_empty() {
-                return Err(format!(
-                    "'{key}' debe tener al menos un selector"
-                ));
+                return Err(format!("'{key}' debe tener al menos un selector"));
             }
 
             for (i, sel) in selectors.iter().enumerate() {
-                let sel_obj = sel.as_object().ok_or_else(|| {
-                    format!("El selector {i} debe ser un objeto")
-                })?;
+                let sel_obj = sel
+                    .as_object()
+                    .ok_or_else(|| format!("El selector {i} debe ser un objeto"))?;
 
-                let kind = sel_obj.get("kind").and_then(|v| v.as_str()).ok_or_else(|| {
-                    format!("El selector {i} debe tener un campo 'kind' de tipo string")
-                })?;
+                let kind = sel_obj
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        format!("El selector {i} debe tener un campo 'kind' de tipo string")
+                    })?;
 
                 if !VALID_SELECTOR_KINDS.contains(&kind) {
-                    return Err(format!(
-                        "Tipo de selector no válido: {kind}"
-                    ));
+                    return Err(format!("Tipo de selector no válido: {kind}"));
                 }
 
-                let value = sel_obj.get("value").and_then(|v| v.as_str()).ok_or_else(|| {
-                    format!("El selector {i} debe tener un campo 'value' de tipo string")
-                })?;
+                let value = sel_obj
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        format!("El selector {i} debe tener un campo 'value' de tipo string")
+                    })?;
 
                 if value.trim().is_empty() {
                     return Err("El valor del selector no puede estar vacío".to_string());
@@ -1121,16 +1168,14 @@ fn resolve_nm_host_path() -> Result<std::path::PathBuf, VaultError> {
 
     let candidates = [
         exe_dir.join("vault-nm-host.exe"),
-        exe_dir.join("binaries").join("vault-nm-host-x86_64-pc-windows-msvc.exe"),
-        std::path::PathBuf::from(
-            r"C:\Program Files\Vault\vault-nm-host.exe",
-        ),
-        std::path::PathBuf::from(
-            format!(
-                "{}\\Programs\\Vault\\vault-nm-host.exe",
-                std::env::var("LOCALAPPDATA").unwrap_or_default()
-            ),
-        ),
+        exe_dir
+            .join("binaries")
+            .join("vault-nm-host-x86_64-pc-windows-msvc.exe"),
+        std::path::PathBuf::from(r"C:\Program Files\Vault\vault-nm-host.exe"),
+        std::path::PathBuf::from(format!(
+            "{}\\Programs\\Vault\\vault-nm-host.exe",
+            std::env::var("LOCALAPPDATA").unwrap_or_default()
+        )),
     ];
 
     for candidate in &candidates {
@@ -1145,7 +1190,10 @@ fn resolve_nm_host_path() -> Result<std::path::PathBuf, VaultError> {
 }
 
 #[cfg(windows)]
-pub fn write_nm_host_manifest(manifest_path: &std::path::Path, nm_host_path: &std::path::Path) -> Result<(), String> {
+pub fn write_nm_host_manifest(
+    manifest_path: &std::path::Path,
+    nm_host_path: &std::path::Path,
+) -> Result<(), String> {
     use std::io::Write;
 
     let manifest = serde_json::json!({
@@ -1161,13 +1209,12 @@ pub fn write_nm_host_manifest(manifest_path: &std::path::Path, nm_host_path: &st
         ]
     });
 
-    let json_str = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("JSON error: {e}"))?;
+    let json_str =
+        serde_json::to_string_pretty(&manifest).map_err(|e| format!("JSON error: {e}"))?;
 
     // Ensure parent directory exists
     if let Some(parent) = manifest_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("no se pudo crear directorio: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("no se pudo crear directorio: {e}"))?;
     }
 
     let mut file = std::fs::File::create(manifest_path)
@@ -1199,44 +1246,58 @@ fn run_reg_add(key_path: &str, value: &str) -> Result<(), String> {
 // Extension services (Slice G — PIN-per-domain authorization)
 // ===========================================================================
 
-/// `authorize_extension_domain`. Verifies the quick-PIN against the session's
-/// `quick_wrap`. On success, inserts `(hostname, Instant::now())` into
-/// `auth_tokens` and returns `true`. On wrong PIN, returns `false`. If no
-/// quick-PIN is configured, returns an error suggesting the user configure one.
+/// `authorize_extension_domain`. Uses the quick-PIN when configured; otherwise
+/// falls back to master-password verification. Wrong credentials reuse the same
+/// backend rate-limit semantics as unlock/quick-unlock so extension auth cannot
+/// become a faster online guessing path. On success, inserts
+/// `(hostname, Instant::now())` into `auth_tokens` and returns `true`.
 pub fn authorize_extension_domain_inner(
     state: &mut VaultState,
     hostname: &str,
-    pin: &str,
+    credential: &str,
 ) -> Result<bool, VaultError> {
     // Session must be unlocked
     let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
 
-    let quick_wrap = match &sess.quick_wrap {
-        Some(w) => w,
-        None => {
-            return Err(VaultError::InvalidConfig(
-                "Configurar PIN rápido en la app antes de usar la extensión.".into(),
-            ));
+    if let Some(quick_wrap) = &sess.quick_wrap {
+        if credential.len() < 4
+            || credential.len() > 6
+            || !credential.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(false);
         }
-    };
 
-    // Validate PIN shape before crypto
-    if pin.len() < 4 || pin.len() > 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(false);
+        let quick_kek = crypto::derive_quick_kek(credential.as_bytes(), &sess.quick_salt)?;
+        return match crypto::unwrap_dek(quick_wrap.as_slice(), quick_kek.as_slice()) {
+            Ok(_) => {
+                state
+                    .auth_tokens
+                    .insert(hostname.to_string(), std::time::Instant::now());
+                state.quick_failure.reset();
+                Ok(true)
+            }
+            Err(_) => {
+                let delay = state.quick_failure.record_failure();
+                Err(VaultError::RateLimited { delay_ms: delay })
+            }
+        };
     }
 
-    let quick_kek = crypto::derive_quick_kek(pin.as_bytes(), &sess.quick_salt)?;
-    match crypto::unwrap_dek(quick_wrap.as_slice(), quick_kek.as_slice()) {
+    let _ = sess;
+    let meta = load_meta_and_config(state)?;
+    let params = params_from_meta(&meta);
+    let pw_kek = crypto::derive_key(credential.as_bytes(), &meta.pw_salt, &params)?;
+    match crypto::unwrap_dek(&meta.pw_wrap, pw_kek.as_slice()) {
         Ok(_) => {
             state
                 .auth_tokens
                 .insert(hostname.to_string(), std::time::Instant::now());
-            state.quick_failure.reset();
+            state.failure.reset();
             Ok(true)
         }
         Err(_) => {
-            state.quick_failure.record_failure();
-            Ok(false)
+            let delay = state.failure.record_failure();
+            Err(VaultError::RateLimited { delay_ms: delay })
         }
     }
 }
@@ -1306,171 +1367,163 @@ pub fn start_pipe_server(
     let token = pipe_server::ensure_nm_token(&state.vault_dir)
         .map_err(|e| VaultError::Io(e.to_string()))?;
 
-    let dispatch: DispatchFn = std::sync::Arc::new(move |request: BridgeRequest| -> BridgeResponse {
-        let s = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
-        match request {
-            BridgeRequest::Ping => BridgeResponse::Pong,
-            BridgeRequest::Query { hostname } => {
-                // Require unlocked session (DEK is needed to decrypt url field)
-                let sess = match s.session.as_ref() {
-                    Some(sess) => sess,
-                    None => {
-                        return BridgeResponse::Error {
-                            message: "Vault locked".into(),
-                        };
-                    }
-                };
-                let dek = sess.dek.as_slice().to_vec();
-                let conn = match s.conn.as_ref() {
-                    Some(c) => c,
-                    None => {
-                        return BridgeResponse::Error {
-                            message: "No database connection".into(),
-                        };
-                    }
-                };
-                match crate::db::search_by_hostname(conn, &dek, &hostname) {
-                    Ok(items) => {
-                        // --- Slice G: PIN-per-domain auth check ---
-                        // If we found matching items but the hostname is not
-                        // authorized, emit the auth-request event and return
-                        // AuthResult instead of QueryResult.
-                        if !items.is_empty() && !s.auth_tokens.contains_key(&hostname) {
-                            // Drop the lock before emitting event (event emission
-                            // shouldn't hold the mutex)
-                            let item_title = items[0].title.clone();
-                            drop(s);
-
-                            let _ = app_handle.emit(
-                                crate::EVENT_EXTERNAL_AUTH_REQUEST,
-                                crate::ExternalAuthRequestPayload {
-                                    hostname: hostname.clone(),
-                                    item_title,
-                                },
-                            );
-
-                            return BridgeResponse::AuthResult {
-                                authorized: false,
+    let dispatch: DispatchFn =
+        std::sync::Arc::new(move |request: BridgeRequest| -> BridgeResponse {
+            let s = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
+            match request {
+                BridgeRequest::Ping => BridgeResponse::Pong,
+                BridgeRequest::Query { hostname } => {
+                    // Require unlocked session (DEK is needed to decrypt url field)
+                    let sess = match s.session.as_ref() {
+                        Some(sess) => sess,
+                        None => {
+                            return BridgeResponse::Error {
+                                message: "Vault locked".into(),
                             };
                         }
+                    };
+                    let dek = sess.dek.as_slice().to_vec();
+                    let conn = match s.conn.as_ref() {
+                        Some(c) => c,
+                        None => {
+                            return BridgeResponse::Error {
+                                message: "No database connection".into(),
+                            };
+                        }
+                    };
+                    match crate::db::search_by_hostname(conn, &dek, &hostname) {
+                        Ok(items) => {
+                            // --- Slice G: PIN-per-domain auth check ---
+                            // If we found matching items but the hostname is not
+                            // authorized, emit the auth-request event and return
+                            // AuthResult instead of QueryResult.
+                            if !items.is_empty() && !s.auth_tokens.contains_key(&hostname) {
+                                // Drop the lock before emitting event (event emission
+                                // shouldn't hold the mutex)
+                                let item_title = items[0].title.clone();
+                                drop(s);
 
-                        let suggestions: Vec<LoginSuggestion> = items
-                            .into_iter()
-                            .map(|item| LoginSuggestion {
-                                id: item.id,
-                                title: item.title,
-                                match_rules: item.match_rules,
-                            })
-                            .collect();
-                        BridgeResponse::QueryResult {
-                            items: suggestions,
+                                let _ = app_handle.emit(
+                                    crate::EVENT_EXTERNAL_AUTH_REQUEST,
+                                    crate::ExternalAuthRequestPayload {
+                                        hostname: hostname.clone(),
+                                        item_title,
+                                    },
+                                );
+
+                                return BridgeResponse::AuthResult { authorized: false };
+                            }
+
+                            let suggestions: Vec<LoginSuggestion> = items
+                                .into_iter()
+                                .map(|item| LoginSuggestion {
+                                    id: item.id,
+                                    title: item.title,
+                                    match_rules: item.match_rules,
+                                })
+                                .collect();
+                            BridgeResponse::QueryResult { items: suggestions }
+                        }
+                        Err(e) => BridgeResponse::Error {
+                            message: format!("query error: {e}"),
+                        },
+                    }
+                }
+                BridgeRequest::GetFields {
+                    item_id,
+                    fields: requested_fields,
+                } => {
+                    let sess = match s.session.as_ref() {
+                        Some(sess) => sess,
+                        None => {
+                            return BridgeResponse::Error {
+                                message: "Vault locked".into(),
+                            };
+                        }
+                    };
+                    let dek = sess.dek.as_slice().to_vec();
+                    let conn = match s.conn.as_ref() {
+                        Some(c) => c,
+                        None => {
+                            return BridgeResponse::Error {
+                                message: "No database connection".into(),
+                            };
+                        }
+                    };
+                    match crate::db::get_login_fields(conn, &dek, &item_id, &requested_fields) {
+                        Ok(fields) => BridgeResponse::FieldValues { fields },
+                        Err(e) => BridgeResponse::Error {
+                            message: format!("get_fields error: {e}"),
+                        },
+                    }
+                }
+                BridgeRequest::Authorize { hostname, pin } => {
+                    // Pipe-level authorize: extension can send PIN directly through
+                    // the NM host bridge for authorization.
+                    let sess = match s.session.as_ref() {
+                        Some(sess) => sess,
+                        None => {
+                            return BridgeResponse::Error {
+                                message: "Vault locked".into(),
+                            };
+                        }
+                    };
+
+                    let quick_wrap = match &sess.quick_wrap {
+                        Some(w) => w,
+                        None => {
+                            return BridgeResponse::Error {
+                                message:
+                                    "Configurar PIN rápido en la app antes de usar la extensión."
+                                        .into(),
+                            };
+                        }
+                    };
+
+                    let quick_salt = sess.quick_salt;
+                    // Drop the session borrow before derive_quick_kek (which needs &[u8])
+                    let wrap_bytes = quick_wrap.clone();
+                    let _ = sess;
+                    // We need to re-lock for mutation. Use the vault_arc.
+                    drop(s);
+
+                    let authorized =
+                        match crate::crypto::derive_quick_kek(pin.as_bytes(), &quick_salt) {
+                            Ok(quick_kek) => crate::crypto::unwrap_dek(
+                                wrap_bytes.as_slice(),
+                                quick_kek.as_slice(),
+                            )
+                            .is_ok(),
+                            Err(_) => false,
+                        };
+
+                    // Re-lock to mutate state
+                    {
+                        let mut s2 = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
+                        if authorized {
+                            s2.auth_tokens
+                                .insert(hostname.clone(), std::time::Instant::now());
+                            s2.quick_failure.reset();
+
+                            let _ = app_handle.emit(
+                                crate::EVENT_EXTERNAL_AUTHORIZED,
+                                crate::ExternalAuthRequestPayload {
+                                    hostname: hostname.clone(),
+                                    item_title: String::new(),
+                                },
+                            );
+                        } else {
+                            s2.quick_failure.record_failure();
                         }
                     }
-                    Err(e) => BridgeResponse::Error {
-                        message: format!("query error: {e}"),
-                    },
+
+                    BridgeResponse::AuthResult { authorized }
                 }
             }
-            BridgeRequest::GetFields {
-                item_id,
-                fields: requested_fields,
-            } => {
-                let sess = match s.session.as_ref() {
-                    Some(sess) => sess,
-                    None => {
-                        return BridgeResponse::Error {
-                            message: "Vault locked".into(),
-                        };
-                    }
-                };
-                let dek = sess.dek.as_slice().to_vec();
-                let conn = match s.conn.as_ref() {
-                    Some(c) => c,
-                    None => {
-                        return BridgeResponse::Error {
-                            message: "No database connection".into(),
-                        };
-                    }
-                };
-                match crate::db::get_login_fields(conn, &dek, &item_id, &requested_fields) {
-                    Ok(fields) => BridgeResponse::FieldValues { fields },
-                    Err(e) => BridgeResponse::Error {
-                        message: format!("get_fields error: {e}"),
-                    },
-                }
-            }
-            BridgeRequest::Authorize { hostname, pin } => {
-                // Pipe-level authorize: extension can send PIN directly through
-                // the NM host bridge for authorization.
-                let sess = match s.session.as_ref() {
-                    Some(sess) => sess,
-                    None => {
-                        return BridgeResponse::Error {
-                            message: "Vault locked".into(),
-                        };
-                    }
-                };
+        });
 
-                let quick_wrap = match &sess.quick_wrap {
-                    Some(w) => w,
-                    None => {
-                        return BridgeResponse::Error {
-                            message: "Configurar PIN rápido en la app antes de usar la extensión."
-                                .into(),
-                        };
-                    }
-                };
-
-                let quick_salt = sess.quick_salt;
-                // Drop the session borrow before derive_quick_kek (which needs &[u8])
-                let wrap_bytes = quick_wrap.clone();
-                let _ = sess;
-                // We need to re-lock for mutation. Use the vault_arc.
-                drop(s);
-
-                let authorized = match crate::crypto::derive_quick_kek(
-                    pin.as_bytes(),
-                    &quick_salt,
-                ) {
-                    Ok(quick_kek) => crate::crypto::unwrap_dek(
-                        wrap_bytes.as_slice(),
-                        quick_kek.as_slice(),
-                    )
-                    .is_ok(),
-                    Err(_) => false,
-                };
-
-                // Re-lock to mutate state
-                {
-                    let mut s2 = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
-                    if authorized {
-                        s2.auth_tokens
-                            .insert(hostname.clone(), std::time::Instant::now());
-                        s2.quick_failure.reset();
-
-                        let _ = app_handle.emit(
-                            crate::EVENT_EXTERNAL_AUTHORIZED,
-                            crate::ExternalAuthRequestPayload {
-                                hostname: hostname.clone(),
-                                item_title: String::new(),
-                            },
-                        );
-                    } else {
-                        s2.quick_failure.record_failure();
-                    }
-                }
-
-                BridgeResponse::AuthResult { authorized }
-            }
-        }
-    });
-
-    let handle = pipe_server::create_pipe_server(
-        pipe_server::DEFAULT_PIPE_NAME,
-        token,
-        dispatch,
-    )
-    .map_err(|e| VaultError::Io(e.to_string()))?;
+    let handle = pipe_server::create_pipe_server(pipe_server::DEFAULT_PIPE_NAME, token, dispatch)
+        .map_err(|e| VaultError::Io(e.to_string()))?;
     state.pipe_server = Some(handle);
     Ok(())
 }
@@ -1530,8 +1583,21 @@ mod tests {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         // Setup vault with a known master password AND a quick-PIN.
-        setup_vault_with_params_and_quick_pin(&mut state, "correct horse battery staple", Some(pin), &fast_params()).unwrap();
-        let initial_wrap = state.session.as_ref().unwrap().quick_wrap.clone().map(|w| w.to_vec()).unwrap_or_default();
+        setup_vault_with_params_and_quick_pin(
+            &mut state,
+            "correct horse battery staple",
+            Some(pin),
+            &fast_params(),
+        )
+        .unwrap();
+        let initial_wrap = state
+            .session
+            .as_ref()
+            .unwrap()
+            .quick_wrap
+            .clone()
+            .map(|w| w.to_vec())
+            .unwrap_or_default();
         let initial_salt = state.session.as_ref().unwrap().quick_salt;
         (state, initial_wrap, initial_salt)
     }
@@ -1555,8 +1621,18 @@ mod tests {
         assert_eq!(state.failure.consecutive_failures, 1);
 
         // quick_wrap must be byte-for-byte identical
-        let current_wrap = state.session.as_ref().unwrap().quick_wrap.as_ref().map(|w| w.to_vec());
-        assert_eq!(current_wrap, Some(initial_wrap), "quick_wrap must not change after wrong master");
+        let current_wrap = state
+            .session
+            .as_ref()
+            .unwrap()
+            .quick_wrap
+            .as_ref()
+            .map(|w| w.to_vec());
+        assert_eq!(
+            current_wrap,
+            Some(initial_wrap),
+            "quick_wrap must not change after wrong master"
+        );
         assert_eq!(
             state.session.as_ref().unwrap().quick_salt,
             initial_salt,
@@ -1573,8 +1649,12 @@ mod tests {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         setup_vault_with_params_and_quick_pin(
-            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
-        ).unwrap();
+            &mut state,
+            "correct horse battery staple",
+            Some("1234"),
+            &fast_params(),
+        )
+        .unwrap();
 
         let result = set_quick_pin_inner(&mut state, "abc", "correct horse battery staple");
 
@@ -1585,8 +1665,10 @@ mod tests {
             "malformed PIN must be rejected before master check, got {err:?}"
         );
         // Failure counter must NOT be incremented — no master derivation was attempted.
-        assert_eq!(state.failure.consecutive_failures, 0,
-            "malformed PIN must not increment master failure counter (cheap rejection)");
+        assert_eq!(
+            state.failure.consecutive_failures, 0,
+            "malformed PIN must not increment master failure counter (cheap rejection)"
+        );
     }
 
     #[test]
@@ -1594,8 +1676,12 @@ mod tests {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         setup_vault_with_params_and_quick_pin(
-            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
-        ).unwrap();
+            &mut state,
+            "correct horse battery staple",
+            Some("1234"),
+            &fast_params(),
+        )
+        .unwrap();
         // Idle-lock the session.
         crate::session::lock_session(&mut state, crate::session::LockSessionKind::Idle).unwrap();
         assert_eq!(state.lock_kind(), LockKind::IdleLocked);
@@ -1620,8 +1706,12 @@ mod tests {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         setup_vault_with_params_and_quick_pin(
-            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
-        ).unwrap();
+            &mut state,
+            "correct horse battery staple",
+            Some("1234"),
+            &fast_params(),
+        )
+        .unwrap();
         // Full-lock the session.
         crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
         assert_eq!(state.lock_kind(), LockKind::FullyLocked);
@@ -1640,19 +1730,38 @@ mod tests {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         setup_vault_with_params_and_quick_pin(
-            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
-        ).unwrap();
+            &mut state,
+            "correct horse battery staple",
+            Some("1234"),
+            &fast_params(),
+        )
+        .unwrap();
 
         // Record the initial quick_wrap bytes.
-        let initial_wrap_bytes = state.session.as_ref().unwrap().quick_wrap.as_ref().map(|w| w.to_vec());
+        let initial_wrap_bytes = state
+            .session
+            .as_ref()
+            .unwrap()
+            .quick_wrap
+            .as_ref()
+            .map(|w| w.to_vec());
 
         // Re-mint with a new PIN.
         let result = set_quick_pin_inner(&mut state, "5678", "correct horse battery staple");
         assert!(result.is_ok(), "valid set_quick_pin must succeed");
 
         // The quick_wrap must now be different from the original.
-        let new_wrap_bytes = state.session.as_ref().unwrap().quick_wrap.as_ref().map(|w| w.to_vec());
-        assert_ne!(new_wrap_bytes, initial_wrap_bytes, "quick_wrap must change after re-mint");
+        let new_wrap_bytes = state
+            .session
+            .as_ref()
+            .unwrap()
+            .quick_wrap
+            .as_ref()
+            .map(|w| w.to_vec());
+        assert_ne!(
+            new_wrap_bytes, initial_wrap_bytes,
+            "quick_wrap must change after re-mint"
+        );
 
         // Idle-lock the session and verify the NEW PIN works.
         crate::session::lock_session(&mut state, crate::session::LockSessionKind::Idle).unwrap();
@@ -1669,7 +1778,10 @@ mod tests {
         // New PIN must succeed. State is still idle-locked (old PIN didn't consume it).
         assert_eq!(state.lock_kind(), LockKind::IdleLocked);
         let new_resume = unlock_quick_inner(&mut state, "5678");
-        assert!(new_resume.is_ok(), "new PIN must succeed after re-mint + idle lock");
+        assert!(
+            new_resume.is_ok(),
+            "new PIN must succeed after re-mint + idle lock"
+        );
         assert_eq!(state.lock_kind(), LockKind::Unlocked);
     }
 
@@ -1691,8 +1803,18 @@ mod tests {
         );
         assert_eq!(state.failure.consecutive_failures, 1);
 
-        let current_wrap = state.session.as_ref().unwrap().quick_wrap.as_ref().map(|w| w.to_vec());
-        assert_eq!(current_wrap, Some(initial_wrap), "quick_wrap must not change after wrong master");
+        let current_wrap = state
+            .session
+            .as_ref()
+            .unwrap()
+            .quick_wrap
+            .as_ref()
+            .map(|w| w.to_vec());
+        assert_eq!(
+            current_wrap,
+            Some(initial_wrap),
+            "quick_wrap must not change after wrong master"
+        );
         assert_eq!(
             state.session.as_ref().unwrap().quick_salt,
             initial_salt,
@@ -1744,15 +1866,16 @@ mod tests {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         setup_vault_with_params_and_quick_pin(
-            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
-        ).unwrap();
+            &mut state,
+            "correct horse battery staple",
+            Some("1234"),
+            &fast_params(),
+        )
+        .unwrap();
         crate::session::lock_session(&mut state, crate::session::LockSessionKind::Idle).unwrap();
 
         let result = clear_quick_wrap_inner(&mut state, "correct horse battery staple");
-        assert!(
-            result.is_err(),
-            "clear on idle-locked must be rejected"
-        );
+        assert!(result.is_err(), "clear on idle-locked must be rejected");
         assert!(
             matches!(&result.unwrap_err(), VaultError::Locked),
             "idle-locked clear must yield Locked"
@@ -1766,15 +1889,16 @@ mod tests {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         setup_vault_with_params_and_quick_pin(
-            &mut state, "correct horse battery staple", Some("1234"), &fast_params(),
-        ).unwrap();
+            &mut state,
+            "correct horse battery staple",
+            Some("1234"),
+            &fast_params(),
+        )
+        .unwrap();
         crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
 
         let result = clear_quick_wrap_inner(&mut state, "correct horse battery staple");
-        assert!(
-            result.is_err(),
-            "clear on fully-locked must be rejected"
-        );
+        assert!(result.is_err(), "clear on fully-locked must be rejected");
         assert!(
             matches!(&result.unwrap_err(), VaultError::Locked),
             "fully-locked clear must yield Locked"
@@ -1788,10 +1912,7 @@ mod tests {
     const MATCH_RULES_JSON: &str = r#"{"username":{"selectors":[{"kind":"name","value":"email"}]},"password":{"selectors":[{"kind":"type","value":"password"}]}}"#;
 
     /// Helper: create a login item with optional match_rules field.
-    fn create_login_with_fields(
-        state: &mut VaultState,
-        extra_fields: Vec<(&str, &str)>,
-    ) -> String {
+    fn create_login_with_fields(state: &mut VaultState, extra_fields: Vec<(&str, &str)>) -> String {
         let mut fields: HashMap<String, String> = [
             ("title".to_string(), "GitHub".to_string()),
             ("url".to_string(), "https://github.com".to_string()),
@@ -1810,25 +1931,30 @@ mod tests {
     fn test_create_login_with_match_rules() {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
-        setup_vault_with_params(
-            &mut state, "correct horse battery staple", &fast_params(),
-        ).unwrap();
+        setup_vault_with_params(&mut state, "correct horse battery staple", &fast_params())
+            .unwrap();
 
         let id = create_login_with_fields(&mut state, vec![("match_rules", MATCH_RULES_JSON)]);
 
         let detail = get_item_inner(&mut state, id).unwrap();
         let mr = detail.fields.get("match_rules");
-        assert!(mr.is_some(), "match_rules must be present in decrypted fields");
-        assert_eq!(mr.unwrap(), MATCH_RULES_JSON, "match_rules JSON must round-trip intact");
+        assert!(
+            mr.is_some(),
+            "match_rules must be present in decrypted fields"
+        );
+        assert_eq!(
+            mr.unwrap(),
+            MATCH_RULES_JSON,
+            "match_rules JSON must round-trip intact"
+        );
     }
 
     #[test]
     fn test_login_without_match_rules_is_null() {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
-        setup_vault_with_params(
-            &mut state, "correct horse battery staple", &fast_params(),
-        ).unwrap();
+        setup_vault_with_params(&mut state, "correct horse battery staple", &fast_params())
+            .unwrap();
 
         let id = create_login_with_fields(&mut state, vec![]);
 
@@ -1853,14 +1979,18 @@ mod tests {
         assert_eq!(state.lock_kind(), LockKind::FullyLocked);
 
         // Unlock
-        unlock_vault_inner(&mut state, pw, None).unwrap();
+        unlock_vault_inner(&mut state, pw).unwrap();
         assert_eq!(state.lock_kind(), LockKind::Unlocked);
 
         // Verify match_rules survived
         let detail = get_item_inner(&mut state, id).unwrap();
         let mr = detail.fields.get("match_rules");
         assert!(mr.is_some(), "match_rules must survive lock/unlock");
-        assert_eq!(mr.unwrap(), MATCH_RULES_JSON, "match_rules JSON must survive lock/unlock");
+        assert_eq!(
+            mr.unwrap(),
+            MATCH_RULES_JSON,
+            "match_rules JSON must survive lock/unlock"
+        );
     }
 
     #[test]
@@ -1879,19 +2009,32 @@ mod tests {
 
         // Create a second vault state for import
         let import_dir = TestDir::new();
-        let mut import_state = VaultState::new(import_dir.path().to_path_buf(), Arc::new(TestClipboard));
+        let mut import_state =
+            VaultState::new(import_dir.path().to_path_buf(), Arc::new(TestClipboard));
 
         // Import
-        import_vault_inner(&mut import_state, export_path.to_string_lossy().to_string(), pw.to_string()).unwrap();
+        import_vault_inner(
+            &mut import_state,
+            export_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        )
+        .unwrap();
 
         // The imported vault has a different UUID, so we need to search for the item by title
         let items = list_items_inner(&mut import_state, Some("login".to_string())).unwrap();
-        let imported = items.iter().find(|i| i.title == "GitHub").expect("imported item must exist");
+        let imported = items
+            .iter()
+            .find(|i| i.title == "GitHub")
+            .expect("imported item must exist");
 
         let detail = get_item_inner(&mut import_state, imported.id.clone()).unwrap();
         let mr = detail.fields.get("match_rules");
         assert!(mr.is_some(), "match_rules must survive export/import");
-        assert_eq!(mr.unwrap(), MATCH_RULES_JSON, "match_rules JSON must survive export/import");
+        assert_eq!(
+            mr.unwrap(),
+            MATCH_RULES_JSON,
+            "match_rules JSON must survive export/import"
+        );
     }
 
     // =========================================================================
@@ -1900,21 +2043,24 @@ mod tests {
 
     /// Helper: set up an unlocked vault with a known quick-PIN, then create
     /// a login item at a given URL. Returns the state + the login item id.
-    fn setup_unlocked_with_login(
-        quick_pin: &str,
-        url: &str,
-    ) -> (VaultState, String) {
+    fn setup_unlocked_with_login(quick_pin: &str, url: &str) -> (VaultState, String) {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         setup_vault_with_params_and_quick_pin(
-            &mut state, "correct horse battery staple", Some(quick_pin), &fast_params(),
-        ).unwrap();
+            &mut state,
+            "correct horse battery staple",
+            Some(quick_pin),
+            &fast_params(),
+        )
+        .unwrap();
         let fields: HashMap<String, String> = [
             ("title".to_string(), "GitHub Personal".to_string()),
             ("url".to_string(), url.to_string()),
             ("username".to_string(), "alice".to_string()),
             ("password".to_string(), "s3cret".to_string()),
-        ].into_iter().collect();
+        ]
+        .into_iter()
+        .collect();
         let item_id = create_item_inner(&mut state, "login".to_string(), fields).unwrap();
         (state, item_id)
     }
@@ -1929,7 +2075,10 @@ mod tests {
         assert!(result.is_ok(), "valid PIN must authorize domain");
         assert!(result.unwrap(), "authorization must return true");
 
-        assert!(state.auth_tokens.contains_key("github.com"), "auth_tokens must contain authorized hostname");
+        assert!(
+            state.auth_tokens.contains_key("github.com"),
+            "auth_tokens must contain authorized hostname"
+        );
         assert!(state.auth_tokens.len() == 1);
     }
 
@@ -1940,9 +2089,11 @@ mod tests {
         assert!(state.auth_tokens.is_empty());
 
         let result = authorize_extension_domain_inner(&mut state, "github.com", "999999");
-        // Wrong PIN should return false, not an error
-        assert!(result.is_ok(), "wrong PIN should not be an Err — it returns false");
-        assert!(!result.unwrap(), "wrong PIN must return false");
+        assert!(result.is_err(), "wrong PIN must be rate-limited");
+        assert!(matches!(
+            result.unwrap_err(),
+            VaultError::RateLimited { delay_ms: 250 }
+        ));
 
         assert!(
             state.auth_tokens.is_empty(),
@@ -1953,21 +2104,29 @@ mod tests {
     }
 
     #[test]
-    fn test_authorize_domain_rejects_when_no_quick_pin_set() {
+    fn test_authorize_domain_falls_back_to_master_when_no_quick_pin_set() {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
-        setup_vault_with_params(
-            &mut state, "correct horse battery staple", &fast_params(),
-        ).unwrap();
-        // No quick_pin set — quick_wrap is None
+        setup_vault_with_params(&mut state, "correct horse battery staple", &fast_params())
+            .unwrap();
 
-        let result = authorize_extension_domain_inner(&mut state, "github.com", "123456");
-        assert!(result.is_err(), "must reject when no quick_pin configured");
-        let err = result.unwrap_err();
+        let ok = authorize_extension_domain_inner(
+            &mut state,
+            "github.com",
+            "correct horse battery staple",
+        )
+        .unwrap();
         assert!(
-            err.to_string().contains("Configurar PIN rápido"),
-            "error must mention PIN configuration: {err}"
+            ok,
+            "master password must authorize when no quick PIN is configured"
         );
+        assert!(state.auth_tokens.contains_key("github.com"));
+
+        let wrong = authorize_extension_domain_inner(&mut state, "gitlab.com", "wrong-password")
+            .unwrap_err();
+        assert!(matches!(wrong, VaultError::RateLimited { delay_ms: 250 }));
+        assert!(!state.auth_tokens.contains_key("gitlab.com"));
+        assert_eq!(state.failure.consecutive_failures, 1);
     }
 
     #[test]
@@ -1975,8 +2134,12 @@ mod tests {
         let dir = TestDir::new();
         let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
         setup_vault_with_params_and_quick_pin(
-            &mut state, "correct horse battery staple", Some("123456"), &fast_params(),
-        ).unwrap();
+            &mut state,
+            "correct horse battery staple",
+            Some("123456"),
+            &fast_params(),
+        )
+        .unwrap();
         crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
 
         let result = authorize_extension_domain_inner(&mut state, "github.com", "123456");
@@ -1994,7 +2157,10 @@ mod tests {
 
         // Full lock
         crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
-        assert!(state.auth_tokens.is_empty(), "auth_tokens must be cleared on full lock");
+        assert!(
+            state.auth_tokens.is_empty(),
+            "auth_tokens must be cleared on full lock"
+        );
     }
 
     // =========================================================================
@@ -2005,28 +2171,40 @@ mod tests {
     fn test_match_rules_validation_valid() {
         // Valid JSON should pass validation
         let valid = r#"{"username":{"selectors":[{"kind":"name","value":"email"}]},"password":{"selectors":[{"kind":"type","value":"password"}]}}"#;
-        assert!(validate_match_rules(valid).is_ok(), "valid match_rules must pass");
+        assert!(
+            validate_match_rules(valid).is_ok(),
+            "valid match_rules must pass"
+        );
     }
 
     #[test]
     fn test_match_rules_validation_invalid_kind() {
         let invalid = r#"{"username":{"selectors":[{"kind":"css","value":"email"}]}}"#;
         let err = validate_match_rules(invalid).unwrap_err();
-        assert!(err.contains("Tipo de selector no válido"), "should reject invalid kind");
+        assert!(
+            err.contains("Tipo de selector no válido"),
+            "should reject invalid kind"
+        );
     }
 
     #[test]
     fn test_match_rules_validation_empty_selectors() {
         let empty = r#"{"username":{"selectors":[]}}"#;
         let err = validate_match_rules(empty).unwrap_err();
-        assert!(err.contains("al menos un selector"), "should reject empty selectors: {err}");
+        assert!(
+            err.contains("al menos un selector"),
+            "should reject empty selectors: {err}"
+        );
     }
 
     #[test]
     fn test_match_rules_validation_unknown_field() {
         let unknown = r#"{"email":{"selectors":[{"kind":"name","value":"email"}]}}"#;
         let err = validate_match_rules(unknown).unwrap_err();
-        assert!(err.contains("Campo no reconocido"), "should reject unknown field key");
+        assert!(
+            err.contains("Campo no reconocido"),
+            "should reject unknown field key"
+        );
     }
 
     #[test]

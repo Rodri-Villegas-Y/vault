@@ -78,6 +78,8 @@ const META_FMT_VERSION: &str = "fmt_version";
 const META_SESSION_TIMEOUT: &str = "session_timeout_sec";
 const META_CLIPBOARD_CLEAR: &str = "clipboard_clear_sec";
 const META_IDLE_LOCK_ENABLED: &str = "idle_lock_enabled";
+const META_QUICK_WRAP: &str = "quick_wrap";
+const META_QUICK_SALT: &str = "quick_salt";
 
 /// Cipher identifier persisted in `vault_meta` for forward compatibility.
 const CIPHER_ID: &str = "chacha20poly1305";
@@ -381,6 +383,8 @@ pub struct VaultMeta {
     pub session_timeout_sec: u32,
     pub clipboard_clear_sec: u32,
     pub idle_lock_enabled: bool,
+    pub quick_wrap: Vec<u8>,
+    pub quick_salt: Vec<u8>,
 }
 
 /// Write the full [`VaultMeta`] batch atomically (single transaction).
@@ -412,6 +416,8 @@ pub fn write_vault_meta(conn: &Connection, meta: &VaultMeta) -> Result<(), DbErr
         META_IDLE_LOCK_ENABLED,
         if meta.idle_lock_enabled { 1 } else { 0 },
     )?;
+    meta_put_blob(&tx, META_QUICK_WRAP, &meta.quick_wrap)?;
+    meta_put_blob(&tx, META_QUICK_SALT, &meta.quick_salt)?;
     tx.commit()?;
     Ok(())
 }
@@ -444,6 +450,8 @@ pub fn read_vault_meta(conn: &Connection) -> Result<VaultMeta, DbError> {
     let idle_lock_enabled = meta_get_i64(conn, META_IDLE_LOCK_ENABLED)?
         .map(|v| v != 0)
         .unwrap_or(DEFAULT_IDLE_LOCK_ENABLED);
+    let quick_wrap = meta_get_blob(conn, META_QUICK_WRAP)?.unwrap_or_default();
+    let quick_salt = meta_get_blob(conn, META_QUICK_SALT)?.unwrap_or_default();
 
     Ok(VaultMeta {
         db_id,
@@ -460,7 +468,19 @@ pub fn read_vault_meta(conn: &Connection) -> Result<VaultMeta, DbError> {
         session_timeout_sec,
         clipboard_clear_sec,
         idle_lock_enabled,
+        quick_wrap,
+        quick_salt,
     })
+}
+
+pub fn update_quick_unlock_config(
+    conn: &Connection,
+    quick_wrap: Option<&[u8]>,
+    quick_salt: Option<&[u8]>,
+) -> Result<(), DbError> {
+    meta_put_blob(conn, META_QUICK_WRAP, quick_wrap.unwrap_or(&[]))?;
+    meta_put_blob(conn, META_QUICK_SALT, quick_salt.unwrap_or(&[]))?;
+    Ok(())
 }
 
 /// Update session config keys individually. `None` fields are left unchanged.
@@ -1197,8 +1217,12 @@ pub fn extract_hostname(url: &str) -> &str {
     let s = url
         .trim_start_matches("https://")
         .trim_start_matches("http://");
-    s.split('/').next().unwrap_or(s)
-        .split(':').next().unwrap_or(s)
+    s.split('/')
+        .next()
+        .unwrap_or(s)
+        .split(':')
+        .next()
+        .unwrap_or(s)
 }
 
 /// Decrypt one named field from an item, returning `None` if the field row
@@ -1265,9 +1289,11 @@ pub fn get_login_fields(
 ) -> Result<::std::collections::HashMap<String, String>, DbError> {
     // Verify the item exists
     let exists: Option<i64> = conn
-        .query_row("SELECT 1 FROM items WHERE id = ?1", params![item_id], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT 1 FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )
         .optional()?;
     if exists.is_none() {
         return Err(DbError::ItemNotFound {
@@ -1341,6 +1367,8 @@ mod tests {
             session_timeout_sec: 300,
             clipboard_clear_sec: 30,
             idle_lock_enabled: true,
+            quick_wrap: vec![],
+            quick_salt: vec![],
         }
     }
 
@@ -2370,10 +2398,7 @@ mod tests {
 
     #[test]
     fn test_extract_hostname_strips_path() {
-        assert_eq!(
-            extract_hostname("https://github.com/login"),
-            "github.com"
-        );
+        assert_eq!(extract_hostname("https://github.com/login"), "github.com");
         assert_eq!(
             extract_hostname("https://github.com/a/b/c?q=1"),
             "github.com"
@@ -2383,7 +2408,10 @@ mod tests {
     #[test]
     fn test_extract_hostname_strips_port() {
         assert_eq!(extract_hostname("http://localhost:8080/admin"), "localhost");
-        assert_eq!(extract_hostname("https://example.com:443/path"), "example.com");
+        assert_eq!(
+            extract_hostname("https://example.com:443/path"),
+            "example.com"
+        );
     }
 
     #[test]
@@ -2504,8 +2532,7 @@ mod tests {
     fn test_search_by_hostname_with_match_rules() {
         let conn = open_in_memory().unwrap();
         let dek = test_dek();
-        let match_rules_json =
-            r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#;
+        let match_rules_json = r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#;
         let id = create_item(
             &conn,
             &dek,
@@ -2584,13 +2611,8 @@ mod tests {
     fn test_get_login_fields_unknown_id_errors() {
         let conn = open_in_memory().unwrap();
         let dek = test_dek();
-        let err = get_login_fields(
-            &conn,
-            &dek,
-            "nonexistent-id",
-            &["username".to_string()],
-        )
-        .unwrap_err();
+        let err =
+            get_login_fields(&conn, &dek, "nonexistent-id", &["username".to_string()]).unwrap_err();
         assert!(matches!(err, DbError::ItemNotFound { .. }));
     }
 

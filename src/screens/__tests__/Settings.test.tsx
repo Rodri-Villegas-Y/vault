@@ -50,6 +50,7 @@ function resetSessionStore() {
     useSessionStore.setState({
       phase: "unlocked",
       config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
+      quickPinConfigured: false,
       loading: false,
       error: null,
   });
@@ -230,9 +231,10 @@ describe("Settings screen", () => {
     expect(
       screen.getByRole("button", { name: "Establecer PIN" }),
     ).toBeInTheDocument();
+    // "Limpiar PIN" only appears when quickPinConfigured is true
     expect(
-      screen.getByRole("button", { name: "Limpiar PIN" }),
-    ).toBeInTheDocument();
+      screen.queryByRole("button", { name: "Limpiar PIN" }),
+    ).not.toBeInTheDocument();
   });
 
   it("set_quick_pin mismatched confirm PIN sets local error without calling invoke", async () => {
@@ -285,6 +287,7 @@ describe("Settings screen", () => {
     const user = userEvent.setup();
     vi.mocked(listBackups).mockResolvedValue([]);
     vi.mocked(clearQuickPin).mockResolvedValue(undefined);
+    useSessionStore.setState({ quickPinConfigured: true });
     render(<Settings />);
 
     await waitFor(() =>
@@ -347,12 +350,15 @@ describe("Settings screen", () => {
 
     await user.click(screen.getByRole("button", { name: "Establecer PIN" }));
 
+    // After success the UI flips to "configured" mode and shows success message.
     await waitFor(() =>
-      expect(screen.getByText("PIN rápido configurado.")).toBeInTheDocument(),
+      expect(screen.getByText("PIN rápido establecido.")).toBeInTheDocument(),
     );
-    expect(masterInput.value).toBe("");
-    expect(newInput.value).toBe("");
-    expect(confirmInput.value).toBe("");
+    // The master input is still rendered (for clearing) and should be cleared.
+    await waitFor(() => {
+      const masterAfter = screen.getByLabelText("Contraseña maestra") as HTMLInputElement;
+      expect(masterAfter.value).toBe("");
+    });
   });
 
   it("calls switch_to_backup after confirmation and routes to Unlock", async () => {

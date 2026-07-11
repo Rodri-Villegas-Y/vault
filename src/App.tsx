@@ -8,6 +8,7 @@ import {
   onVaultLocked,
   onExternalAuthRequest,
   authorizeExtensionDomain,
+  parseRateLimitDelay,
   sessionStatus,
 } from "./lib/tauri";
 import { resolveGlobalShortcutRoute } from "./lib/globalShortcutRouter";
@@ -56,6 +57,7 @@ function App() {
   const authRequest = useSessionStore((s) => s.authRequest);
   const authLoading = useSessionStore((s) => s.authLoading);
   const authError = useSessionStore((s) => s.authError);
+  const quickPinConfigured = useSessionStore((s) => s.quickPinConfigured);
   const setAuthRequest = useSessionStore((s) => s.setAuthRequest);
   const setAuthLoading = useSessionStore((s) => s.setAuthLoading);
   const setAuthError = useSessionStore((s) => s.setAuthError);
@@ -70,7 +72,7 @@ function App() {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     onVaultLocked(() => {
-      markLocked();
+      void checkStatus();
       clearShortcutRoute();
       forceLock();
     })
@@ -199,24 +201,23 @@ function App() {
   }, [phase, view, navigate]);
 
   // Authorize extension domain with PIN
-  const handleAuthSubmit = async (pin: string) => {
+  const handleAuthSubmit = async (credential: string) => {
     if (!authRequest) return;
     setAuthLoading(true);
     setAuthError(null);
     try {
-      const ok = await authorizeExtensionDomain(authRequest.hostname, pin);
+      const ok = await authorizeExtensionDomain(authRequest.hostname, credential);
       if (ok) {
         setAuthRequest(null);
       } else {
-        setAuthError(strings.extAuth.errorWrongPin);
+        setAuthError(
+          quickPinConfigured ? strings.extAuth.errorWrongPin : strings.extAuth.errorWrongMaster,
+        );
       }
     } catch (e) {
-      const msg = String(e instanceof Error ? e.message : e);
-      if (msg.includes("Configurar PIN")) {
-        setAuthError(strings.extAuth.errorNoPin);
-      } else {
-        setAuthError(strings.extAuth.errorGeneric);
-      }
+      const message = e instanceof Error ? e.message : String(e ?? "");
+      const delay = parseRateLimitDelay(message);
+      setAuthError(delay !== null ? strings.unlock.rateLimited(delay) : message || strings.extAuth.errorGeneric);
     } finally {
       setAuthLoading(false);
     }
@@ -253,6 +254,7 @@ function App() {
         <ExtensionAuthDialog
           hostname={authRequest.hostname}
           itemTitle={authRequest.item_title}
+          credentialMode={quickPinConfigured ? "quick-pin" : "master-password"}
           onAuthorize={handleAuthSubmit}
           onCancel={() => setAuthRequest(null)}
           error={authError}

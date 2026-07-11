@@ -653,7 +653,7 @@ function showAuthRequiredIndicator() {
     font-size: 13px; color: #58a6ff; box-shadow: 0 0 16px rgba(88,166,255,0.2);
     line-height: 1.4;
   `;
-  _authIndicator.textContent = `Autorización requerida — ingresa tu PIN en la app de Vault para acceder a ${hostname}`;
+  _authIndicator.textContent = `Autorización requerida — autoriza el acceso en la app de Vault para ${hostname}`;
 
   document.body.appendChild(_authIndicator);
 

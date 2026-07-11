@@ -48,8 +48,8 @@ export const VAULT_EVENTS = {
 // ---------------------------------------------------------------------------
 
 /** `setup_vault(master_password)` → `SetupResult { db_path }`. */
-export function setupVault(masterPassword: string, quickPin?: string): Promise<SetupResult> {
-  return invoke<SetupResult>("setup_vault", { masterPassword, quickPin });
+export function setupVault(masterPassword: string): Promise<SetupResult> {
+  return invoke<SetupResult>("setup_vault", { masterPassword });
 }
 
 /**
@@ -61,8 +61,8 @@ export function setupVault(masterPassword: string, quickPin?: string): Promise<S
  *   "unlock failed; rate-limited, retry after <delay_ms> ms".
  * Use {@link parseRateLimitDelay} to surface the wait to the user.
  */
-export function unlockVault(masterPassword: string, quickPin?: string): Promise<SessionStatus> {
-  return invoke<SessionStatus>("unlock_vault", { masterPassword, quickPin });
+export function unlockVault(masterPassword: string): Promise<SessionStatus> {
+  return invoke<SessionStatus>("unlock_vault", { masterPassword });
 }
 
 /** `unlock_quick(pin)` → `SessionStatus`. Only valid for idle-locked sessions. */
@@ -260,12 +260,13 @@ export function exportVault(path: string, masterPassword: string): Promise<void>
 }
 
 /**
- * `import_vault(path, master_password)` → `()`. Decrypts a `.vault` file and
- * loads it as the active vault, demoting any existing active vault to backup.
- * The backend auto-unlocks the imported vault on success.
+ * `import_vault(path, master_password)` → `SessionStatus`. Decrypts a `.vault`
+ * file and loads it as the active vault, demoting any existing active vault to
+ * backup. The backend auto-unlocks the imported vault on success and returns
+ * the fresh session snapshot so the frontend can refresh immediately.
  */
-export function importVault(path: string, masterPassword: string): Promise<void> {
-  return invoke<void>("import_vault", { path, masterPassword });
+export function importVault(path: string, masterPassword: string): Promise<SessionStatus> {
+  return invoke<SessionStatus>("import_vault", { path, masterPassword });
 }
 
 /** `switch_to_backup()` → `()`. Swaps active/backup vaults (locks session). */
@@ -306,12 +307,13 @@ export function getLoginFields(id: string, fields: string[]): Promise<FieldValue
 // ---------------------------------------------------------------------------
 
 /**
- * `authorize_extension_domain(hostname, pin)` → `boolean`.
- * Verifies the quick-PIN and authorizes the domain for credential access.
- * Returns true if authorized, false if wrong PIN.
+ * `authorize_extension_domain(hostname, credential)` → `boolean`.
+ * Uses the quick-PIN when configured; otherwise falls back to the master
+ * password. Wrong credentials are rate-limited server-side and reject with the
+ * same `retry after <delay_ms> ms` contract used by unlock flows.
  */
-export function authorizeExtensionDomain(hostname: string, pin: string): Promise<boolean> {
-  return invoke<boolean>("authorize_extension_domain", { hostname, pin });
+export function authorizeExtensionDomain(hostname: string, credential: string): Promise<boolean> {
+  return invoke<boolean>("authorize_extension_domain", { hostname, credential });
 }
 
 /**

@@ -16,7 +16,8 @@ import { NeonButton } from "./NeonButton";
 export interface ExtensionAuthDialogProps {
   hostname: string;
   itemTitle: string;
-  onAuthorize: (pin: string) => void;
+  credentialMode: "quick-pin" | "master-password";
+  onAuthorize: (credential: string) => void;
   onCancel: () => void;
   error?: string | null;
   loading?: boolean;
@@ -25,18 +26,22 @@ export interface ExtensionAuthDialogProps {
 export function ExtensionAuthDialog({
   hostname,
   itemTitle,
+  credentialMode,
   onAuthorize,
   onCancel,
   error,
   loading,
 }: ExtensionAuthDialogProps) {
-  const [pin, setPin] = useState("");
+  const [credential, setCredential] = useState("");
+  const quickPinMode = credentialMode === "quick-pin";
 
-  const canSubmit = pin.length >= 4 && pin.length <= 6 && /^\d+$/.test(pin);
+  const canSubmit = quickPinMode
+    ? credential.length >= 4 && credential.length <= 6 && /^\d+$/.test(credential)
+    : credential.trim().length > 0;
 
   const handleSubmit = () => {
     if (!canSubmit || loading) return;
-    onAuthorize(pin);
+    onAuthorize(credential);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -63,17 +68,21 @@ export function ExtensionAuthDialog({
         </p>
 
         {/* PIN input */}
-        <label className="mb-1 block font-mono text-xs uppercase tracking-widest text-cyber-neon/70">
-          {strings.extAuth.pinLabel}
+          <label className="mb-1 block font-mono text-xs uppercase tracking-widest text-cyber-neon/70">
+          {quickPinMode ? strings.extAuth.pinLabel : strings.extAuth.masterPasswordLabel}
         </label>
         <input
           type="password"
-          inputMode="numeric"
-          autoComplete="off"
-          value={pin}
-          onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
-          placeholder={strings.extAuth.pinPlaceholder}
-          maxLength={6}
+          inputMode={quickPinMode ? "numeric" : undefined}
+          autoComplete={quickPinMode ? "off" : "current-password"}
+          value={credential}
+          onChange={(e) =>
+            setCredential(
+              quickPinMode ? e.target.value.replace(/\D/g, "").slice(0, 6) : e.target.value,
+            )
+          }
+          placeholder={quickPinMode ? strings.extAuth.pinPlaceholder : strings.extAuth.masterPasswordPlaceholder}
+          maxLength={quickPinMode ? 6 : undefined}
           disabled={loading}
           autoFocus
           data-testid="ext-auth-pin-input"

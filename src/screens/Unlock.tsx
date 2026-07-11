@@ -22,7 +22,15 @@ export function Unlock() {
   const clearError = useSessionStore((s) => s.clearError);
   const shortcutUnlockMode = useSessionStore((s) => s.shortcutUnlockMode);
   const clearShortcutRoute = useSessionStore((s) => s.clearShortcutRoute);
+  const lockKind = useSessionStore((s) => s.lockKind);
+  const quickPinConfigured = useSessionStore((s) => s.quickPinConfigured);
   const navigate = useViewStore((s) => s.navigate);
+
+  // Show quick PIN when idle-locked with a configured PIN, or when a
+  // global shortcut routed us to quick-PIN unlock.
+  const showQuickPin =
+    (lockKind === "IdleLocked" && quickPinConfigured) ||
+    shortcutUnlockMode === "quick";
 
   const [pw, setPw] = useState("");
   const [pin, setPin] = useState("");
@@ -78,7 +86,7 @@ export function Unlock() {
         </h1>
 
         <section className="mt-6 flex flex-col gap-4">
-            {shortcutUnlockMode === "quick" ? (
+            {showQuickPin ? (
               <label className="flex flex-col gap-1 text-xs uppercase tracking-widest text-cyber-neon/70">
                 {strings.unlock.quickPinLabel}
                 <NeonInput
@@ -110,7 +118,7 @@ export function Unlock() {
               </p>
             )}
             <div className="flex flex-col items-stretch gap-3">
-              {shortcutUnlockMode === "quick" ? (
+              {showQuickPin ? (
                 <NeonButton onClick={handleQuickUnlock} disabled={loading || pin.length === 0}>
                   {strings.unlock.quickSubmit}
                 </NeonButton>

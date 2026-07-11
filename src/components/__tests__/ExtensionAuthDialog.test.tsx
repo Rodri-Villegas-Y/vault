@@ -13,6 +13,7 @@ describe("ExtensionAuthDialog", () => {
   const DEFAULT_PROPS = {
     hostname: "github.com",
     itemTitle: "GitHub Personal",
+    credentialMode: "quick-pin" as const,
     onAuthorize: vi.fn(),
     onCancel: vi.fn(),
   };
@@ -174,5 +175,26 @@ describe("ExtensionAuthDialog", () => {
     await user.click(backdrop);
 
     expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports master-password authorization when quick PIN is not configured", async () => {
+    const onAuthorize = vi.fn();
+    const user = userEvent.setup();
+
+    render(
+      <ExtensionAuthDialog
+        {...DEFAULT_PROPS}
+        credentialMode="master-password"
+        onAuthorize={onAuthorize}
+      />,
+    );
+
+    const input = screen.getByTestId("ext-auth-pin-input");
+    expect(screen.getByText("Contraseña maestra")).toBeTruthy();
+
+    await user.type(input, "master-pw-12");
+    await user.click(screen.getByTestId("ext-auth-authorize"));
+
+    expect(onAuthorize).toHaveBeenCalledWith("master-pw-12");
   });
 });

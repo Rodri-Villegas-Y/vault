@@ -27,6 +27,7 @@ import type { BackupInfo, ItemSummary } from "../types";
 export function Settings() {
   const navigate = useViewStore((s) => s.navigate);
   const config = useSessionStore((s) => s.config);
+  const quickPinConfigured = useSessionStore((s) => s.quickPinConfigured);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
   const [backupsLoading, setBackupsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -336,43 +337,62 @@ export function Settings() {
             <h2 className="text-sm uppercase tracking-widest text-cyber-neon">
               {strings.settings.quickPinTitle}
             </h2>
-            <input
-              id="quick-pin-master"
-              type="password"
-              value={quickPinMaster}
-              onChange={(e) => setQuickPinMaster(e.target.value)}
-              placeholder={strings.settings.quickPinMasterPlaceholder}
-              aria-label={strings.settings.quickPinMasterLabel}
-              className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
-            />
-            <input
-              id="quick-pin-new"
-              type="password"
-              inputMode="numeric"
-              value={quickPinNew}
-              onChange={(e) => setQuickPinNew(e.target.value)}
-              placeholder={strings.settings.quickPinPlaceholder}
-              aria-label={strings.settings.quickPinNewLabel}
-              className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
-            />
-            <input
-              id="quick-pin-confirm"
-              type="password"
-              inputMode="numeric"
-              value={quickPinConfirm}
-              onChange={(e) => setQuickPinConfirm(e.target.value)}
-              placeholder={strings.settings.quickPinConfirmPlaceholder}
-              aria-label={strings.settings.quickPinConfirmLabel}
-              className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
-            />
-            <div className="flex gap-2">
-              <NeonButton variant="primary" onClick={handleSetQuickPin}>
-                {strings.settings.quickPinSet}
-              </NeonButton>
-              <NeonButton variant="ghost" onClick={handleClearQuickPin}>
-                {strings.settings.quickPinClear}
-              </NeonButton>
-            </div>
+
+            {quickPinConfigured ? (
+              <>
+                <p role="status" className="text-sm text-cyber-neon">
+                  {strings.settings.quickPinConfigured}
+                </p>
+                <input
+                  id="quick-pin-master"
+                  type="password"
+                  value={quickPinMaster}
+                  onChange={(e) => setQuickPinMaster(e.target.value)}
+                  placeholder={strings.settings.quickPinMasterPlaceholder}
+                  aria-label={strings.settings.quickPinMasterLabel}
+                  className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
+                />
+                <NeonButton variant="ghost" onClick={handleClearQuickPin}>
+                  {strings.settings.quickPinClear}
+                </NeonButton>
+              </>
+            ) : (
+              <>
+                <input
+                  id="quick-pin-master"
+                  type="password"
+                  value={quickPinMaster}
+                  onChange={(e) => setQuickPinMaster(e.target.value)}
+                  placeholder={strings.settings.quickPinMasterPlaceholder}
+                  aria-label={strings.settings.quickPinMasterLabel}
+                  className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
+                />
+                <input
+                  id="quick-pin-new"
+                  type="password"
+                  inputMode="numeric"
+                  value={quickPinNew}
+                  onChange={(e) => setQuickPinNew(e.target.value)}
+                  placeholder={strings.settings.quickPinPlaceholder}
+                  aria-label={strings.settings.quickPinNewLabel}
+                  className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
+                />
+                <input
+                  id="quick-pin-confirm"
+                  type="password"
+                  inputMode="numeric"
+                  value={quickPinConfirm}
+                  onChange={(e) => setQuickPinConfirm(e.target.value)}
+                  placeholder={strings.settings.quickPinConfirmPlaceholder}
+                  aria-label={strings.settings.quickPinConfirmLabel}
+                  className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
+                />
+                <NeonButton variant="primary" onClick={handleSetQuickPin}>
+                  {strings.settings.quickPinSet}
+                </NeonButton>
+              </>
+            )}
+
             {quickPinSetOk && (
               <p role="status" className="text-sm text-cyber-neon">
                 {strings.settings.quickPinSetOk}

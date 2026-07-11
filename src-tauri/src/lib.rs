@@ -298,24 +298,22 @@ fn lock_state<'a>(
 #[tauri::command]
 fn setup_vault(
     master_password: String,
-    quick_pin: Option<String>,
     state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<SetupResult, String> {
     let mut s = lock_state(&state);
-    commands::setup_vault_inner(&mut s, &master_password, quick_pin.as_deref()).map_err(to_err)
+    commands::setup_vault_inner(&mut s, &master_password).map_err(to_err)
 }
 
 #[tauri::command]
 fn unlock_vault(
     master_password: String,
-    quick_pin: Option<String>,
     app: AppHandle,
     state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<SessionStatus, String> {
     let vault_arc = state.inner().clone();
     let delay_ms = {
         let mut s = lock_state(&state);
-        match commands::unlock_vault_inner(&mut s, &master_password, quick_pin.as_deref()) {
+        match commands::unlock_vault_inner(&mut s, &master_password) {
             Ok(st) => {
                 // Start extension services (pipe server) on unlock
                 let _ = commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone());
@@ -334,7 +332,11 @@ fn unlock_vault(
 }
 
 #[tauri::command]
-fn unlock_quick(pin: String, app: AppHandle, state: State<'_, Arc<Mutex<VaultState>>>) -> Result<SessionStatus, String> {
+fn unlock_quick(
+    pin: String,
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<SessionStatus, String> {
     let vault_arc = state.inner().clone();
     let delay_ms = {
         let mut s = lock_state(&state);
@@ -577,25 +579,33 @@ fn copy_field(
 #[tauri::command]
 fn authorize_extension_domain(
     hostname: String,
-    pin: String,
+    credential: String,
     app: AppHandle,
     state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<bool, String> {
-    let mut s = lock_state(&state);
-    let authorized = commands::authorize_extension_domain_inner(&mut s, &hostname, &pin)
-        .map_err(to_err)?;
-
-    if authorized {
-        let _ = app.emit(
-            EVENT_EXTERNAL_AUTHORIZED,
-            ExternalAuthRequestPayload {
-                hostname: hostname.clone(),
-                item_title: String::new(),
-            },
-        );
+    let delay_ms = {
+        let mut s = lock_state(&state);
+        match commands::authorize_extension_domain_inner(&mut s, &hostname, &credential) {
+            Ok(authorized) => {
+                if authorized {
+                    let _ = app.emit(
+                        EVENT_EXTERNAL_AUTHORIZED,
+                        ExternalAuthRequestPayload {
+                            hostname: hostname.clone(),
+                            item_title: String::new(),
+                        },
+                    );
+                }
+                return Ok(authorized);
+            }
+            Err(VaultError::RateLimited { delay_ms }) => delay_ms,
+            Err(e) => return Err(to_err(e)),
+        }
+    };
+    if delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(delay_ms));
     }
-
-    Ok(authorized)
+    Err(to_err(VaultError::RateLimited { delay_ms }))
 }
 
 #[tauri::command]
@@ -620,9 +630,7 @@ fn get_login_fields_by_id(
 /// Register the browser extension NM host with the OS (Slash H.5).
 /// Writes the NM host manifest and Windows registry keys.
 #[tauri::command]
-fn register_extension_browser(
-    state: State<'_, Arc<Mutex<VaultState>>>,
-) -> Result<String, String> {
+fn register_extension_browser(state: State<'_, Arc<Mutex<VaultState>>>) -> Result<String, String> {
     let s = lock_state(&state);
     commands::register_extension_browser_inner(&s).map_err(to_err)
 }
@@ -645,10 +653,14 @@ fn export_vault(
 fn import_vault(
     path: String,
     master_password: String,
+    app: AppHandle,
     state: State<'_, Arc<Mutex<VaultState>>>,
-) -> Result<(), String> {
+) -> Result<SessionStatus, String> {
+    let vault_arc = state.inner().clone();
     let mut s = lock_state(&state);
-    commands::import_vault_inner(&mut s, path, master_password).map_err(to_err)
+    let status = commands::import_vault_inner(&mut s, path, master_password).map_err(to_err)?;
+    let _ = commands::start_pipe_server(&mut s, vault_arc, app);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -857,11 +869,13 @@ mod tests {
         let token = [0x42u8; 32];
         let dispatch: pipe_server::DispatchFn = Arc::new(|req| match req {
             pipe_server::BridgeRequest::Ping => pipe_server::BridgeResponse::Pong,
-            _ => pipe_server::BridgeResponse::Error { message: "not handled".into() },
+            _ => pipe_server::BridgeResponse::Error {
+                message: "not handled".into(),
+            },
         });
 
-        let mut handle =
-            pipe_server::create_pipe_server(&pipe_name, token, dispatch).expect("must create pipe server");
+        let mut handle = pipe_server::create_pipe_server(&pipe_name, token, dispatch)
+            .expect("must create pipe server");
 
         // Give it a moment to start listening
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -894,11 +908,13 @@ mod tests {
         let wrong_token = [0xFFu8; 32];
         let dispatch: pipe_server::DispatchFn = Arc::new(|req| match req {
             pipe_server::BridgeRequest::Ping => pipe_server::BridgeResponse::Pong,
-            _ => pipe_server::BridgeResponse::Error { message: "not handled".into() },
+            _ => pipe_server::BridgeResponse::Error {
+                message: "not handled".into(),
+            },
         });
 
-        let mut handle =
-            pipe_server::create_pipe_server(&pipe_name, valid_token, dispatch).expect("must create pipe server");
+        let mut handle = pipe_server::create_pipe_server(&pipe_name, valid_token, dispatch)
+            .expect("must create pipe server");
 
         std::thread::sleep(std::time::Duration::from_millis(100));
 
@@ -1294,10 +1310,16 @@ mod tests {
                 assert_eq!(items.len(), 2, "should return 2 items for multi-match");
                 assert_eq!(items[0].id, "item-1");
                 assert_eq!(items[0].title, "GitHub Personal");
-                assert!(items[0].match_rules.is_some(), "match_rules should be present");
+                assert!(
+                    items[0].match_rules.is_some(),
+                    "match_rules should be present"
+                );
                 assert_eq!(items[1].id, "item-2");
                 assert_eq!(items[1].title, "GitHub Work");
-                assert!(items[1].match_rules.is_none(), "match_rules should be null for item-2");
+                assert!(
+                    items[1].match_rules.is_none(),
+                    "match_rules should be null for item-2"
+                );
             }
             other => panic!("expected QueryResult, got {other:?}"),
         }
@@ -1320,7 +1342,9 @@ mod tests {
                 items: vec![pipe_server::LoginSuggestion {
                     id: "abc-123".into(),
                     title: "Example Login".into(),
-                    match_rules: Some(r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#.into()),
+                    match_rules: Some(
+                        r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#.into(),
+                    ),
                 }],
             },
             pipe_server::BridgeResponse::FieldValues {
@@ -1340,20 +1364,38 @@ mod tests {
 
             // Verify type matches
             match (variant, &deserialized) {
-                (pipe_server::BridgeResponse::QueryResult { items: a }, pipe_server::BridgeResponse::QueryResult { items: b }) => {
+                (
+                    pipe_server::BridgeResponse::QueryResult { items: a },
+                    pipe_server::BridgeResponse::QueryResult { items: b },
+                ) => {
                     assert_eq!(a.len(), b.len());
                     assert_eq!(a[0].id, b[0].id);
                     assert_eq!(a[0].title, b[0].title);
                     assert_eq!(a[0].match_rules, b[0].match_rules);
                 }
-                (pipe_server::BridgeResponse::FieldValues { fields: a }, pipe_server::BridgeResponse::FieldValues { fields: b }) => {
-                    assert_eq!(a.get("username").map(|s| s.as_str()), b.get("username").map(|s| s.as_str()));
-                    assert_eq!(a.get("password").map(|s| s.as_str()), b.get("password").map(|s| s.as_str()));
+                (
+                    pipe_server::BridgeResponse::FieldValues { fields: a },
+                    pipe_server::BridgeResponse::FieldValues { fields: b },
+                ) => {
+                    assert_eq!(
+                        a.get("username").map(|s| s.as_str()),
+                        b.get("username").map(|s| s.as_str())
+                    );
+                    assert_eq!(
+                        a.get("password").map(|s| s.as_str()),
+                        b.get("password").map(|s| s.as_str())
+                    );
                 }
-                (pipe_server::BridgeResponse::AuthResult { authorized: a }, pipe_server::BridgeResponse::AuthResult { authorized: b }) => {
+                (
+                    pipe_server::BridgeResponse::AuthResult { authorized: a },
+                    pipe_server::BridgeResponse::AuthResult { authorized: b },
+                ) => {
                     assert_eq!(a, b);
                 }
-                (pipe_server::BridgeResponse::Error { message: a }, pipe_server::BridgeResponse::Error { message: b }) => {
+                (
+                    pipe_server::BridgeResponse::Error { message: a },
+                    pipe_server::BridgeResponse::Error { message: b },
+                ) => {
                     assert_eq!(a, b);
                 }
                 (pipe_server::BridgeResponse::Pong, pipe_server::BridgeResponse::Pong) => {}
@@ -1396,11 +1438,17 @@ mod tests {
             assert!(manifest_path.exists(), "manifest file should exist");
 
             let content = std::fs::read_to_string(&manifest_path).unwrap();
-            assert!(content.contains("com.vault.app"), "manifest should contain app name");
-            assert!(content.contains("stdio"), "manifest should specify stdio type");
+            assert!(
+                content.contains("com.vault.app"),
+                "manifest should contain app name"
+            );
+            assert!(
+                content.contains("stdio"),
+                "manifest should specify stdio type"
+            );
 
-            let _parsed: serde_json::Value = serde_json::from_str(&content)
-                .expect("manifest must be valid JSON");
+            let _parsed: serde_json::Value =
+                serde_json::from_str(&content).expect("manifest must be valid JSON");
         }
 
         #[cfg(not(windows))]

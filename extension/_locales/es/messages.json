@@ -24,9 +24,9 @@
     "message": "Error de conexión — verifica que la app esté abierta"
   },
   "authRequiredMessage": {
-    "message": "Autorización requerida — ingresa tu PIN en la app"
+    "message": "Autorización requerida — autoriza el acceso en la app"
   },
   "pinNotConfiguredMessage": {
-    "message": "Configurar PIN rápido en la app antes de usar la extensión"
+    "message": "Si no configuraste PIN rápido, autoriza con tu contraseña maestra en la app"
   }
 }

@@ -5,6 +5,7 @@ import { NeonButton } from "../components/NeonButton";
 import { NeonInput } from "../components/NeonInput";
 import { importVault } from "../lib/tauri";
 import { strings } from "../strings";
+import { useSessionStore } from "../store/session";
 import { useViewStore } from "../store/view";
 
 // Import screen — .vault import UI (data-portability spec).
@@ -17,6 +18,7 @@ import { useViewStore } from "../store/view";
 export function Import() {
   const navigate = useViewStore((s) => s.navigate);
   const refreshList = useViewStore((s) => s.refreshList);
+  const syncFromStatus = useSessionStore((s) => s.syncFromStatus);
   const [path, setPath] = useState<string | null>(null);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -41,7 +43,8 @@ export function Import() {
     setBusy(true);
     setError(null);
     try {
-      await importVault(path, password);
+      const status = await importVault(path, password);
+      syncFromStatus(status);
       navigate("List");
       refreshList();
     } catch {

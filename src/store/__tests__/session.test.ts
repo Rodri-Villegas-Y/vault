@@ -32,6 +32,7 @@ function resetStore() {
     phase: "unknown",
     lockKind: "FullyLocked",
     config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
+    quickPinConfigured: false,
     loading: false,
     error: null,
     shortcutUnlockMode: null,
@@ -51,6 +52,7 @@ describe("session store", () => {
         locked: true,
         lock_kind: "FullyLocked",
         setup: false,
+        quick_pin_configured: false,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
         idle_lock_enabled: true,
@@ -65,6 +67,7 @@ describe("session store", () => {
         locked: true,
         lock_kind: "FullyLocked",
         setup: true,
+        quick_pin_configured: false,
         timeout_secs: 600,
         clipboard_clear_secs: 15,
         idle_lock_enabled: false,
@@ -81,6 +84,7 @@ describe("session store", () => {
         locked: false,
         lock_kind: "Unlocked",
         setup: true,
+        quick_pin_configured: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
         idle_lock_enabled: true,
@@ -99,12 +103,35 @@ describe("session store", () => {
     });
   });
 
+  describe("syncFromStatus", () => {
+    it("applies imported session snapshots immediately", () => {
+      useSessionStore.getState().syncFromStatus({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        quick_pin_configured: false,
+        timeout_secs: 180,
+        clipboard_clear_secs: 25,
+        idle_lock_enabled: false,
+      });
+
+      const s = useSessionStore.getState();
+      expect(s.phase).toBe("unlocked");
+      expect(s.lockKind).toBe("Unlocked");
+      expect(s.quickPinConfigured).toBe(false);
+      expect(s.config.timeout_secs).toBe(180);
+      expect(s.config.clipboard_clear_secs).toBe(25);
+      expect(s.config.idle_lock_enabled).toBe(false);
+    });
+  });
+
   describe("unlockWithQuickPin", () => {
     it("uses unlock_quick and flips idle-locked sessions to unlocked", async () => {
       vi.mocked(unlockQuick).mockResolvedValueOnce({
         locked: false,
         lock_kind: "Unlocked",
         setup: true,
+        quick_pin_configured: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
         idle_lock_enabled: true,
@@ -142,6 +169,7 @@ describe("session store", () => {
         locked: false,
         lock_kind: "Unlocked",
         setup: true,
+        quick_pin_configured: true,
         timeout_secs: 300,
         clipboard_clear_secs: 20,
         idle_lock_enabled: true,

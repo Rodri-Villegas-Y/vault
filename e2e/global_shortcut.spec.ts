@@ -8,6 +8,7 @@ function status(lock_kind: SessionStatus["lock_kind"]): SessionStatus {
     locked: lock_kind !== "Unlocked",
     lock_kind,
     setup: true,
+    quick_pin_configured: lock_kind !== "FullyLocked",
     timeout_secs: 300,
     clipboard_clear_secs: 20,
     idle_lock_enabled: true,
