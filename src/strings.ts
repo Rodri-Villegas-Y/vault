@@ -211,7 +211,14 @@ export const strings = {
     error: "No se pudo cambiar al backup.",
     extensionTitle: "Extensión de navegador",
     extensionDescription:
-      "Registra la extensión en Chrome/Firefox para que pueda comunicarse con Vault. Hacé esto después de instalar la extensión.",
+      "Registra el host nativo para que la extensión de Chrome pueda comunicarse con Vault. Hacé esto después de instalar la extensión y pegá primero el ID real de Chrome.",
+    extensionIdLabel: "ID de extensión de Chrome",
+    extensionIdPlaceholder: "Ej: cajbgaibhnmfmifefnjnomogogkodmok",
+    extensionIdHint:
+      "Pegá el ID real de la extensión cargada en Chrome antes de registrarla.",
+    extensionIdRequired: "Ingresá el ID de extensión de Chrome antes de registrar.",
+    extensionIdInvalid:
+      "El ID de extensión no es válido. Debe tener 32 letras entre a y p.",
     registerButton: "Registrar extensión en el navegador",
     registerSuccess: "Extensión registrada correctamente.",
     registerError: "No se pudo registrar la extensión.",

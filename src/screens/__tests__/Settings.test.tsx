@@ -393,7 +393,7 @@ describe("Settings screen", () => {
   // H.5 RED — Registration button tests
   // -----------------------------------------------------------------------
 
-  it("test_settings_has_register_button — renders register extension button", async () => {
+  it("test_settings_has_register_button — renders register extension input and button", async () => {
     vi.mocked(listBackups).mockResolvedValue([]);
     render(<Settings />);
 
@@ -404,8 +404,47 @@ describe("Settings screen", () => {
     );
 
     expect(
+      screen.getByLabelText("ID de extensión de Chrome"),
+    ).toBeInTheDocument();
+    expect(
       screen.getByRole("button", { name: /Registrar extensión en el navegador/i }),
     ).toBeInTheDocument();
+  });
+
+  it("prevents registration when the extension id is empty", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+
+    render(<Settings />);
+
+    const btn = await screen.findByRole("button", {
+      name: /Registrar extensión en el navegador/i,
+    });
+    await user.click(btn);
+
+    expect(registerExtensionBrowser).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Ingresá el ID de extensión de Chrome antes de registrar.",
+    );
+  });
+
+  it("prevents registration when the extension id is invalid", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+
+    render(<Settings />);
+
+    await user.type(screen.getByLabelText("ID de extensión de Chrome"), "bad-id");
+    await user.click(
+      await screen.findByRole("button", {
+        name: /Registrar extensión en el navegador/i,
+      }),
+    );
+
+    expect(registerExtensionBrowser).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "El ID de extensión no es válido. Debe tener 32 letras entre a y p.",
+    );
   });
 
   it("test_register_button_calls_command — click register invokes registerExtensionBrowser", async () => {
@@ -421,11 +460,18 @@ describe("Settings screen", () => {
       ).toBeInTheDocument(),
     );
 
+    await user.type(
+      screen.getByLabelText("ID de extensión de Chrome"),
+      "CAJBGAIBHNMFMIFEFNJNOMOGOGKODMOK",
+    );
+
     const btn = screen.getByRole("button", { name: /Registrar extensión en el navegador/i });
     await user.click(btn);
 
     await waitFor(() =>
-      expect(registerExtensionBrowser).toHaveBeenCalled(),
+      expect(registerExtensionBrowser).toHaveBeenCalledWith(
+        "cajbgaibhnmfmifefnjnomogogkodmok",
+      ),
     );
   });
 
@@ -440,6 +486,11 @@ describe("Settings screen", () => {
       expect(
         screen.getByRole("button", { name: /Registrar extensión en el navegador/i }),
       ).toBeInTheDocument(),
+    );
+
+    await user.type(
+      screen.getByLabelText("ID de extensión de Chrome"),
+      "cajbgaibhnmfmifefnjnomogogkodmok",
     );
 
     const btn = screen.getByRole("button", { name: /Registrar extensión en el navegador/i });

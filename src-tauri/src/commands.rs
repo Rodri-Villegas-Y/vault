@@ -1113,7 +1113,10 @@ pub fn validate_match_rules_in_fields(fields: &HashMap<String, String>) -> Resul
 /// 3. Writes Firefox registry key: `HKCU\Software\Mozilla\NativeMessagingHosts\com.vault.app`
 ///
 /// On non-Windows: returns an error (NM host is Windows-only in Phase 1).
-pub fn register_extension_browser_inner(state: &VaultState) -> Result<String, VaultError> {
+pub fn register_extension_browser_inner(
+    state: &VaultState,
+    extension_id: &str,
+) -> Result<String, VaultError> {
     #[cfg(not(windows))]
     {
         return Err(VaultError::InvalidConfig(
@@ -1123,12 +1126,14 @@ pub fn register_extension_browser_inner(state: &VaultState) -> Result<String, Va
 
     #[cfg(windows)]
     {
+        let extension_id = sanitize_chrome_extension_id(extension_id)?;
+
         // 1. Determine NM host binary path
         let nm_host_path = resolve_nm_host_path()?;
 
         // 2. Write NM host manifest JSON to vault dir
         let manifest_path = state.vault_dir.join("com.vault.app.json");
-        write_nm_host_manifest(&manifest_path, &nm_host_path)
+        write_nm_host_manifest(&manifest_path, &nm_host_path, &extension_id)
             .map_err(|e| VaultError::Io(format!("no se pudo escribir el manifiesto: {e}")))?;
 
         // 3. Write registry keys
@@ -1153,6 +1158,21 @@ pub fn register_extension_browser_inner(state: &VaultState) -> Result<String, Va
             manifest_str
         ))
     }
+}
+
+fn sanitize_chrome_extension_id(extension_id: &str) -> Result<String, VaultError> {
+    let normalized = extension_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(VaultError::InvalidConfig(
+            "Ingresá el ID de extensión de Chrome antes de registrar.".into(),
+        ));
+    }
+    if normalized.len() != 32 || !normalized.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+        return Err(VaultError::InvalidConfig(
+            "El ID de extensión no es válido. Debe tener 32 letras entre a y p.".into(),
+        ));
+    }
+    Ok(normalized)
 }
 
 #[cfg(windows)]
@@ -1193,6 +1213,7 @@ fn resolve_nm_host_path() -> Result<std::path::PathBuf, VaultError> {
 pub fn write_nm_host_manifest(
     manifest_path: &std::path::Path,
     nm_host_path: &std::path::Path,
+    extension_id: &str,
 ) -> Result<(), String> {
     use std::io::Write;
 
@@ -1202,7 +1223,7 @@ pub fn write_nm_host_manifest(
         "path": nm_host_path.to_string_lossy(),
         "type": "stdio",
         "allowed_origins": [
-            "chrome-extension://PLACEHOLDER_CHROME_EXTENSION_ID/"
+            format!("chrome-extension://{extension_id}/")
         ],
         "allowed_extensions": [
             "vault@vault.local"

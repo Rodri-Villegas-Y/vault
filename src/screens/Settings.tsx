@@ -46,16 +46,30 @@ export function Settings() {
   const [quickPinClearOk, setQuickPinClearOk] = useState(false);
 
   // Extension registration local state (Slice H.5)
+  const [extensionId, setExtensionId] = useState("");
   const [extensionRegistering, setExtensionRegistering] = useState(false);
   const [extensionRegisterOk, setExtensionRegisterOk] = useState(false);
   const [extensionRegisterError, setExtensionRegisterError] = useState<string | null>(null);
 
   async function handleRegisterExtension() {
+    const normalizedExtensionId = extensionId.trim().toLowerCase();
     setExtensionRegisterError(null);
     setExtensionRegisterOk(false);
+
+    if (!normalizedExtensionId) {
+      setExtensionRegisterError(strings.settings.extensionIdRequired);
+      return;
+    }
+
+    if (!isValidChromeExtensionId(normalizedExtensionId)) {
+      setExtensionRegisterError(strings.settings.extensionIdInvalid);
+      return;
+    }
+
     setExtensionRegistering(true);
     try {
-      const msg = await registerExtensionBrowser();
+      const msg = await registerExtensionBrowser(normalizedExtensionId);
+      setExtensionId(normalizedExtensionId);
       setExtensionRegisterOk(true);
       console.log("[Settings] extension registered:", msg);
     } catch (e) {
@@ -417,6 +431,27 @@ export function Settings() {
             <p className="text-xs text-cyber-neon/50">
               {strings.settings.extensionDescription}
             </p>
+            <label
+              htmlFor="chrome-extension-id"
+              className="text-xs uppercase tracking-widest text-cyber-neon/70"
+            >
+              {strings.settings.extensionIdLabel}
+            </label>
+            <input
+              id="chrome-extension-id"
+              type="text"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              value={extensionId}
+              onChange={(e) => setExtensionId(e.target.value)}
+              placeholder={strings.settings.extensionIdPlaceholder}
+              aria-label={strings.settings.extensionIdLabel}
+              className="border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
+            />
+            <p className="text-xs text-cyber-neon/50">
+              {strings.settings.extensionIdHint}
+            </p>
             <NeonButton
               variant="primary"
               onClick={() => void handleRegisterExtension()}
@@ -569,6 +604,10 @@ export function Settings() {
 
 function isShortcutConflict(error: unknown): boolean {
   return String(error).toLowerCase().includes("shortcut hotkey already assigned");
+}
+
+function isValidChromeExtensionId(value: string): boolean {
+  return /^[a-p]{32}$/.test(value);
 }
 
 export default Settings;

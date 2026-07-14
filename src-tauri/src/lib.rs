@@ -630,9 +630,12 @@ fn get_login_fields_by_id(
 /// Register the browser extension NM host with the OS (Slash H.5).
 /// Writes the NM host manifest and Windows registry keys.
 #[tauri::command]
-fn register_extension_browser(state: State<'_, Arc<Mutex<VaultState>>>) -> Result<String, String> {
+fn register_extension_browser(
+    extension_id: String,
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<String, String> {
     let s = lock_state(&state);
-    commands::register_extension_browser_inner(&s).map_err(to_err)
+    commands::register_extension_browser_inner(&s, &extension_id).map_err(to_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,7 +1436,12 @@ mod tests {
             // Test only the manifest writing and reg.exe call — skip binary resolution
             let manifest_path = state.vault_dir.join("com.vault.app.json");
             let nm_host_path = mock_binary;
-            crate::commands::write_nm_host_manifest(&manifest_path, &nm_host_path).unwrap();
+            crate::commands::write_nm_host_manifest(
+                &manifest_path,
+                &nm_host_path,
+                "cajbgaibhnmfmifefnjnomogogkodmok",
+            )
+            .unwrap();
 
             assert!(manifest_path.exists(), "manifest file should exist");
 
@@ -1446,6 +1454,10 @@ mod tests {
                 content.contains("stdio"),
                 "manifest should specify stdio type"
             );
+            assert!(
+                content.contains("chrome-extension://cajbgaibhnmfmifefnjnomogogkodmok/"),
+                "manifest should contain the real Chrome extension origin"
+            );
 
             let _parsed: serde_json::Value =
                 serde_json::from_str(&content).expect("manifest must be valid JSON");
@@ -1453,7 +1465,10 @@ mod tests {
 
         #[cfg(not(windows))]
         {
-            let result = commands::register_extension_browser_inner(&state);
+            let result = commands::register_extension_browser_inner(
+                &state,
+                "cajbgaibhnmfmifefnjnomogogkodmok",
+            );
             assert!(result.is_err(), "registration should fail on non-Windows");
             let err = result.unwrap_err();
             assert!(
@@ -1476,9 +1491,27 @@ mod tests {
         };
         let state = VaultState::new(invalid_path, Arc::new(TestClipboard));
 
-        let result = commands::register_extension_browser_inner(&state);
+        let result = commands::register_extension_browser_inner(
+            &state,
+            "cajbgaibhnmfmifefnjnomogogkodmok",
+        );
         // Should error because manifest can't be written
         assert!(result.is_err(), "should fail when manifest dir is invalid");
+    }
+
+    #[test]
+    fn test_register_extension_rejects_invalid_chrome_extension_id() {
+        let dir = TestDir::new();
+        let state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+
+        let err = commands::register_extension_browser_inner(&state, "placeholder")
+            .expect_err("invalid extension id should fail");
+
+        assert!(
+            err.to_string().contains("El ID de extensión no es válido"),
+            "error should mention invalid extension id: {}",
+            err
+        );
     }
 }
 

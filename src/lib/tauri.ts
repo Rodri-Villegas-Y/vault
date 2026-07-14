@@ -341,10 +341,10 @@ export function onExternalAuthorized(
 // ---------------------------------------------------------------------------
 
 /**
- * `register_extension_browser()` → success message string.
+ * `register_extension_browser(extension_id)` → success message string.
  * Writes the NM host manifest JSON and Windows registry keys for Chrome and Firefox.
  * This is the fallback path when the installer post-install script fails.
  */
-export function registerExtensionBrowser(): Promise<string> {
-  return invoke<string>("register_extension_browser");
+export function registerExtensionBrowser(extensionId: string): Promise<string> {
+  return invoke<string>("register_extension_browser", { extensionId });
 }
