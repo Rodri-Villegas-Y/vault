@@ -10,7 +10,6 @@ import {
   listNoteShortcuts,
   registerExtensionBrowser,
   revokeExtensionSite,
-  setNoteShortcut,
   setSessionConfig,
   switchToBackup,
 } from "../lib/tauri";
@@ -36,7 +35,6 @@ export function Settings() {
   const [confirming, setConfirming] = useState(false);
   const [pinnedNotes, setPinnedNotes] = useState<ItemSummary[]>([]);
   const [shortcutByNoteId, setShortcutByNoteId] = useState<Record<string, string>>({});
-  const [shortcutInputs, setShortcutInputs] = useState<Record<string, string>>({});
   const [shortcutsLoading, setShortcutsLoading] = useState(true);
 
   // Quick-PIN local state
@@ -219,11 +217,6 @@ export function Settings() {
         );
         setPinnedNotes(pinned);
         setShortcutByNoteId(nextBindings);
-        setShortcutInputs(
-          Object.fromEntries(
-            pinned.map((note) => [note.id, nextBindings[note.id] ?? ""]),
-          ),
-        );
         setShortcutsLoading(false);
       })
       .catch(() => {
@@ -261,38 +254,6 @@ export function Settings() {
     void setSessionConfig({ idleLockEnabled: next });
   }
 
-  async function saveShortcut(note: ItemSummary) {
-    const next = (shortcutInputs[note.id] ?? "").trim();
-    setError(null);
-    try {
-      if (next) {
-        await setNoteShortcut(note.id, next);
-      } else {
-        await clearNoteShortcut(note.id);
-      }
-      setShortcutByNoteId((current) => {
-        const updated = { ...current };
-        if (next) {
-          updated[note.id] = next;
-        } else {
-          delete updated[note.id];
-        }
-        return updated;
-      });
-      setShortcutInputs((current) => ({ ...current, [note.id]: next }));
-    } catch (e) {
-      setShortcutInputs((current) => ({
-        ...current,
-        [note.id]: shortcutByNoteId[note.id] ?? "",
-      }));
-      setError(
-        isShortcutConflict(e)
-          ? strings.settings.shortcutConflict
-          : strings.settings.shortcutError,
-      );
-    }
-  }
-
   async function removeShortcut(note: ItemSummary) {
     setError(null);
     try {
@@ -302,10 +263,6 @@ export function Settings() {
         delete updated[note.id];
         return updated;
       });
-      setShortcutInputs((currentInputs) => ({
-        ...currentInputs,
-        [note.id]: "",
-      }));
     } catch {
       setError(strings.settings.shortcutError);
     }
@@ -516,7 +473,10 @@ export function Settings() {
                   {strings.settings.noAuthorizedSites}
                 </p>
               ) : (
-                <ul className="flex flex-col gap-2">
+                <ul
+                  aria-label={strings.settings.authorizedSitesTitle}
+                  className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-1"
+                >
                   {authorizedSites.map((site) => (
                     <li
                       key={site}
@@ -555,10 +515,12 @@ export function Settings() {
                 {strings.settings.noPinnedNotes}
               </p>
             ) : (
-              <div className="flex flex-col gap-3">
+              <div
+                aria-label={strings.settings.noteShortcutsTitle}
+                className="flex max-h-96 flex-col gap-3 overflow-y-auto pr-1"
+              >
                 {pinnedNotes.map((note) => {
                   const current = shortcutByNoteId[note.id] ?? "";
-                  const inputId = `note-shortcut-${note.id}`;
                   return (
                     <div
                       key={note.id}
@@ -570,34 +532,13 @@ export function Settings() {
                           {current || strings.settings.noShortcut}
                         </span>
                       </div>
-                      <label
-                        htmlFor={inputId}
-                        className="text-xs uppercase tracking-widest text-cyber-neon/70"
-                      >
-                        {strings.settings.shortcutLabel(note.title)}
-                      </label>
-                      <div className="flex flex-col gap-2 md:flex-row">
-                        <input
-                          id={inputId}
-                          value={shortcutInputs[note.id] ?? ""}
-                          onChange={(e) =>
-                            setShortcutInputs((currentInputs) => ({
-                              ...currentInputs,
-                              [note.id]: e.target.value,
-                            }))
-                          }
-                          placeholder={strings.settings.shortcutPlaceholder}
-                          className="min-w-0 flex-1 border border-cyber-neon/30 bg-cyber-bg px-3 py-2 text-sm text-cyber-neon outline-none focus:border-cyber-neon"
-                        />
-                        <NeonButton onClick={() => void saveShortcut(note)}>
-                          {strings.settings.saveShortcut(note.title)}
-                        </NeonButton>
+                      <div className="flex flex-col gap-2 md:flex-row md:justify-end">
                         {current ? (
                           <NeonButton
                             variant="ghost"
                             onClick={() => void removeShortcut(note)}
                           >
-                            {strings.settings.clearShortcut(note.title)}
+                            {strings.settings.clearShortcut}
                           </NeonButton>
                         ) : null}
                       </div>
@@ -665,10 +606,6 @@ export function Settings() {
       )}
     </main>
   );
-}
-
-function isShortcutConflict(error: unknown): boolean {
-  return String(error).toLowerCase().includes("shortcut hotkey already assigned");
 }
 
 function isValidChromeExtensionId(value: string): boolean {

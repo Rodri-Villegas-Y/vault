@@ -11,7 +11,6 @@ vi.mock("../../lib/tauri", async (importOriginal) => {
     listNoteShortcuts: vi.fn(),
     switchToBackup: vi.fn(),
     setSessionConfig: vi.fn(),
-    setNoteShortcut: vi.fn(),
     clearNoteShortcut: vi.fn(),
     setQuickPin: vi.fn(),
     clearQuickPin: vi.fn(),
@@ -40,7 +39,6 @@ import {
   listNoteShortcuts,
   registerExtensionBrowser,
   revokeExtensionSite,
-  setNoteShortcut,
   setQuickPin,
   setSessionConfig,
   switchToBackup,
@@ -139,8 +137,7 @@ describe("Settings screen", () => {
     expect(toggle.checked).toBe(true);
   });
 
-  it("Settings_set_note_hotkey_null_until_user_binds", async () => {
-    const user = userEvent.setup();
+  it("renders pinned notes without shortcut edit controls", async () => {
     vi.mocked(listBackups).mockResolvedValue([]);
     vi.mocked(listItems).mockResolvedValue([
       {
@@ -161,27 +158,19 @@ describe("Settings screen", () => {
       },
     ]);
     vi.mocked(listNoteShortcuts).mockResolvedValue([]);
-    vi.mocked(setNoteShortcut).mockResolvedValue(undefined);
 
     render(<Settings />);
 
     expect(await screen.findByText("Deploy notes")).toBeInTheDocument();
     expect(screen.queryByText("Draft note")).not.toBeInTheDocument();
     expect(screen.getByText("Sin atajo configurado")).toBeInTheDocument();
-
-    const input = screen.getByLabelText(/Atajo para Deploy notes/);
-    await user.clear(input);
-    await user.type(input, "Ctrl+Alt+N");
-    await user.click(screen.getByRole("button", { name: /Guardar atajo para Deploy notes/ }));
-
-    await waitFor(() =>
-      expect(setNoteShortcut).toHaveBeenCalledWith("note-1", "Ctrl+Alt+N"),
-    );
+    expect(screen.queryByLabelText(/Atajo para Deploy notes/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Guardar atajo/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Quitar atajo" })).not.toBeInTheDocument();
     expect(clearNoteShortcut).not.toHaveBeenCalled();
-    expect(await screen.findByText("Ctrl+Alt+N")).toBeInTheDocument();
   });
 
-  it("surfaces note hotkey conflicts without changing the displayed binding", async () => {
+  it("removes an existing note shortcut without edit controls", async () => {
     const user = userEvent.setup();
     vi.mocked(listBackups).mockResolvedValue([]);
     vi.mocked(listItems).mockResolvedValue([
@@ -197,22 +186,40 @@ describe("Settings screen", () => {
     vi.mocked(listNoteShortcuts).mockResolvedValue([
       { item_id: "note-1", hotkey: "Ctrl+Alt+1" },
     ]);
-    vi.mocked(setNoteShortcut).mockRejectedValue(
-      "shortcut hotkey already assigned: Ctrl+Alt+2",
-    );
+    vi.mocked(clearNoteShortcut).mockResolvedValue(undefined);
 
     render(<Settings />);
 
     expect(await screen.findByText("Ctrl+Alt+1")).toBeInTheDocument();
-    const input = screen.getByLabelText(/Atajo para Deploy notes/);
-    await user.clear(input);
-    await user.type(input, "Ctrl+Alt+2");
-    await user.click(screen.getByRole("button", { name: /Guardar atajo para Deploy notes/ }));
+    expect(screen.queryByLabelText(/Atajo para Deploy notes/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Guardar atajo/i })).not.toBeInTheDocument();
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Ese atajo ya está en uso. Elegí otro.",
+    await user.click(screen.getByRole("button", { name: "Quitar atajo" }));
+
+    await waitFor(() => expect(clearNoteShortcut).toHaveBeenCalledWith("note-1"));
+    expect(screen.getByText("Sin atajo configurado")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Quitar atajo" })).not.toBeInTheDocument();
+  });
+
+  it("keeps note shortcuts in a vertical scroll container", async () => {
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(listItems).mockResolvedValue(
+      Array.from({ length: 6 }, (_, index) => ({
+        id: `note-${index + 1}`,
+        category: "note" as const,
+        title: `Pinned note ${index + 1}`,
+        favorite: true,
+        created_at: index,
+        updated_at: index,
+      })),
     );
-    expect(screen.getByText("Ctrl+Alt+1")).toBeInTheDocument();
+
+    render(<Settings />);
+
+    const container = await screen.findByLabelText("Atajos para notas fijadas");
+    expect(container).toHaveClass("overflow-y-auto");
+    expect(container).toHaveClass("max-h-96");
+    expect(screen.getByText("Pinned note 6")).toBeInTheDocument();
   });
 
   it("renders PIN rápido section with master + new + confirm inputs", async () => {
@@ -523,5 +530,19 @@ describe("Settings screen", () => {
     await waitFor(() =>
       expect(screen.getByText("No hay sitios autorizados.")).toBeInTheDocument(),
     );
+  });
+
+  it("keeps authorized extension sites in a vertical scroll container", async () => {
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(listAuthorizedExtensionSites).mockResolvedValue(
+      Array.from({ length: 6 }, (_, index) => `site-${index + 1}.example.com`),
+    );
+
+    render(<Settings />);
+
+    const container = await screen.findByLabelText("Sitios autorizados");
+    expect(container).toHaveClass("overflow-y-auto");
+    expect(container).toHaveClass("max-h-80");
+    expect(screen.getByText("site-6.example.com")).toBeInTheDocument();
   });
 });
