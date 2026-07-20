@@ -31,6 +31,8 @@ argon2 = "0.5"
 chacha20poly1305 = "0.10"
 rand = "0.8"
 zeroize = { version = "1.7", features = ["derive"] }
+hmac = "0.12"
+sha2 = "0.10"
 # --- Data layer deps wired early per task 1.1 (first used in Units 2/4) ---
 borsh = { version = "1.0", features = ["derive"] }
 # --- Browser extension IPC (Slice B) ---

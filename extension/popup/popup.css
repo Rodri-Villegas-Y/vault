@@ -94,6 +94,16 @@ body {
   color: #8b949e;
 }
 
+#authorized-indicator {
+  display: none;
+  margin-top: 8px;
+  padding: 4px 8px;
+  border: 1px solid rgba(63, 185, 80, 0.35);
+  border-radius: 999px;
+  color: #3fb950;
+  font-size: 11px;
+}
+
 /* --------------------------------------------------------------------------
  * Main content
  * -------------------------------------------------------------------------- */

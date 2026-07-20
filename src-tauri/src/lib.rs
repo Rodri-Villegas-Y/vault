@@ -609,6 +609,23 @@ fn authorize_extension_domain(
 }
 
 #[tauri::command]
+fn list_authorized_extension_sites(
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<Vec<String>, String> {
+    let mut s = lock_state(&state);
+    commands::list_authorized_extension_sites_inner(&mut s).map_err(to_err)
+}
+
+#[tauri::command]
+fn revoke_extension_site(
+    hostname: String,
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<bool, String> {
+    let mut s = lock_state(&state);
+    commands::revoke_extension_site_inner(&mut s, &hostname).map_err(to_err)
+}
+
+#[tauri::command]
 fn search_logins_by_hostname(
     hostname: String,
     state: State<'_, Arc<Mutex<VaultState>>>,
@@ -1491,10 +1508,8 @@ mod tests {
         };
         let state = VaultState::new(invalid_path, Arc::new(TestClipboard));
 
-        let result = commands::register_extension_browser_inner(
-            &state,
-            "cajbgaibhnmfmifefnjnomogogkodmok",
-        );
+        let result =
+            commands::register_extension_browser_inner(&state, "cajbgaibhnmfmifefnjnomogogkodmok");
         // Should error because manifest can't be written
         assert!(result.is_err(), "should fail when manifest dir is invalid");
     }
@@ -1585,6 +1600,8 @@ pub fn run() {
             search_logins_by_hostname,
             get_login_fields_by_id,
             authorize_extension_domain,
+            list_authorized_extension_sites,
+            revoke_extension_site,
             register_extension_browser,
             export_vault,
             import_vault,

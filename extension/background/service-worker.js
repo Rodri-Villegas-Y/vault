@@ -38,8 +38,8 @@ let extState;
 /** @type {chrome.runtime.Port|null} */
 let nmPort;
 
-/** @type {string|null} */
-let currentDomain;
+/** Active-tab scoped state shown by the popup and used for auth retry context. */
+const tabContexts = new Map();
 
 /** Pending messages queued while NM port is disconnected. */
 let pendingMessages = [];
@@ -50,8 +50,10 @@ let reconnectTimer = null;
 /** Fatal Native Messaging configuration error. Reconnects are disabled until reload. */
 let nmFatalError = null;
 
-/** Auth retry state — tracks pending auth for a hostname. */
-let authRetryState = null; // { hostname, attempts, timerId }
+/** Auth retry state — tracks pending auth per tab/request context. */
+let authRetryState = null; // { hostname, url, tabId, attempts, timerId }
+
+let nextRequestId = 1;
 
 // ---------------------------------------------------------------------------
 // Public API (exported for testing)
@@ -113,17 +115,48 @@ export function handleMessage(message, sender, sendResponse) {
   switch (action) {
     case "query": {
       // Content script is querying for matching logins
-      currentDomain = message.hostname || currentDomain;
-      forwardToNmHost(buildQuery(message.hostname), tabId, sendResponse);
+      const hostname = message.hostname;
+      const url = message.url || null;
+      console.log("[Vault SW] Querying logins", {
+        hostname,
+        currentUrl: safeUrlForLog(url),
+      });
+      if (tabId !== undefined) {
+        tabContexts.set(tabId, {
+          hostname,
+          url,
+          authorized: false,
+          matches: [],
+        });
+      }
+      const requestId = createRequestId();
+      forwardToNmHost(
+        buildQuery(hostname, url, requestId),
+        tabId,
+        sendResponse,
+        { requestId, kind: "query", hostname, url }
+      );
       break;
     }
 
     case "get_fields": {
       // Content script requests decrypted field values
+      const context = tabId !== undefined ? tabContexts.get(tabId) : null;
+      const url = message.url || context?.url || null;
+      const hostname = message.hostname || context?.hostname || null;
+      if (!url || !hostname) {
+        sendResponse({
+          action: "error",
+          message: "Missing current site context for credential fields",
+        });
+        break;
+      }
+      const requestId = createRequestId();
       forwardToNmHost(
-        buildGetFields(message.id, message.fields),
+        buildGetFields(message.id, message.fields, requestId, url, hostname),
         tabId,
-        sendResponse
+        sendResponse,
+        { requestId, kind: "get_fields", hostname, url }
       );
       break;
     }
@@ -131,10 +164,14 @@ export function handleMessage(message, sender, sendResponse) {
     case "get_state": {
       // Popup is requesting current state
       init();
+      const stateTabId = message.tabId ?? tabId;
+      const context = stateTabId !== undefined ? tabContexts.get(stateTabId) : null;
       sendResponse({
         state: extState.getState(),
-        hostname: currentDomain,
-        matches: [],
+        hostname: context?.hostname,
+        url: context?.url,
+        authorized: context?.authorized === true,
+        matches: context?.matches || [],
         locked: extState.isLocked(),
       });
       break;
@@ -163,8 +200,9 @@ export function handleMessage(message, sender, sendResponse) {
  * @param {object} message - JSON message to send.
  * @param {number} tabId - The originating tab ID for routing the response.
  * @param {function} sendResponse - Callback to send response back to sender.
+ * @param {object} requestContext - Context used to route the NM response safely.
  */
-export function forwardToNmHost(message, tabId, sendResponse) {
+export function forwardToNmHost(message, tabId, sendResponse, requestContext = {}) {
   // Connect NM port if not already connected
   if (!nmPort) {
     connectNmPort();
@@ -174,8 +212,12 @@ export function forwardToNmHost(message, tabId, sendResponse) {
     try {
       nmPort.postMessage(message);
       // Store the sendResponse callback for later routing
-      if (tabId !== undefined && sendResponse) {
-        _pendingResponses.set(tabId, sendResponse);
+      if (requestContext.requestId) {
+        _pendingResponses.set(requestContext.requestId, {
+          tabId,
+          sendResponse,
+          ...requestContext,
+        });
       }
     } catch (error) {
       console.error("[Vault SW] Failed to send message to NM host:", error);
@@ -188,7 +230,7 @@ export function forwardToNmHost(message, tabId, sendResponse) {
     }
   } else {
     // Queue the message for when NM port reconnects
-    pendingMessages.push({ message, tabId, sendResponse });
+    pendingMessages.push({ message, tabId, sendResponse, requestContext });
   }
 }
 
@@ -206,14 +248,43 @@ export function handleNmPortMessage(response) {
   // Broadcast to all tabs or route to specific tab based on action
   switch (response.action) {
     case "query_result": {
-      // Route query results to content scripts on the matching domain
-      broadcastToContentScripts(response);
+      const pending = takePendingResponse(response, "query");
+      const items = Array.isArray(response.items) ? response.items : [];
+      if (response.request_id && !pending) {
+        console.warn("[Vault SW] Ignoring query_result for unknown request_id", {
+          count: items.length,
+        });
+        break;
+      }
+      console.log("[Vault SW] Query result", {
+        hostname: pending?.hostname,
+        currentUrl: safeUrlForLog(pending?.url),
+        count: items.length,
+      });
+      if (pending?.tabId !== undefined) {
+        updateTabContext(pending.tabId, {
+          hostname: pending.hostname,
+          url: pending.url || null,
+          authorized: items.length > 0,
+          matches: items,
+        });
+      }
+      routeResponseToOriginatingTab(response, pending);
       break;
     }
 
     case "get_fields_result": {
       // Route field values to the requesting content script
-      broadcastToContentScripts({
+      const pending = takePendingResponse(response, "get_fields");
+      if (response.request_id && !pending) {
+        console.warn("[Vault SW] Ignoring get_fields_result for unknown request_id");
+        break;
+      }
+      if (pending?.sendResponse) {
+        pending.sendResponse(response);
+        break;
+      }
+      routeMessageToTab(pending?.tabId, {
         action: "fill_credentials",
         fields: response.fields,
       });
@@ -221,39 +292,61 @@ export function handleNmPortMessage(response) {
     }
 
     case "auth_result": {
+      const pending = takePendingResponse(response, "query");
+      if (response.request_id && !pending) {
+        console.warn("[Vault SW] Ignoring auth_result for unknown request_id");
+        break;
+      }
+      if (pending?.tabId !== undefined) {
+        updateTabContext(pending.tabId, {
+          hostname: pending.hostname,
+          url: pending.url || null,
+          authorized: response.authorized === true,
+        });
+      }
       if (!response.authorized) {
         // Emit auth_required state to content scripts
-        broadcastToContentScripts({
+        routeMessageToTab(pending?.tabId, {
           action: "state_changed",
           state: "auth_required",
         });
 
         // Start auth retry polling if we have a pending hostname
-        if (currentDomain && !authRetryState) {
-          startAuthRetry(currentDomain);
+        if (pending?.hostname && !authRetryState) {
+          startAuthRetry(pending.hostname, pending.url || null, pending.tabId);
         }
       } else {
         // Auth succeeded — stop retry and process queued requests
+        const retryContext = authRetryState;
         stopAuthRetry();
 
-        // Re-query the current domain to get the now-authorized results
-        if (currentDomain) {
+        // Re-query the same tab/request context that required authorization.
+        const context = pending?.hostname ? pending : retryContext;
+        if (context?.hostname) {
           handleMessage(
-            { action: "query", hostname: currentDomain },
-            { tab: {} },
-            (response) => {
-              if (response && response.action === "query_result") {
-                broadcastToContentScripts(response);
-              }
-            }
+            { action: "query", hostname: context.hostname, url: context.url || null },
+            { tab: { id: context.tabId } },
+            () => {}
           );
         }
       }
       break;
     }
 
+    case "error": {
+      if (response.request_id) {
+        const pending = takePendingResponse(response);
+        routeResponseToOriginatingTab(response, pending);
+        break;
+      }
+
+      // Legacy NM errors did not include request_id, so keep the previous safe
+      // global notification behavior only for non-request-scoped errors.
+      broadcastToContentScripts(response);
+      break;
+    }
+
     case "pong":
-    case "error":
     default: {
       // Forward to all content scripts
       broadcastToContentScripts(response);
@@ -314,11 +407,13 @@ export function handleNmPortDisconnect() {
  *
  * @param {string} hostname - The domain awaiting authorization.
  */
-export function startAuthRetry(hostname) {
+export function startAuthRetry(hostname, url = null, tabId = undefined) {
   stopAuthRetry();
 
   authRetryState = {
     hostname,
+    url,
+    tabId,
     attempts: 0,
     timerId: null,
   };
@@ -345,14 +440,21 @@ function scheduleAuthRetry() {
     }
 
     // Re-send query to check if auth was granted
-    const hostname = authRetryState.hostname;
+    const { hostname, url, tabId } = authRetryState;
     if (!nmPort) {
       connectNmPort();
     }
 
     if (nmPort) {
       try {
-        nmPort.postMessage(buildQuery(hostname));
+        const requestId = createRequestId();
+        _pendingResponses.set(requestId, {
+          tabId,
+          kind: "query",
+          hostname,
+          url,
+        });
+        nmPort.postMessage(buildQuery(hostname, url || null, requestId));
         // Schedule next attempt (even if this one might succeed,
         // the response handler will stop the retry)
         scheduleAuthRetry();
@@ -391,6 +493,66 @@ export function getAuthRetryState() {
 /** Map of tab ID → sendResponse callback for routing NM responses. */
 const _pendingResponses = new Map();
 
+function createRequestId() {
+  return `req-${Date.now()}-${nextRequestId++}`;
+}
+
+function updateTabContext(tabId, patch) {
+  if (tabId === undefined) return;
+  const previous = tabContexts.get(tabId) || { matches: [], authorized: false };
+  tabContexts.set(tabId, { ...previous, ...patch });
+}
+
+function safeUrlForLog(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname || "/"}`;
+  } catch (_error) {
+    return String(url).split(/[?#]/, 1)[0];
+  }
+}
+
+function takePendingResponse(response, expectedKind) {
+  const requestId = response?.request_id;
+  if (requestId && _pendingResponses.has(requestId)) {
+    const pending = _pendingResponses.get(requestId);
+    _pendingResponses.delete(requestId);
+    return pending;
+  }
+  if (requestId) {
+    return null;
+  }
+
+  // Legacy NM responses did not include request_id; only those responses may
+  // fall back to the first pending response of the expected kind.
+  for (const [id, pending] of _pendingResponses.entries()) {
+    if (!expectedKind || pending.kind === expectedKind) {
+      _pendingResponses.delete(id);
+      return pending;
+    }
+  }
+
+  return null;
+}
+
+function routeResponseToOriginatingTab(response, pending) {
+  if (pending?.sendResponse) {
+    pending.sendResponse(response);
+    return;
+  }
+  routeMessageToTab(pending?.tabId, response);
+}
+
+function routeMessageToTab(tabId, message) {
+  if (tabId === undefined) return;
+  if (typeof chrome === "undefined" || !chrome.tabs) return;
+  const result = chrome.tabs.sendMessage(tabId, message);
+  if (result && typeof result.catch === "function") {
+    result.catch(() => {});
+  }
+}
+
 /**
  * Schedule NM port reconnection after disconnect.
  */
@@ -415,8 +577,8 @@ function flushPendingMessages() {
   const messages = [...pendingMessages];
   pendingMessages = [];
 
-  for (const { message, tabId, sendResponse } of messages) {
-    forwardToNmHost(message, tabId, sendResponse);
+  for (const { message, tabId, sendResponse, requestContext } of messages) {
+    forwardToNmHost(message, tabId, sendResponse, requestContext);
   }
 }
 

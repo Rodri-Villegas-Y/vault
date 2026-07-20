@@ -101,9 +101,18 @@ impl From<std::io::Error> for PipeError {
 /// Requests sent from the NM host to the Tauri app over the pipe.
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub enum BridgeRequest {
-    Query { hostname: String },
-    GetFields { item_id: String, fields: Vec<String> },
-    Authorize { hostname: String, pin: String },
+    Query {
+        hostname: String,
+    },
+    GetFields {
+        item_id: String,
+        fields: Vec<String>,
+        current_url: String,
+    },
+    Authorize {
+        hostname: String,
+        pin: String,
+    },
     Ping,
 }
 
@@ -460,7 +469,6 @@ pub fn handle_connection_test(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     // -----------------------------------------------------------------------
     // B.1 — Token generation
@@ -542,6 +550,7 @@ mod tests {
             BridgeRequest::GetFields {
                 item_id: "abc-123".into(),
                 fields: vec!["username".into(), "password".into()],
+                current_url: "https://example.com/login".into(),
             },
             BridgeRequest::Authorize {
                 hostname: "github.com".into(),
@@ -554,26 +563,34 @@ mod tests {
             let bytes = borsh::to_vec(variant).unwrap();
             let deserialized: BridgeRequest = borsh::from_slice(&bytes).unwrap();
             match (variant, &deserialized) {
-                (
-                    BridgeRequest::Query { hostname: a },
-                    BridgeRequest::Query { hostname: b },
-                ) => assert_eq!(a, b),
+                (BridgeRequest::Query { hostname: a }, BridgeRequest::Query { hostname: b }) => {
+                    assert_eq!(a, b)
+                }
                 (
                     BridgeRequest::GetFields {
                         item_id: a,
                         fields: af,
+                        current_url: au,
                     },
                     BridgeRequest::GetFields {
                         item_id: b,
                         fields: bf,
+                        current_url: bu,
                     },
                 ) => {
                     assert_eq!(a, b);
                     assert_eq!(af, bf);
+                    assert_eq!(au, bu);
                 }
                 (
-                    BridgeRequest::Authorize { hostname: a, pin: ap },
-                    BridgeRequest::Authorize { hostname: b, pin: bp },
+                    BridgeRequest::Authorize {
+                        hostname: a,
+                        pin: ap,
+                    },
+                    BridgeRequest::Authorize {
+                        hostname: b,
+                        pin: bp,
+                    },
                 ) => {
                     assert_eq!(a, b);
                     assert_eq!(ap, bp);
@@ -790,16 +807,14 @@ mod tests {
             BridgeRequest::Query { hostname } => {
                 if hostname == "example.com" {
                     BridgeResponse::QueryResult {
-                        items: vec![
-                            LoginSuggestion {
-                                id: "abc-123".into(),
-                                title: "Example Account".into(),
-                                match_rules: Some(
-                                    r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#
-                                        .into(),
-                                ),
-                            },
-                        ],
+                        items: vec![LoginSuggestion {
+                            id: "abc-123".into(),
+                            title: "Example Account".into(),
+                            match_rules: Some(
+                                r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#
+                                    .into(),
+                            ),
+                        }],
                     }
                 } else {
                     BridgeResponse::QueryResult { items: vec![] }
@@ -852,6 +867,7 @@ mod tests {
             BridgeRequest::GetFields {
                 item_id: _,
                 fields: requested,
+                current_url: _,
             } => {
                 let mut map = HashMap::new();
                 for f in &requested {
@@ -876,6 +892,7 @@ mod tests {
         let req = BridgeRequest::GetFields {
             item_id: "abc-123".into(),
             fields: vec!["username".into(), "password".into()],
+            current_url: "https://example.com/login".into(),
         };
         let rbytes = borsh::to_vec(&req).unwrap();
         let len = rbytes.len() as u32;
@@ -893,7 +910,10 @@ mod tests {
         let response: BridgeResponse = borsh::from_slice(resp_bytes).unwrap();
         match response {
             BridgeResponse::FieldValues { fields } => {
-                assert_eq!(fields.get("username").map(|s| s.as_str()), Some("alice@example.com"));
+                assert_eq!(
+                    fields.get("username").map(|s| s.as_str()),
+                    Some("alice@example.com")
+                );
                 assert_eq!(fields.get("password").map(|s| s.as_str()), Some("s3cret"));
                 assert_eq!(fields.len(), 2);
             }

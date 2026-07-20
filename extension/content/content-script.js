@@ -43,6 +43,7 @@ globalThis.VaultContentScript = {
   findPasswordInputs,
   detectLoginForms,
   findNearestTextInput,
+  isPlausibleUsernameInput,
   isHidden,
   fillInputValue,
   fillCredentials,
@@ -56,6 +57,8 @@ globalThis.VaultContentScript = {
   findFieldWithPassword,
   showAuthRequiredIndicator,
   removeAuthRequiredIndicator,
+  showAuthorizedIndicator,
+  removeAuthorizedIndicator,
 };
 
 /**
@@ -95,7 +98,7 @@ function detectLoginForms(doc) {
 
 /**
  * Find the nearest text-like input to a given password input.
- * Searches siblings, parent form, then the entire document.
+ * Searches siblings and containing forms/containers only.
  *
  * @param {HTMLElement} passwordInput - The password input element.
  * @returns {HTMLElement|null} The nearest text-like input, or null.
@@ -122,21 +125,11 @@ function findNearestTextInput(passwordInput) {
   while (parent) {
     const inputs = parent.querySelectorAll("input:not([type='password'])");
     for (const input of inputs) {
-      if (VAULT_CONTENT_TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
+      if (isPlausibleUsernameInput(input)) {
         return input;
       }
     }
     parent = parent.parentElement;
-  }
-
-  // Strategy 4: Fallback to document-wide search
-  const allTextInputs = passwordInput.ownerDocument.querySelectorAll(
-    "input:not([type='password'])"
-  );
-  for (const input of allTextInputs) {
-    if (VAULT_CONTENT_TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
-      return input;
-    }
   }
 
   return null;
@@ -204,7 +197,7 @@ function findTextInputIn(container) {
   if (!container) return null;
 
   if (container.tagName === "INPUT" && container.type !== "password") {
-    if (VAULT_CONTENT_TEXT_INPUT_TYPES.has((container.type || "").toLowerCase()) && !isHidden(container)) {
+    if (isPlausibleUsernameInput(container)) {
       return container;
     }
   }
@@ -212,13 +205,30 @@ function findTextInputIn(container) {
   const inputs = container.querySelectorAll?.("input:not([type='password'])");
   if (inputs) {
     for (const input of inputs) {
-      if (VAULT_CONTENT_TEXT_INPUT_TYPES.has((input.type || "").toLowerCase()) && !isHidden(input)) {
+      if (isPlausibleUsernameInput(input)) {
         return input;
       }
     }
   }
 
   return null;
+}
+
+function isPlausibleUsernameInput(input) {
+  if (!input || isHidden(input)) return false;
+  const type = (input.type || "").toLowerCase();
+  if (!VAULT_CONTENT_TEXT_INPUT_TYPES.has(type)) return false;
+  const haystack = [
+    input.name,
+    input.id,
+    input.autocomplete,
+    input.placeholder,
+    input.getAttribute?.("aria-label"),
+  ].filter(Boolean).join(" ").toLowerCase();
+  if (/search|query|filter|buscar/.test(haystack)) return false;
+  if (type === "email") return true;
+  if (/user|login|email|mail|account|identifier|username/.test(haystack)) return true;
+  return !haystack;
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +284,9 @@ let _authIndicator = null;
 
 /** Timer for clearing the auth indicator. */
 let _authIndicatorTimer = null;
+
+let _authorizedIndicator = null;
+let _authorizedIndicatorTimer = null;
 
 // ---------------------------------------------------------------------------
 // Public API — field filling (exported for testing)
@@ -339,6 +352,9 @@ function fillInputValue(input, value) {
  * @param {Document} doc - The document to fill into.
  */
 function fillCredentials(fields, matchRulesJson, doc) {
+  const loginForms = detectLoginForms(doc);
+  if (loginForms.length === 0) return;
+
   // Parse match rules (may be a JSON string or already an object)
   let matchRules = null;
   if (matchRulesJson) {
@@ -366,8 +382,7 @@ function fillCredentials(fields, matchRulesJson, doc) {
     );
   }
   if (!usernameInput) {
-    // Heuristic: first visible text-like input
-    usernameInput = _findFirstVisibleTextInput(doc);
+    usernameInput = loginForms[0].textInput;
   }
 
   if (usernameInput && usernameValue !== undefined) {
@@ -383,8 +398,7 @@ function fillCredentials(fields, matchRulesJson, doc) {
     );
   }
   if (!passwordInput) {
-    // Heuristic: first visible password input
-    passwordInput = _findFirstVisiblePasswordInput(doc);
+    passwordInput = loginForms[0].passwordInput;
   }
 
   if (passwordInput && passwordValue !== undefined) {
@@ -607,7 +621,7 @@ function _findFirstVisibleTextInput(doc) {
     if (
       (type === "text" || type === "email" || type === "tel" ||
        type === "url" || type === "") &&
-      !isHidden(input)
+      isPlausibleUsernameInput(input)
     ) {
       return input;
     }
@@ -677,6 +691,33 @@ function removeAuthRequiredIndicator() {
   }
 }
 
+function showAuthorizedIndicator() {
+  removeAuthorizedIndicator();
+  const hostname = window.location.hostname || "this site";
+  _authorizedIndicator = document.createElement("div");
+  _authorizedIndicator.setAttribute("data-vault-authorized-indicator", "true");
+  _authorizedIndicator.style.cssText = `
+    position: fixed; bottom: 16px; right: 16px; z-index: 2147483647;
+    background: #0d1117; border: 1px solid #3fb950; border-radius: 8px;
+    padding: 10px 14px; max-width: 280px; font-family: monospace;
+    font-size: 13px; color: #3fb950; box-shadow: 0 0 16px rgba(63,185,80,0.2);
+  `;
+  _authorizedIndicator.textContent = `Vault authorized for ${hostname}`;
+  document.body.appendChild(_authorizedIndicator);
+  _authorizedIndicatorTimer = _safeSetTimeout(removeAuthorizedIndicator, 5000);
+}
+
+function removeAuthorizedIndicator() {
+  if (_authorizedIndicator) {
+    _authorizedIndicator.remove();
+    _authorizedIndicator = null;
+  }
+  if (_authorizedIndicatorTimer !== null) {
+    _safeClearTimeout(_authorizedIndicatorTimer);
+    _authorizedIndicatorTimer = null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Runtime: when injected as a content script
 // ---------------------------------------------------------------------------
@@ -697,7 +738,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     if (!hostname) return;
 
     chrome.runtime.sendMessage(
-      { action: "query", hostname },
+      { action: "query", hostname, url: window.location.href },
       (response) => {
         if (chrome.runtime.lastError) {
           // Background SW may not be ready
@@ -734,19 +775,37 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 
     if (count === 0) {
       // No-op: zero matches, no visible action
-      console.log("[Vault CS] No matching logins for", window.location.hostname);
+      console.log(
+        "[Vault CS] No matching logins",
+        {
+          hostname: window.location.hostname,
+          currentPath: window.location.pathname || "/",
+          currentUrl: safeCurrentUrlForLog(window.location),
+          count,
+          reason: "No saved login URL matched the current host/path after ignoring query/hash",
+        }
+      );
       return;
     }
+
+    console.log("[Vault CS] Matching logins found", {
+      hostname: window.location.hostname,
+      currentPath: window.location.pathname || "/",
+      count,
+    });
 
     if (count === 1) {
       // Single match → auto-fill immediately
       const item = items[0];
+      showAuthorizedIndicator();
 
       chrome.runtime.sendMessage(
         {
           action: "get_fields",
           id: item.id,
           fields: ["username", "password"],
+          hostname: window.location.hostname,
+          url: window.location.href,
         },
         (fieldsResponse) => {
           if (chrome.runtime.lastError) return;
@@ -777,6 +836,14 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         hostname: window.location.hostname,
         items,
       });
+    }
+  }
+
+  function safeCurrentUrlForLog(location) {
+    try {
+      return `${location.origin}${location.pathname || "/"}`;
+    } catch (_error) {
+      return location?.pathname || "/";
     }
   }
 

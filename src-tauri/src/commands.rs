@@ -322,6 +322,7 @@ pub fn unlock_vault_inner(
             apply_persisted_quick_unlock(&mut session, &meta);
             state.session = Some(session);
             state.idle_locked = None;
+            hydrate_extension_authorization_cache_best_effort(state);
             state.failure.reset();
             Ok(SessionStatus {
                 locked: false,
@@ -373,6 +374,7 @@ pub fn unlock_quick_inner(state: &mut VaultState, pin: &str) -> Result<SessionSt
             session.quick_salt = quick_salt;
             state.session = Some(session);
             state.idle_locked = None;
+            hydrate_extension_authorization_cache_best_effort(state);
             state.quick_failure.reset();
             Ok(SessionStatus {
                 locked: false,
@@ -1267,6 +1269,85 @@ fn run_reg_add(key_path: &str, value: &str) -> Result<(), String> {
 // Extension services (Slice G — PIN-per-domain authorization)
 // ===========================================================================
 
+fn hydrate_extension_authorization_cache(state: &mut VaultState) -> Result<(), VaultError> {
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let hosts = db::hydrate_extension_authorizations(conn, &dek)?;
+    state.auth_tokens.clear();
+    let now = std::time::Instant::now();
+    for host in hosts {
+        state.auth_tokens.insert(host, now);
+    }
+    Ok(())
+}
+
+fn hydrate_extension_authorization_cache_best_effort(state: &mut VaultState) {
+    if let Err(err) = hydrate_extension_authorization_cache(state) {
+        state.auth_tokens.clear();
+        eprintln!("extension authorization hydration failed; continuing unlock: {err}");
+    }
+}
+
+fn persist_authorized_host(state: &mut VaultState, hostname: &str) -> Result<(), VaultError> {
+    let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    db::persist_extension_authorization(conn, &dek, &host)?;
+    state.auth_tokens.insert(host, std::time::Instant::now());
+    Ok(())
+}
+
+pub fn list_authorized_extension_sites_inner(
+    state: &mut VaultState,
+) -> Result<Vec<String>, VaultError> {
+    let mut sites: Vec<String> = state.auth_tokens.keys().cloned().collect();
+    sites.sort();
+    Ok(sites)
+}
+
+pub fn revoke_extension_site_inner(
+    state: &mut VaultState,
+    hostname: &str,
+) -> Result<bool, VaultError> {
+    let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let removed = db::revoke_extension_authorization(conn, &dek, &host)?;
+    state.auth_tokens.remove(&host);
+    Ok(removed)
+}
+
+pub fn get_authorized_login_fields_inner(
+    state: &mut VaultState,
+    item_id: &str,
+    fields: Vec<String>,
+    current_url: &str,
+) -> Result<FieldValues, VaultError> {
+    let now = now_unix_secs();
+    let normalized = db::normalize_login_url(current_url).ok_or_else(|| {
+        VaultError::InvalidConfig("current URL is required to release credential fields".into())
+    })?;
+    if !state.auth_tokens.contains_key(&normalized.host) {
+        return Err(VaultError::InvalidConfig("site is not authorized".into()));
+    }
+
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    if !db::login_item_matches_url(conn, &dek, item_id, current_url)? {
+        return Err(VaultError::InvalidConfig(
+            "credential item does not match the requesting site".into(),
+        ));
+    }
+
+    let result = db::get_login_fields(conn, &dek, item_id, &fields)?;
+    bump_activity(state, now);
+    Ok(FieldValues { fields: result })
+}
+
 /// `authorize_extension_domain`. Uses the quick-PIN when configured; otherwise
 /// falls back to master-password verification. Wrong credentials reuse the same
 /// backend rate-limit semantics as unlock/quick-unlock so extension auth cannot
@@ -1291,9 +1372,7 @@ pub fn authorize_extension_domain_inner(
         let quick_kek = crypto::derive_quick_kek(credential.as_bytes(), &sess.quick_salt)?;
         return match crypto::unwrap_dek(quick_wrap.as_slice(), quick_kek.as_slice()) {
             Ok(_) => {
-                state
-                    .auth_tokens
-                    .insert(hostname.to_string(), std::time::Instant::now());
+                persist_authorized_host(state, hostname)?;
                 state.quick_failure.reset();
                 Ok(true)
             }
@@ -1310,9 +1389,7 @@ pub fn authorize_extension_domain_inner(
     let pw_kek = crypto::derive_key(credential.as_bytes(), &meta.pw_salt, &params)?;
     match crypto::unwrap_dek(&meta.pw_wrap, pw_kek.as_slice()) {
         Ok(_) => {
-            state
-                .auth_tokens
-                .insert(hostname.to_string(), std::time::Instant::now());
+            persist_authorized_host(state, hostname)?;
             state.failure.reset();
             Ok(true)
         }
@@ -1334,11 +1411,18 @@ pub fn search_logins_by_hostname_inner(
     state: &mut VaultState,
     hostname: &str,
 ) -> Result<Vec<LoginSuggestion>, VaultError> {
+    search_logins_by_url_inner(state, hostname)
+}
+
+pub fn search_logins_by_url_inner(
+    state: &mut VaultState,
+    current_url: &str,
+) -> Result<Vec<LoginSuggestion>, VaultError> {
     let now = now_unix_secs();
     let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
     let dek = sess.dek.as_slice().to_vec();
     let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
-    let items = db::search_by_hostname(conn, &dek, hostname)?;
+    let items = db::search_by_url(conn, &dek, current_url)?;
     bump_activity(state, now);
     Ok(items
         .into_iter()
@@ -1394,6 +1478,10 @@ pub fn start_pipe_server(
             match request {
                 BridgeRequest::Ping => BridgeResponse::Pong,
                 BridgeRequest::Query { hostname } => {
+                    let current_host = match crate::db::normalize_login_url(&hostname) {
+                        Some(url) => url.host,
+                        None => hostname.trim().trim_end_matches('.').to_ascii_lowercase(),
+                    };
                     // Require unlocked session (DEK is needed to decrypt url field)
                     let sess = match s.session.as_ref() {
                         Some(sess) => sess,
@@ -1412,13 +1500,13 @@ pub fn start_pipe_server(
                             };
                         }
                     };
-                    match crate::db::search_by_hostname(conn, &dek, &hostname) {
+                    match crate::db::search_by_url(conn, &dek, &hostname) {
                         Ok(items) => {
                             // --- Slice G: PIN-per-domain auth check ---
                             // If we found matching items but the hostname is not
                             // authorized, emit the auth-request event and return
                             // AuthResult instead of QueryResult.
-                            if !items.is_empty() && !s.auth_tokens.contains_key(&hostname) {
+                            if !items.is_empty() && !s.auth_tokens.contains_key(&current_host) {
                                 // Drop the lock before emitting event (event emission
                                 // shouldn't hold the mutex)
                                 let item_title = items[0].title.clone();
@@ -1427,7 +1515,7 @@ pub fn start_pipe_server(
                                 let _ = app_handle.emit(
                                     crate::EVENT_EXTERNAL_AUTH_REQUEST,
                                     crate::ExternalAuthRequestPayload {
-                                        hostname: hostname.clone(),
+                                        hostname: current_host.clone(),
                                         item_title,
                                     },
                                 );
@@ -1453,26 +1541,19 @@ pub fn start_pipe_server(
                 BridgeRequest::GetFields {
                     item_id,
                     fields: requested_fields,
+                    current_url,
                 } => {
-                    let sess = match s.session.as_ref() {
-                        Some(sess) => sess,
-                        None => {
-                            return BridgeResponse::Error {
-                                message: "Vault locked".into(),
-                            };
-                        }
-                    };
-                    let dek = sess.dek.as_slice().to_vec();
-                    let conn = match s.conn.as_ref() {
-                        Some(c) => c,
-                        None => {
-                            return BridgeResponse::Error {
-                                message: "No database connection".into(),
-                            };
-                        }
-                    };
-                    match crate::db::get_login_fields(conn, &dek, &item_id, &requested_fields) {
-                        Ok(fields) => BridgeResponse::FieldValues { fields },
+                    drop(s);
+                    let mut s2 = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    match get_authorized_login_fields_inner(
+                        &mut s2,
+                        &item_id,
+                        requested_fields,
+                        &current_url,
+                    ) {
+                        Ok(values) => BridgeResponse::FieldValues {
+                            fields: values.fields,
+                        },
                         Err(e) => BridgeResponse::Error {
                             message: format!("get_fields error: {e}"),
                         },
@@ -1522,8 +1603,11 @@ pub fn start_pipe_server(
                     {
                         let mut s2 = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
                         if authorized {
-                            s2.auth_tokens
-                                .insert(hostname.clone(), std::time::Instant::now());
+                            if let Err(e) = persist_authorized_host(&mut s2, &hostname) {
+                                return BridgeResponse::Error {
+                                    message: format!("authorization persistence error: {e}"),
+                                };
+                            }
                             s2.quick_failure.reset();
 
                             let _ = app_handle.emit(
@@ -1555,6 +1639,7 @@ mod tests {
     use crate::clipboard::{ClipboardBackend, ClipboardError};
     use crate::crypto::Argon2Params;
     use crate::session::LockKind;
+    use rusqlite::Connection;
     use std::sync::Arc;
     struct TestDir(std::path::PathBuf);
 
@@ -2182,6 +2267,178 @@ mod tests {
             state.auth_tokens.is_empty(),
             "auth_tokens must be cleared on full lock"
         );
+    }
+
+    #[test]
+    fn test_authorized_domain_hydrates_after_unlock() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        let master_password = "correct horse battery staple";
+        setup_vault_with_params_and_quick_pin(
+            &mut state,
+            master_password,
+            Some("123456"),
+            &fast_params(),
+        )
+        .unwrap();
+
+        authorize_extension_domain_inner(&mut state, "github.com", "123456").unwrap();
+        assert!(state.auth_tokens.contains_key("github.com"));
+
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Full).unwrap();
+        assert!(state.auth_tokens.is_empty());
+
+        unlock_vault_inner(&mut state, master_password).unwrap();
+        assert!(
+            state.auth_tokens.contains_key("github.com"),
+            "persistent authorization must hydrate only after unlock restores the DEK"
+        );
+    }
+
+    #[test]
+    fn test_unlock_succeeds_with_legacy_extension_authorized_sites_schema() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        let master_password = "correct horse battery staple";
+        setup_vault_with_params_and_quick_pin(
+            &mut state,
+            master_password,
+            Some("123456"),
+            &fast_params(),
+        )
+        .unwrap();
+
+        let active = state.active_db_path();
+        drop(state.conn.take());
+        state.session = None;
+        state.auth_tokens.clear();
+
+        {
+            let conn = Connection::open(&active).unwrap();
+            conn.execute_batch(
+                "DROP TABLE extension_authorized_sites;
+                 CREATE TABLE extension_authorized_sites (
+                   id TEXT PRIMARY KEY,
+                   hostname_ciphertext BLOB NOT NULL,
+                   authorized_at INTEGER NOT NULL
+                 );
+                 INSERT INTO extension_authorized_sites (id, hostname_ciphertext, authorized_at)
+                 VALUES ('legacy-row', x'010203', 1700000000);",
+            )
+            .unwrap();
+        }
+
+        let status = unlock_vault_inner(&mut state, master_password).unwrap();
+        assert!(
+            !status.locked,
+            "legacy extension auth table must not block unlock"
+        );
+        assert!(
+            state.auth_tokens.is_empty(),
+            "unreadable legacy extension authorizations must not hydrate"
+        );
+
+        let conn = state.conn.as_ref().unwrap();
+        let columns: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_info('extension_authorized_sites')")
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(columns, vec!["site_key", "ciphertext", "created_at"]);
+    }
+
+    #[test]
+    fn test_get_authorized_login_fields_denies_wrong_or_missing_site_context() {
+        let (mut state, item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+        authorize_extension_domain_inner(&mut state, "github.com", "123456").unwrap();
+
+        let wrong = get_authorized_login_fields_inner(
+            &mut state,
+            &item_id,
+            vec!["username".to_string(), "password".to_string()],
+            "https://gitlab.com/login",
+        );
+        assert!(wrong.is_err(), "wrong host must not decrypt fields");
+
+        let wrong_path = get_authorized_login_fields_inner(
+            &mut state,
+            &item_id,
+            vec!["username".to_string(), "password".to_string()],
+            "https://github.com/settings",
+        );
+        assert!(wrong_path.is_err(), "wrong path must not decrypt fields");
+
+        let missing = get_authorized_login_fields_inner(
+            &mut state,
+            &item_id,
+            vec!["username".to_string()],
+            "",
+        );
+        assert!(missing.is_err(), "missing URL context must fail closed");
+    }
+
+    #[test]
+    fn test_get_authorized_login_fields_allows_matching_authorized_url() {
+        let (mut state, item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+        authorize_extension_domain_inner(&mut state, "github.com", "123456").unwrap();
+
+        let fields = get_authorized_login_fields_inner(
+            &mut state,
+            &item_id,
+            vec!["username".to_string(), "password".to_string()],
+            "https://github.com/login?return=/settings#top",
+        )
+        .unwrap();
+
+        assert_eq!(
+            fields.fields.get("username").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(
+            fields.fields.get("password").map(String::as_str),
+            Some("s3cret")
+        );
+    }
+
+    #[test]
+    fn test_revoke_authorized_site_removes_cache_and_requires_auth_again() {
+        let (mut state, item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+        authorize_extension_domain_inner(&mut state, "github.com", "123456").unwrap();
+        assert_eq!(
+            list_authorized_extension_sites_inner(&mut state).unwrap(),
+            vec!["github.com"]
+        );
+
+        assert!(revoke_extension_site_inner(&mut state, "github.com").unwrap());
+        assert!(list_authorized_extension_sites_inner(&mut state)
+            .unwrap()
+            .is_empty());
+
+        let result = get_authorized_login_fields_inner(
+            &mut state,
+            &item_id,
+            vec!["username".to_string()],
+            "https://github.com/login",
+        );
+        assert!(
+            result.is_err(),
+            "revoked site must require authorization again"
+        );
+    }
+
+    #[test]
+    fn test_quick_unlock_hydrates_authorized_domains() {
+        let (mut state, _item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+        authorize_extension_domain_inner(&mut state, "github.com", "123456").unwrap();
+        crate::session::lock_session(&mut state, crate::session::LockSessionKind::Idle).unwrap();
+        assert!(state.auth_tokens.is_empty());
+
+        unlock_quick_inner(&mut state, "123456").unwrap();
+        assert!(state.auth_tokens.contains_key("github.com"));
     }
 
     // =========================================================================

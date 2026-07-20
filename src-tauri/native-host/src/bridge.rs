@@ -30,9 +30,18 @@ pub const TOKEN_SIZE: usize = 32;
 
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub enum BridgeRequest {
-    Query { hostname: String },
-    GetFields { item_id: String, fields: Vec<String> },
-    Authorize { hostname: String, pin: String },
+    Query {
+        hostname: String,
+    },
+    GetFields {
+        item_id: String,
+        fields: Vec<String>,
+        current_url: String,
+    },
+    Authorize {
+        hostname: String,
+        pin: String,
+    },
     Ping,
 }
 
@@ -42,10 +51,18 @@ pub enum BridgeRequest {
 
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub enum BridgeResponse {
-    QueryResult { items: Vec<LoginSuggestion> },
-    FieldValues { fields: std::collections::HashMap<String, String> },
-    AuthResult { authorized: bool },
-    Error { message: String },
+    QueryResult {
+        items: Vec<LoginSuggestion>,
+    },
+    FieldValues {
+        fields: std::collections::HashMap<String, String>,
+    },
+    AuthResult {
+        authorized: bool,
+    },
+    Error {
+        message: String,
+    },
     Pong,
 }
 
@@ -113,8 +130,7 @@ impl PipeClient {
     pub fn send_request(&mut self, request: &BridgeRequest) -> Result<(), super::error::NmError> {
         use super::error::NmError;
 
-        let bytes = borsh::to_vec(request)
-            .map_err(|e| NmError::Borsh(e.to_string()))?;
+        let bytes = borsh::to_vec(request).map_err(|e| NmError::Borsh(e.to_string()))?;
         let len = bytes.len() as u32;
 
         self.stream
@@ -158,7 +174,10 @@ impl PipeClient {
     }
 
     /// Send a request and read the response (convenience method).
-    pub fn roundtrip(&mut self, request: &BridgeRequest) -> Result<BridgeResponse, super::error::NmError> {
+    pub fn roundtrip(
+        &mut self,
+        request: &BridgeRequest,
+    ) -> Result<BridgeResponse, super::error::NmError> {
         self.send_request(request)?;
         self.read_response()
     }
@@ -203,6 +222,7 @@ mod tests {
             BridgeRequest::GetFields {
                 item_id: "abc-123".into(),
                 fields: vec!["username".into(), "password".into()],
+                current_url: "https://example.com/login".into(),
             },
             BridgeRequest::Authorize {
                 hostname: "github.com".into(),
@@ -222,16 +242,28 @@ mod tests {
                     BridgeRequest::GetFields {
                         item_id: a,
                         fields: af,
+                        current_url: au,
                     },
                     BridgeRequest::GetFields {
                         item_id: b,
                         fields: bf,
+                        current_url: bu,
                     },
                 ) => {
                     assert_eq!(a, b);
                     assert_eq!(af, bf);
+                    assert_eq!(au, bu);
                 }
-                (BridgeRequest::Authorize { hostname: a, pin: ap }, BridgeRequest::Authorize { hostname: b, pin: bp }) => {
+                (
+                    BridgeRequest::Authorize {
+                        hostname: a,
+                        pin: ap,
+                    },
+                    BridgeRequest::Authorize {
+                        hostname: b,
+                        pin: bp,
+                    },
+                ) => {
                     assert_eq!(a, b);
                     assert_eq!(ap, bp);
                 }

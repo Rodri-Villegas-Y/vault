@@ -329,6 +329,324 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       expect(response).toBeDefined();
       expect(response.state).toBeDefined();
     });
+
+    it("does not reuse a stale URL when a later query omits url", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 1 } },
+        vi.fn()
+      );
+      swModule.handleMessage?.(
+        { action: "query", hostname: "example.com" },
+        { tab: { id: 2 } },
+        vi.fn()
+      );
+
+      const secondPosted = port.postMessage.mock.calls[1]?.[0];
+      expect(secondPosted.hostname).toBe("example.com");
+      expect(secondPosted.url).toBeUndefined();
+    });
+
+    it("routes query results and popup state to the originating tab", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const tabMessages = [];
+      mockChrome.tabs.sendMessage = vi.fn((tabId, msg) => {
+        tabMessages.push({ tabId, msg });
+        return Promise.resolve();
+      });
+
+      const tab1Response = vi.fn();
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 1 } },
+        tab1Response
+      );
+      const req1 = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "example.com", url: "https://example.com/sign-in" },
+        { tab: { id: 2 } },
+        vi.fn()
+      );
+
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: req1,
+        items: [{ id: "gh", title: "GitHub" }],
+      });
+
+      expect(tab1Response).toHaveBeenCalledWith(expect.objectContaining({ action: "query_result" }));
+      expect(tabMessages.some((entry) => entry.tabId === 1 && entry.msg.action === "query_result")).toBe(false);
+      expect(tabMessages.some((entry) => entry.tabId === 2 && entry.msg.action === "query_result")).toBe(false);
+
+      const state1 = vi.fn();
+      const state2 = vi.fn();
+      swModule.handleMessage?.({ action: "get_state", tabId: 1 }, {}, state1);
+      swModule.handleMessage?.({ action: "get_state", tabId: 2 }, {}, state2);
+      expect(state1.mock.calls[0][0].hostname).toBe("github.com");
+      expect(state1.mock.calls[0][0].matches).toHaveLength(1);
+      expect(state2.mock.calls[0][0].hostname).toBe("example.com");
+      expect(state2.mock.calls[0][0].matches).toHaveLength(0);
+    });
+
+    it("auth retry uses the original tab URL, not another tab's later URL", () => {
+      let retryCallback;
+      globalThis.setTimeout = vi.fn((fn, _ms) => {
+        retryCallback = fn;
+        return 100;
+      });
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 1 } },
+        vi.fn()
+      );
+      const req1 = port.postMessage.mock.calls[0]?.[0].request_id;
+      swModule.handleMessage?.(
+        { action: "query", hostname: "example.com", url: "https://example.com/login" },
+        { tab: { id: 2 } },
+        vi.fn()
+      );
+
+      swModule.handleNmPortMessage({ action: "auth_result", request_id: req1, authorized: false });
+      expect(swModule.getAuthRetryState()?.tabId).toBe(1);
+
+      retryCallback();
+      const retryPosted = port.postMessage.mock.calls.at(-1)?.[0];
+      expect(retryPosted.hostname).toBe("github.com");
+      expect(retryPosted.url).toBe("https://github.com/login");
+    });
+
+    it("get_fields forwards current site context from the originating tab", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login?x=1#top" },
+        { tab: { id: 1 } },
+        vi.fn()
+      );
+      swModule.handleMessage?.(
+        { action: "get_fields", id: "item-1", fields: ["username", "password"] },
+        { tab: { id: 1 } },
+        vi.fn()
+      );
+
+      const posted = port.postMessage.mock.calls.at(-1)?.[0];
+      expect(posted.action).toBe("get_fields");
+      expect(posted.id).toBe("item-1");
+      expect(posted.hostname).toBe("github.com");
+      expect(posted.url).toBe("https://github.com/login?x=1#top");
+    });
+
+    it("query forwards the full current URL so backend matching can ignore dynamic query/hash", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const currentUrl =
+        "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc&state=dynamic#fragment";
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "login.microsoftonline.com", url: currentUrl },
+        { tab: { id: 1 } },
+        vi.fn()
+      );
+
+      const posted = port.postMessage.mock.calls[0]?.[0];
+      expect(posted.action).toBe("query");
+      expect(posted.hostname).toBe("login.microsoftonline.com");
+      expect(posted.url).toBe(currentUrl);
+    });
+
+    it("query_result preserves match_rules for the matched login item", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const sendResponse = vi.fn();
+      const matchRules = JSON.stringify({
+        username: { selectors: [{ kind: "id", value: "txtUsuario" }] },
+        password: { selectors: [{ kind: "id", value: "txtPassword" }] },
+      });
+
+      swModule.handleMessage?.(
+        {
+          action: "query",
+          hostname: "www.hoteltech.cl",
+          url: "https://www.hoteltech.cl/apps/sgm/manager/login",
+        },
+        { tab: { id: 1 } },
+        sendResponse
+      );
+      const requestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: requestId,
+        items: [{ id: "hotel", title: "HOTELTEC SGM", match_rules: matchRules }],
+      });
+
+      expect(sendResponse).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "query_result",
+          items: [expect.objectContaining({ match_rules: matchRules })],
+        })
+      );
+    });
+
+    it("get_fields fails closed when current site context is missing", () => {
+      const sendResponse = vi.fn();
+      swModule.handleMessage?.(
+        { action: "get_fields", id: "item-1", fields: ["username"] },
+        { tab: { id: 99 } },
+        sendResponse
+      );
+
+      expect(sendResponse).toHaveBeenCalledWith(expect.objectContaining({ action: "error" }));
+      expect(mockChrome.runtime.connectNative).not.toHaveBeenCalled();
+    });
+
+    it("query_result is delivered only through the callback for the originating request", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const sendResponse = vi.fn();
+      mockChrome.tabs.sendMessage = vi.fn();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "example.com", url: "https://example.com/login" },
+        { tab: { id: 1 } },
+        sendResponse
+      );
+      const requestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: requestId,
+        items: [{ id: "one", title: "Example" }],
+      });
+
+      expect(sendResponse).toHaveBeenCalledTimes(1);
+      expect(mockChrome.tabs.sendMessage).not.toHaveBeenCalledWith(
+        1,
+        expect.objectContaining({ action: "query_result" })
+      );
+    });
+
+    it("ignores unknown request_id responses without consuming pending callbacks", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const queryResponse = vi.fn();
+      const fieldsResponse = vi.fn();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "example.com", url: "https://example.com/login" },
+        { tab: { id: 1 } },
+        queryResponse
+      );
+      const queryRequestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleMessage?.(
+        { action: "get_fields", id: "item-1", fields: ["username", "password"] },
+        { tab: { id: 1 } },
+        fieldsResponse
+      );
+      const fieldsRequestId = port.postMessage.mock.calls[1]?.[0].request_id;
+
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: "unknown-query-request",
+        items: [{ id: "wrong", title: "Wrong" }],
+      });
+      swModule.handleNmPortMessage({
+        action: "get_fields_result",
+        request_id: "unknown-fields-request",
+        fields: { username: "wrong" },
+      });
+
+      expect(queryResponse).not.toHaveBeenCalled();
+      expect(fieldsResponse).not.toHaveBeenCalled();
+
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: queryRequestId,
+        items: [{ id: "one", title: "Example" }],
+      });
+      swModule.handleNmPortMessage({
+        action: "get_fields_result",
+        request_id: fieldsRequestId,
+        fields: { username: "alice", password: "secret" },
+      });
+
+      expect(queryResponse).toHaveBeenCalledTimes(1);
+      expect(queryResponse).toHaveBeenCalledWith(
+        expect.objectContaining({ request_id: queryRequestId })
+      );
+      expect(fieldsResponse).toHaveBeenCalledTimes(1);
+      expect(fieldsResponse).toHaveBeenCalledWith(
+        expect.objectContaining({ request_id: fieldsRequestId })
+      );
+    });
+
+    it("routes request-scoped NM errors to the matching pending callback only", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const tab1Response = vi.fn();
+      const tab2Response = vi.fn();
+      mockChrome.tabs.sendMessage = vi.fn();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "example.com", url: "https://example.com/login" },
+        { tab: { id: 1 } },
+        tab1Response
+      );
+      const tab1RequestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 2 } },
+        tab2Response
+      );
+
+      swModule.handleNmPortMessage({
+        action: "error",
+        request_id: tab1RequestId,
+        message: "request failed",
+      });
+
+      expect(tab1Response).toHaveBeenCalledTimes(1);
+      expect(tab1Response).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "error", request_id: tab1RequestId })
+      );
+      expect(tab2Response).not.toHaveBeenCalled();
+      expect(mockChrome.tabs.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("ignores unknown request_id NM errors without consuming or broadcasting", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const sendResponse = vi.fn();
+      mockChrome.tabs.sendMessage = vi.fn();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "example.com", url: "https://example.com/login" },
+        { tab: { id: 1 } },
+        sendResponse
+      );
+      const requestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleNmPortMessage({
+        action: "error",
+        request_id: "unknown-request",
+        message: "wrong request failed",
+      });
+
+      expect(sendResponse).not.toHaveBeenCalled();
+      expect(mockChrome.tabs.sendMessage).not.toHaveBeenCalled();
+
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: requestId,
+        items: [{ id: "one", title: "Example" }],
+      });
+
+      expect(sendResponse).toHaveBeenCalledTimes(1);
+      expect(sendResponse).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "query_result", request_id: requestId })
+      );
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -370,6 +688,7 @@ describe("Slice E: Browser Extension Scaffolding", () => {
             <span id="state-dot" class="dot locked"></span>
             <span id="state-text">Vault bloqueado</span>
           </div>
+          <div id="authorized-indicator">Sitio autorizado</div>
         </header>
         <main id="popup-content">
           <div id="matches-section">
@@ -431,6 +750,27 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       const text = container.textContent || "";
       expect(text).toContain("Sin coincidencias");
     });
+
+    it("popup shows authorized indicator only when matches are authorized", () => {
+      const container = createPopupContainer();
+
+      popupModule.renderState?.(container, {
+        state: "unlocked",
+        hostname: "github.com",
+        authorized: true,
+        matches: [{ id: "1", title: "GitHub" }],
+      });
+
+      expect(container.querySelector("#authorized-indicator").style.display).toBe("inline-flex");
+
+      popupModule.renderState?.(container, {
+        state: "unlocked",
+        hostname: "github.com",
+        authorized: true,
+        matches: [],
+      });
+      expect(container.querySelector("#authorized-indicator").style.display).toBe("none");
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -442,7 +782,8 @@ describe("Slice E: Browser Extension Scaffolding", () => {
 
     beforeEach(async () => {
       vi.resetModules();
-      contentModule = await import("../content/content-script.js");
+      await import("../content/content-script.js");
+      contentModule = globalThis.VaultContentScript;
     });
 
     it("test_content_script_detects_form — finds login form with text+password inputs", () => {
@@ -638,6 +979,13 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       expect(msg.hostname).toBe("github.com");
     });
 
+    it("buildQuery includes the current page URL when provided", () => {
+      const msg = messagesMod.buildQuery("github.com", "https://github.com/login?return=/settings#top");
+      expect(msg.action).toBe("query");
+      expect(msg.hostname).toBe("github.com");
+      expect(msg.url).toBe("https://github.com/login?return=/settings#top");
+    });
+
     it("buildMessage creates correct get_fields message", () => {
       const msg = messagesMod.buildMessage?.("get_fields", {
         id: "abc-123",
@@ -692,7 +1040,8 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
 
     beforeEach(async () => {
       vi.resetModules();
-      fieldMatcher = await import("../content/field-matcher.js");
+      await import("../content/field-matcher.js");
+      fieldMatcher = globalThis.VaultFieldMatcher;
     });
 
     // -----------------------------------------------------------------------
@@ -887,7 +1236,8 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
       }
 
       vi.resetModules();
-      contentModule = await import("../content/content-script.js");
+      await import("../content/content-script.js");
+      contentModule = globalThis.VaultContentScript;
     });
 
     function docFrom(html) {
@@ -1049,6 +1399,52 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
       const passInput = doc.querySelector('input[name="pass"]');
       expect(textInput.value).toBe("user@test.com");
       expect(passInput.value).toBe("p@ss");
+    });
+
+    it("fillCredentials does not fill a generic search box near a password field", () => {
+      const { doc } = docFrom(`
+        <form>
+          <input type="search" name="q">
+          <input type="text" name="search">
+          <input type="password" name="password">
+        </form>
+      `);
+
+      contentModule.fillCredentials(
+        { username: "alice@example.com", password: "secret" },
+        null,
+        doc
+      );
+
+      expect(doc.querySelector('input[name="search"]').value).toBe("");
+      expect(doc.querySelector('input[name="password"]').value).toBe("");
+    });
+
+    it("fillCredentials does not fill unrelated single text fields without a password input", () => {
+      const { doc } = docFrom('<input type="text" name="email">');
+
+      contentModule.fillCredentials(
+        { username: "alice@example.com", password: "secret" },
+        null,
+        doc
+      );
+
+      expect(doc.querySelector('input[name="email"]').value).toBe("");
+    });
+
+    it("showAuthorizedIndicator renders the authorized-site check", () => {
+      const { doc, dom } = docFrom("<main></main>");
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+
+      contentModule.showAuthorizedIndicator();
+
+      expect(doc.querySelector('[data-vault-authorized-indicator="true"]')).not.toBeNull();
+      contentModule.removeAuthorizedIndicator();
+      expect(doc.querySelector('[data-vault-authorized-indicator="true"]')).toBeNull();
+
+      delete globalThis.window;
+      delete globalThis.document;
     });
 
     it("auto-clear does NOT clear DOM input values — only JS variables", () => {
@@ -1228,7 +1624,8 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
       globalThis.document = dom.window.document;
       globalThis.window = dom.window;
 
-      const csModule = await import("../content/content-script.js");
+      await import("../content/content-script.js");
+      const csModule = globalThis.VaultContentScript;
 
       // Show the auth indicator
       csModule.showAuthRequiredIndicator();

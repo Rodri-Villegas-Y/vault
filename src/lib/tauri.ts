@@ -316,6 +316,16 @@ export function authorizeExtensionDomain(hostname: string, credential: string): 
   return invoke<boolean>("authorize_extension_domain", { hostname, credential });
 }
 
+/** `list_authorized_extension_sites()` → hostnames currently authorized for browser autofill. */
+export function listAuthorizedExtensionSites(): Promise<string[]> {
+  return invoke<string[]>("list_authorized_extension_sites");
+}
+
+/** `revoke_extension_site(hostname)` → whether a persisted authorization was removed. */
+export function revokeExtensionSite(hostname: string): Promise<boolean> {
+  return invoke<boolean>("revoke_extension_site", { hostname });
+}
+
 /**
  * Subscribe to `vault://external-auth-request` — the pipe server received
  * a credential request for an unauthorized domain.

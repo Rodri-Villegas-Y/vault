@@ -21,11 +21,15 @@ pub struct NmRequest {
     #[serde(default)]
     pub hostname: Option<String>,
     #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
     pub fields: Option<Vec<String>>,
     #[serde(default)]
     pub pin: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -38,18 +42,26 @@ pub struct NmRequest {
 pub enum NmResponse {
     #[serde(rename = "query_result")]
     QueryResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         items: Vec<LoginSuggestionDto>,
     },
     #[serde(rename = "get_fields_result")]
     GetFieldsResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         fields: std::collections::HashMap<String, String>,
     },
     #[serde(rename = "auth_result")]
     AuthResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         authorized: bool,
     },
     #[serde(rename = "error")]
     Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         message: String,
     },
     #[serde(rename = "pong")]
@@ -68,7 +80,9 @@ pub struct LoginSuggestionDto {
 ///
 /// Returns the deserialized [`NmRequest`] or an error.
 /// Returns `None` on EOF (reader exhausted).
-pub fn read_message<R: std::io::Read>(reader: &mut R) -> Result<Option<NmRequest>, super::error::NmError> {
+pub fn read_message<R: std::io::Read>(
+    reader: &mut R,
+) -> Result<Option<NmRequest>, super::error::NmError> {
     use super::error::NmError;
 
     // Read 4-byte LE length prefix
@@ -105,7 +119,10 @@ pub fn read_message<R: std::io::Read>(reader: &mut R) -> Result<Option<NmRequest
 }
 
 /// Write a 4-byte LE length-prefixed JSON message to a writer.
-pub fn write_message<W: std::io::Write>(writer: &mut W, response: &NmResponse) -> Result<(), super::error::NmError> {
+pub fn write_message<W: std::io::Write>(
+    writer: &mut W,
+    response: &NmResponse,
+) -> Result<(), super::error::NmError> {
     let json = serde_json::to_vec(response)?;
     let len = json.len() as u32;
 
@@ -132,7 +149,9 @@ mod tests {
         data.extend_from_slice(json);
 
         let mut cursor = Cursor::new(data);
-        let request = read_message(&mut cursor).unwrap().expect("expected a message");
+        let request = read_message(&mut cursor)
+            .unwrap()
+            .expect("expected a message");
 
         assert_eq!(request.action, "ping");
         assert!(request.hostname.is_none());
@@ -148,7 +167,9 @@ mod tests {
         data.extend_from_slice(json);
 
         let mut cursor = Cursor::new(data);
-        let request = read_message(&mut cursor).unwrap().expect("expected a message");
+        let request = read_message(&mut cursor)
+            .unwrap()
+            .expect("expected a message");
 
         assert_eq!(request.action, "query");
         assert_eq!(request.hostname.as_deref(), Some("github.com"));
@@ -162,10 +183,17 @@ mod tests {
         write_message(&mut buf, &response).unwrap();
 
         // Read back the length prefix
-        assert!(buf.len() >= 4, "must have at least 4 bytes for length prefix");
+        assert!(
+            buf.len() >= 4,
+            "must have at least 4 bytes for length prefix"
+        );
         let (len_bytes, json_bytes) = buf.split_at(4);
         let length = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-        assert_eq!(length, json_bytes.len(), "length prefix must match JSON size");
+        assert_eq!(
+            length,
+            json_bytes.len(),
+            "length prefix must match JSON size"
+        );
 
         // Verify JSON content
         let parsed: serde_json::Value = serde_json::from_slice(json_bytes).unwrap();
@@ -219,7 +247,9 @@ mod tests {
         data.extend_from_slice(json);
 
         let mut cursor = Cursor::new(data);
-        let request = read_message(&mut cursor).unwrap().expect("expected a message");
+        let request = read_message(&mut cursor)
+            .unwrap()
+            .expect("expected a message");
         assert_eq!(request.action, "bad_action");
     }
 
@@ -259,6 +289,7 @@ mod tests {
     fn test_write_and_read_roundtrip() {
         // Write a response, then read it back
         let response = NmResponse::QueryResult {
+            request_id: None,
             items: vec![LoginSuggestionDto {
                 id: "abc".into(),
                 title: "Test".into(),

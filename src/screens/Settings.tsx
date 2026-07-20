@@ -4,10 +4,12 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { NeonButton } from "../components/NeonButton";
 import {
   clearNoteShortcut,
+  listAuthorizedExtensionSites,
   listBackups,
   listItems,
   listNoteShortcuts,
   registerExtensionBrowser,
+  revokeExtensionSite,
   setNoteShortcut,
   setSessionConfig,
   switchToBackup,
@@ -50,6 +52,21 @@ export function Settings() {
   const [extensionRegistering, setExtensionRegistering] = useState(false);
   const [extensionRegisterOk, setExtensionRegisterOk] = useState(false);
   const [extensionRegisterError, setExtensionRegisterError] = useState<string | null>(null);
+  const [authorizedSites, setAuthorizedSites] = useState<string[]>([]);
+  const [authorizedSitesLoading, setAuthorizedSitesLoading] = useState(true);
+  const [revokeSiteError, setRevokeSiteError] = useState<string | null>(null);
+
+  async function refreshAuthorizedSites() {
+    setAuthorizedSitesLoading(true);
+    setRevokeSiteError(null);
+    try {
+      setAuthorizedSites(await listAuthorizedExtensionSites());
+    } catch (e) {
+      setRevokeSiteError(String(e instanceof Error ? e.message : e));
+    } finally {
+      setAuthorizedSitesLoading(false);
+    }
+  }
 
   async function handleRegisterExtension() {
     const normalizedExtensionId = extensionId.trim().toLowerCase();
@@ -78,6 +95,16 @@ export function Settings() {
       );
     } finally {
       setExtensionRegistering(false);
+    }
+  }
+
+  async function handleRevokeSite(hostname: string) {
+    setRevokeSiteError(null);
+    try {
+      await revokeExtensionSite(hostname);
+      await refreshAuthorizedSites();
+    } catch (e) {
+      setRevokeSiteError(String(e instanceof Error ? e.message : e));
     }
   }
 
@@ -174,6 +201,10 @@ export function Settings() {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthorizedSites();
   }, []);
 
   useEffect(() => {
@@ -471,6 +502,40 @@ export function Settings() {
                 {strings.settings.registerError}: {extensionRegisterError}
               </p>
             )}
+            <div className="flex flex-col gap-2 border-t border-cyber-neon/10 pt-3">
+              <h3 className="text-xs uppercase tracking-widest text-cyber-neon/70">
+                {strings.settings.authorizedSitesTitle}
+              </h3>
+              <p className="text-xs text-cyber-neon/50">
+                {strings.settings.authorizedSitesHint}
+              </p>
+              {authorizedSitesLoading ? (
+                <p className="text-sm text-cyber-neon/60">{strings.app.loading}</p>
+              ) : authorizedSites.length === 0 ? (
+                <p className="text-sm text-cyber-neon/60">
+                  {strings.settings.noAuthorizedSites}
+                </p>
+              ) : (
+                <ul className="flex flex-col gap-2">
+                  {authorizedSites.map((site) => (
+                    <li
+                      key={site}
+                      className="flex flex-col gap-2 border border-cyber-neon/20 bg-cyber-bg/40 p-3 md:flex-row md:items-center md:justify-between"
+                    >
+                      <span className="text-sm text-cyber-neon/90">{site}</span>
+                      <NeonButton variant="ghost" onClick={() => void handleRevokeSite(site)}>
+                        {strings.settings.revokeAuthorizedSite}
+                      </NeonButton>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {revokeSiteError && (
+                <p role="alert" className="text-glow-magenta text-sm">
+                  {strings.settings.revokeAuthorizedSiteError}: {revokeSiteError}
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-col gap-4 border border-cyber-neon/20 bg-cyber-panel/60 p-4">

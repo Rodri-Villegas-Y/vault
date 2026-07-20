@@ -223,6 +223,12 @@ export const strings = {
     registerSuccess: "Extensión registrada correctamente.",
     registerError: "No se pudo registrar la extensión.",
     registerLoading: "Registrando…",
+    authorizedSitesTitle: "Sitios autorizados",
+    authorizedSitesHint:
+      "Estos sitios pueden solicitar credenciales desde la extensión hasta que los revoques.",
+    noAuthorizedSites: "No hay sitios autorizados.",
+    revokeAuthorizedSite: "Revocar sitio",
+    revokeAuthorizedSiteError: "No se pudo revocar el sitio",
   },
 
   idle: {

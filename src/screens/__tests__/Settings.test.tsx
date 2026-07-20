@@ -6,6 +6,7 @@ vi.mock("../../lib/tauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/tauri")>();
   return {
     listBackups: vi.fn(),
+    listAuthorizedExtensionSites: vi.fn(),
     listItems: vi.fn(),
     listNoteShortcuts: vi.fn(),
     switchToBackup: vi.fn(),
@@ -15,6 +16,7 @@ vi.mock("../../lib/tauri", async (importOriginal) => {
     setQuickPin: vi.fn(),
     clearQuickPin: vi.fn(),
     registerExtensionBrowser: vi.fn(),
+    revokeExtensionSite: vi.fn(),
     parseRateLimitDelay: actual!.parseRateLimitDelay,
   };
 });
@@ -33,9 +35,11 @@ import {
   clearNoteShortcut,
   clearQuickPin,
   listBackups,
+  listAuthorizedExtensionSites,
   listItems,
   listNoteShortcuts,
   registerExtensionBrowser,
+  revokeExtensionSite,
   setNoteShortcut,
   setQuickPin,
   setSessionConfig,
@@ -63,6 +67,7 @@ describe("Settings screen", () => {
     resetSessionStore();
     vi.mocked(listItems).mockResolvedValue([]);
     vi.mocked(listNoteShortcuts).mockResolvedValue([]);
+    vi.mocked(listAuthorizedExtensionSites).mockResolvedValue([]);
   });
 
   it("lists backups and offers a switch button", async () => {
@@ -498,6 +503,25 @@ describe("Settings screen", () => {
 
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent(/No se pudo registrar/),
+    );
+  });
+
+  it("lists authorized extension sites and revokes one", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(listAuthorizedExtensionSites)
+      .mockResolvedValueOnce(["github.com"])
+      .mockResolvedValueOnce([]);
+    vi.mocked(revokeExtensionSite).mockResolvedValue(true);
+
+    render(<Settings />);
+
+    expect(await screen.findByText("github.com")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Revocar sitio/i }));
+
+    await waitFor(() => expect(revokeExtensionSite).toHaveBeenCalledWith("github.com"));
+    await waitFor(() =>
+      expect(screen.getByText("No hay sitios autorizados.")).toBeInTheDocument(),
     );
   });
 });

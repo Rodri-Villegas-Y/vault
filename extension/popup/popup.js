@@ -25,6 +25,7 @@ export function renderState(container, state) {
   if (!container) return;
 
   const isLocked = state.state === "locked";
+  const isAuthorized = !isLocked && state.authorized === true && (state.matches || []).length > 0;
 
   // Domain display
   const domainLabel = container.querySelector("#domain-label");
@@ -40,6 +41,11 @@ export function renderState(container, state) {
   }
   if (stateText) {
     stateText.textContent = isLocked ? "Bloqueado" : "Desbloqueado";
+  }
+
+  const authorizedIndicator = container.querySelector("#authorized-indicator");
+  if (authorizedIndicator) {
+    authorizedIndicator.style.display = isAuthorized ? "inline-flex" : "none";
   }
 
   // Locked message visibility
@@ -88,20 +94,31 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
   document.addEventListener("DOMContentLoaded", () => {
     const container = document.getElementById("popup-root");
 
-    // Query the background SW for current state
-    chrome.runtime.sendMessage({ action: "get_state" }, (response) => {
-      if (chrome.runtime.lastError) {
-        console.error("[Vault Popup] Failed to query state:", chrome.runtime.lastError.message);
-        // Show locked state on error
-        renderState(container, { state: "locked" });
-        return;
-      }
+    const requestState = (tabId) => chrome.runtime.sendMessage(
+      { action: "get_state", ...(tabId !== undefined ? { tabId } : {}) },
+      (response) => {
+        if (chrome.runtime.lastError) {
+          console.error("[Vault Popup] Failed to query state:", chrome.runtime.lastError.message);
+          // Show locked state on error
+          renderState(container, { state: "locked" });
+          return;
+        }
 
-      if (response) {
-        renderState(container, response);
-      } else {
-        renderState(container, { state: "locked" });
+        if (response) {
+          renderState(container, response);
+        } else {
+          renderState(container, { state: "locked" });
+        }
       }
-    });
+    );
+
+    // Query the background SW for the active tab's scoped state.
+    if (chrome.tabs?.query) {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        requestState(tabs?.[0]?.id);
+      });
+    } else {
+      requestState();
+    }
   });
 }

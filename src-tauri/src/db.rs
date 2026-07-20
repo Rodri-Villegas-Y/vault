@@ -29,9 +29,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hmac::{Hmac, Mac};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
 use crate::crypto;
 
@@ -61,6 +63,8 @@ pub const DEFAULT_IDLE_LOCK_ENABLED: bool = true;
 /// moving a username ciphertext into the password slot) — the AEAD tag would
 /// fail to verify under the wrong AAD.
 const FIELD_AAD_PREFIX: &[u8] = b"vault::field::";
+const EXT_AUTH_AAD: &[u8] = b"vault::extension_authorized_site::v1";
+const EXT_AUTH_KEY_CONTEXT: &[u8] = b"vault::extension_authorized_site_key::v1";
 
 // vault_meta keys
 const META_DB_ID: &str = "db_id";
@@ -211,6 +215,11 @@ CREATE TABLE IF NOT EXISTS note_shortcuts (\
   item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,\
   hotkey TEXT NOT NULL UNIQUE\
 );\
+CREATE TABLE IF NOT EXISTS extension_authorized_sites (\
+  site_key TEXT PRIMARY KEY,\
+  ciphertext BLOB NOT NULL,\
+  created_at INTEGER NOT NULL\
+);\
 ";
 
 /// Open the vault DB at `path`, enable foreign keys, create tables if missing,
@@ -236,8 +245,42 @@ fn init_connection(conn: &Connection) -> Result<(), DbError> {
     // item is deleted.
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.execute_batch(SCHEMA_SQL)?;
+    ensure_extension_authorized_sites_schema(conn)?;
     ensure_favorite_column(conn)?;
     ensure_fmt_version(conn)?;
+    Ok(())
+}
+
+/// Idempotent migration for the extension authorization cache table.
+///
+/// A previous implementation created `extension_authorized_sites` with
+/// `(id, hostname_ciphertext, authorized_at)`. Those rows cannot be read by the
+/// current HMAC-keyed/AAD-bound format, so only this extension cache table is
+/// dropped and recreated when its shape is incompatible. Core vault tables are
+/// never touched by this migration.
+fn ensure_extension_authorized_sites_schema(conn: &Connection) -> Result<(), DbError> {
+    let columns: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT name FROM pragma_table_info('extension_authorized_sites')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let has_expected_schema = columns.iter().any(|c| c == "site_key")
+        && columns.iter().any(|c| c == "ciphertext")
+        && columns.iter().any(|c| c == "created_at");
+
+    if !has_expected_schema {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS extension_authorized_sites;
+             CREATE TABLE extension_authorized_sites (
+               site_key TEXT PRIMARY KEY,
+               ciphertext BLOB NOT NULL,
+               created_at INTEGER NOT NULL
+             );",
+        )?;
+    }
+
     Ok(())
 }
 
@@ -1209,20 +1252,180 @@ pub struct LoginSuggestion {
     pub match_rules: Option<String>,
 }
 
-/// Extract the hostname from a URL string.
-///
-/// Strips protocol (`https://`, `http://`), path, query, and port.
-/// For Phase 1, this is a simple string-slicing implementation.
-pub fn extract_hostname(url: &str) -> &str {
-    let s = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    s.split('/')
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalizedLoginUrl {
+    pub host: String,
+    pub path: String,
+}
+
+/// Normalize a page/login URL into lowercase host + normalized path. Query
+/// strings and fragments are ignored. A root or host-only saved URL is treated
+/// as intentionally host-wide; non-root saved paths match only the same path or
+/// safe descendant paths with a segment boundary.
+pub fn normalize_login_url(input: &str) -> Option<NormalizedLoginUrl> {
+    let mut s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("http://") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("https://") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("//") {
+        s = rest;
+    }
+
+    let without_fragment = s.split('#').next().unwrap_or(s);
+    let without_query = without_fragment
+        .split('?')
         .next()
-        .unwrap_or(s)
+        .unwrap_or(without_fragment);
+    let (host_port, raw_path) = match without_query.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (without_query, "/".to_string()),
+    };
+    let host = host_port
         .split(':')
         .next()
-        .unwrap_or(s)
+        .unwrap_or(host_port)
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let path = normalize_path(&raw_path);
+    Some(NormalizedLoginUrl { host, path })
+}
+
+pub fn extract_hostname(url: &str) -> String {
+    normalize_login_url(url).map(|u| u.host).unwrap_or_default()
+}
+
+fn normalize_path(path: &str) -> String {
+    let mut path = if path.is_empty() { "/" } else { path };
+    if !path.starts_with('/') {
+        path = "/";
+    }
+    let mut out = path.to_string();
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+pub fn login_url_matches(saved_url: &str, current_url: &str) -> bool {
+    let Some(saved) = normalize_login_url(saved_url) else {
+        return false;
+    };
+    let Some(current) = normalize_login_url(current_url) else {
+        return false;
+    };
+    saved.host == current.host && path_matches(&saved.path, &current.path)
+}
+
+fn path_matches(saved_path: &str, current_path: &str) -> bool {
+    if saved_path == "/" {
+        return true;
+    }
+    if saved_path == current_path {
+        return true;
+    }
+    current_path
+        .strip_prefix(saved_path)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn extension_site_key(dek: &[u8], hostname: &str) -> Result<String, DbError> {
+    let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut mac = Hmac::<Sha256>::new_from_slice(dek).map_err(|_| {
+        DbError::Crypto(crate::crypto::CryptoError::InvalidKeyLen {
+            expected: crate::crypto::DEK_LEN,
+            got: dek.len(),
+        })
+    })?;
+    mac.update(EXT_AUTH_KEY_CONTEXT);
+    mac.update(host.as_bytes());
+    let bytes = mac.finalize().into_bytes();
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn persist_extension_authorization(
+    conn: &Connection,
+    dek: &[u8],
+    hostname: &str,
+) -> Result<(), DbError> {
+    let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let site_key = extension_site_key(dek, &host)?;
+    let ciphertext = crypto::seal(dek, host.as_bytes(), EXT_AUTH_AAD)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    conn.execute(
+        "INSERT INTO extension_authorized_sites (site_key, ciphertext, created_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(site_key) DO UPDATE SET ciphertext = excluded.ciphertext",
+        params![site_key, ciphertext, now],
+    )?;
+    Ok(())
+}
+
+pub fn hydrate_extension_authorizations(
+    conn: &Connection,
+    dek: &[u8],
+) -> Result<Vec<String>, DbError> {
+    let mut stmt = conn.prepare("SELECT ciphertext FROM extension_authorized_sites")?;
+    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut hosts = Vec::new();
+    for row in rows {
+        let ciphertext = row?;
+        let plaintext = crypto::open(dek, &ciphertext, EXT_AUTH_AAD)?;
+        if let Ok(host) = String::from_utf8(plaintext) {
+            let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !host.is_empty() {
+                hosts.push(host);
+            }
+        }
+    }
+    Ok(hosts)
+}
+
+pub fn revoke_extension_authorization(
+    conn: &Connection,
+    dek: &[u8],
+    hostname: &str,
+) -> Result<bool, DbError> {
+    let site_key = extension_site_key(dek, hostname)?;
+    Ok(conn.execute(
+        "DELETE FROM extension_authorized_sites WHERE site_key = ?1",
+        params![site_key],
+    )? > 0)
+}
+
+pub fn login_item_matches_url(
+    conn: &Connection,
+    dek: &[u8],
+    item_id: &str,
+    current_url: &str,
+) -> Result<bool, DbError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM items WHERE id = ?1 AND category = ?2",
+            params![item_id, CATEGORY_LOGIN],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(DbError::ItemNotFound {
+            id: item_id.to_string(),
+        });
+    }
+
+    let Some(saved_url) = decrypt_field(conn, dek, item_id, "url")? else {
+        return Ok(false);
+    };
+    Ok(login_url_matches(&saved_url, current_url))
 }
 
 /// Decrypt one named field from an item, returning `None` if the field row
@@ -1260,6 +1463,17 @@ pub fn search_by_hostname(
     dek: &[u8],
     hostname: &str,
 ) -> Result<Vec<LoginSuggestion>, DbError> {
+    // Legacy extension queries can still send only a hostname. Normalization
+    // treats that as a root URL, so it only matches saved host-wide/root URLs;
+    // non-root saved paths still require the full current URL path.
+    search_by_url(conn, dek, hostname)
+}
+
+pub fn search_by_url(
+    conn: &Connection,
+    dek: &[u8],
+    current_url: &str,
+) -> Result<Vec<LoginSuggestion>, DbError> {
     let items = list_items(conn, dek, CATEGORY_LOGIN)?;
     let mut results = Vec::new();
     for item in items {
@@ -1267,7 +1481,7 @@ pub fn search_by_hostname(
             Some(u) => u,
             None => continue,
         };
-        if extract_hostname(&url) == hostname {
+        if login_url_matches(&url, current_url) {
             let match_rules = decrypt_field(conn, dek, &item.id, "match_rules")?;
             results.push(LoginSuggestion {
                 id: item.id,
@@ -1392,6 +1606,112 @@ mod tests {
             )
             .unwrap();
         assert_eq!(table_count, 4, "all four tables must exist");
+    }
+
+    #[test]
+    fn open_existing_db_without_extension_authorized_sites_creates_empty_auth_table() {
+        let dir = TestDir::new();
+        let path = dir.path().join("legacy.vault");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+                 CREATE TABLE items (
+                   id TEXT PRIMARY KEY,
+                   category TEXT NOT NULL,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL,
+                   icon_key TEXT,
+                   favorite INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE item_fields (
+                   item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                   name TEXT NOT NULL,
+                   ciphertext BLOB NOT NULL,
+                   field_order INTEGER NOT NULL,
+                   PRIMARY KEY (item_id, name)
+                 );
+                 CREATE TABLE note_shortcuts (
+                   item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+                   hotkey TEXT NOT NULL UNIQUE
+                 );",
+            )
+            .unwrap();
+            write_vault_meta(&conn, &sample_meta("legacy-db")).unwrap();
+        }
+
+        let conn = open(&path).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM extension_authorized_sites",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn open_existing_db_with_legacy_extension_authorized_sites_recreates_empty_auth_table() {
+        let dir = TestDir::new();
+        let path = dir.path().join("legacy-extension-auth.vault");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+                 CREATE TABLE items (
+                   id TEXT PRIMARY KEY,
+                   category TEXT NOT NULL,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL,
+                   icon_key TEXT,
+                   favorite INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE item_fields (
+                   item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                   name TEXT NOT NULL,
+                   ciphertext BLOB NOT NULL,
+                   field_order INTEGER NOT NULL,
+                   PRIMARY KEY (item_id, name)
+                 );
+                 CREATE TABLE note_shortcuts (
+                   item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+                   hotkey TEXT NOT NULL UNIQUE
+                 );
+                 CREATE TABLE extension_authorized_sites (
+                   id TEXT PRIMARY KEY,
+                   hostname_ciphertext BLOB NOT NULL,
+                   authorized_at INTEGER NOT NULL
+                 );
+                 INSERT INTO extension_authorized_sites (id, hostname_ciphertext, authorized_at)
+                 VALUES ('legacy-row', x'010203', 1700000000);",
+            )
+            .unwrap();
+            write_vault_meta(&conn, &sample_meta("legacy-extension-auth-db")).unwrap();
+        }
+
+        let conn = open(&path).unwrap();
+        let columns: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_info('extension_authorized_sites')")
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(columns, vec!["site_key", "ciphertext", "created_at"]);
+
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM extension_authorized_sites",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "legacy unreadable auth rows must be discarded");
     }
 
     #[test]
@@ -2503,11 +2823,19 @@ mod tests {
         .unwrap();
 
         let results = search_by_hostname(&conn, &dek, "github.com").unwrap();
-        assert_eq!(results.len(), 2, "both items match hostname");
+        assert_eq!(results.len(), 1, "host-wide/root item matches any path");
+
+        let login_results =
+            search_by_url(&conn, &dek, "https://github.com/login?next=/settings").unwrap();
+        assert_eq!(
+            login_results.len(),
+            2,
+            "root and exact saved path both match login URL"
+        );
     }
 
     #[test]
-    fn test_search_by_hostname_ignores_port_and_path() {
+    fn test_search_by_url_matches_exact_path_and_ignores_query_hash() {
         let conn = open_in_memory().unwrap();
         let dek = test_dek();
         let id = create_item(
@@ -2523,9 +2851,134 @@ mod tests {
         )
         .unwrap();
 
-        let results = search_by_hostname(&conn, &dek, "localhost").unwrap();
-        assert_eq!(results.len(), 1, "hostname match must ignore port/path");
+        let results = search_by_url(&conn, &dek, "http://localhost/admin?x=1#top").unwrap();
+        assert_eq!(results.len(), 1, "matching path must ignore query/hash");
         assert_eq!(results[0].id, id);
+    }
+
+    #[test]
+    fn test_search_by_url_matches_hoteltec_descendant_paths_and_trailing_slash() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let match_rules_json = r#"{"username":{"selectors":[{"kind":"id","value":"txtUsuario"}]},"password":{"selectors":[{"kind":"id","value":"txtPassword"}]}}"#;
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "HOTELTEC SGM".to_string()),
+                (
+                    "url".to_string(),
+                    "https://www.hoteltech.cl/apps/sgm/manager/".to_string(),
+                ),
+                ("match_rules".to_string(), match_rules_json.to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let exact =
+            search_by_url(&conn, &dek, "https://www.hoteltech.cl/apps/sgm/manager").unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].id, id);
+
+        let descendant = search_by_url(
+            &conn,
+            &dek,
+            "https://www.hoteltech.cl/apps/sgm/manager/login?redirect=1#form",
+        )
+        .unwrap();
+        assert_eq!(descendant.len(), 1);
+        assert_eq!(descendant[0].match_rules.as_deref(), Some(match_rules_json));
+
+        let sibling =
+            search_by_url(&conn, &dek, "https://www.hoteltech.cl/apps/sgm/manage").unwrap();
+        assert!(
+            sibling.is_empty(),
+            "path prefix must require a segment boundary"
+        );
+    }
+
+    #[test]
+    fn test_search_by_url_matches_microsoft_authorize_with_dynamic_query() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Microsoft".to_string()),
+                (
+                    "url".to_string(),
+                    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".to_string(),
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_url(
+            &conn,
+            &dek,
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20profile&state=long-dynamic-value",
+        )
+        .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, id);
+    }
+
+    #[test]
+    fn test_search_by_url_does_not_match_unrelated_path() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Admin".to_string()),
+                ("url".to_string(), "https://example.com/admin".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_url(&conn, &dek, "https://example.com/login").unwrap();
+        assert!(
+            results.is_empty(),
+            "specific saved path must not match another path"
+        );
+    }
+
+    #[test]
+    fn test_extension_authorization_encrypts_hydrates_and_revokes() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+
+        persist_extension_authorization(&conn, &dek, "GitHub.com").unwrap();
+
+        let ciphertext: Vec<u8> = conn
+            .query_row(
+                "SELECT ciphertext FROM extension_authorized_sites LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !ciphertext
+                .windows(b"github.com".len())
+                .any(|w| w == b"github.com"),
+            "authorized hostname must not be stored as plaintext"
+        );
+
+        let hosts = hydrate_extension_authorizations(&conn, &dek).unwrap();
+        assert_eq!(hosts, vec!["github.com".to_string()]);
+
+        assert!(revoke_extension_authorization(&conn, &dek, "github.com").unwrap());
+        assert!(hydrate_extension_authorizations(&conn, &dek)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2605,6 +3058,28 @@ mod tests {
         assert_eq!(fields.get("username").map(|s| s.as_str()), Some("alice"));
         assert_eq!(fields.get("password").map(|s| s.as_str()), Some("s3cret!"));
         assert_eq!(fields.len(), 2);
+    }
+
+    #[test]
+    fn test_login_item_matches_url_ignores_query_hash_and_rejects_wrong_path() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Test".to_string()),
+                ("url".to_string(), "https://test.com/login".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            login_item_matches_url(&conn, &dek, &id, "https://test.com/login?next=1#top").unwrap()
+        );
+        assert!(!login_item_matches_url(&conn, &dek, &id, "https://test.com/admin").unwrap());
     }
 
     #[test]

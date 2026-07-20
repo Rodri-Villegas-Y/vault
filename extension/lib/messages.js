@@ -16,6 +16,8 @@ export const ACTION_GET_FIELDS = "get_fields";
 export const ACTION_AUTHORIZE = "authorize";
 export const ACTION_PING = "ping";
 export const ACTION_GET_STATE = "get_state";
+export const ACTION_LIST_AUTHORIZED_SITES = "list_authorized_sites";
+export const ACTION_REVOKE_AUTHORIZED_SITE = "revoke_authorized_site";
 
 // ---------------------------------------------------------------------------
 // Known actions (for validation)
@@ -27,6 +29,8 @@ const KNOWN_ACTIONS = new Set([
   ACTION_AUTHORIZE,
   ACTION_PING,
   ACTION_GET_STATE,
+  ACTION_LIST_AUTHORIZED_SITES,
+  ACTION_REVOKE_AUTHORIZED_SITE,
 ]);
 
 // ---------------------------------------------------------------------------
@@ -57,13 +61,17 @@ export function validateMessage(msg) {
 }
 
 /**
- * Build a query message for searching logins by hostname.
+ * Build a query message for searching logins by current page URL.
  *
  * @param {string} hostname - The hostname to search.
  * @returns {object}
  */
-export function buildQuery(hostname) {
-  return buildMessage(ACTION_QUERY, { hostname });
+export function buildQuery(hostname, url = null, requestId = null) {
+  return buildMessage(ACTION_QUERY, {
+    hostname,
+    ...(url ? { url } : {}),
+    ...(requestId ? { request_id: requestId } : {}),
+  });
 }
 
 /**
@@ -73,8 +81,14 @@ export function buildQuery(hostname) {
  * @param {string[]} fields - The field names to decrypt.
  * @returns {object}
  */
-export function buildGetFields(id, fields) {
-  return buildMessage(ACTION_GET_FIELDS, { id, fields });
+export function buildGetFields(id, fields, requestId = null, url = null, hostname = null) {
+  return buildMessage(ACTION_GET_FIELDS, {
+    id,
+    fields,
+    ...(url ? { url } : {}),
+    ...(hostname ? { hostname } : {}),
+    ...(requestId ? { request_id: requestId } : {}),
+  });
 }
 
 /**

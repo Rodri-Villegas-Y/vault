@@ -83,7 +83,9 @@ where
 
 fn default_token_path() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata).join("com.vault.app").join("nm_token.bin");
+        return PathBuf::from(appdata)
+            .join("com.vault.app")
+            .join("nm_token.bin");
     }
 
     PathBuf::from("nm_token.bin")
@@ -106,18 +108,25 @@ fn request_to_bridge(req: &protocol::NmRequest) -> Result<BridgeRequest, NmError
                 .hostname
                 .clone()
                 .ok_or_else(|| NmError::MissingField("hostname".into()))?;
-            Ok(BridgeRequest::Query { hostname })
+            Ok(BridgeRequest::Query {
+                hostname: req.url.clone().unwrap_or(hostname),
+            })
         }
         "get_fields" => {
             let item_id = req
                 .id
                 .clone()
                 .ok_or_else(|| NmError::MissingField("id".into()))?;
-            let fields = req
-                .fields
+            let fields = req.fields.clone().unwrap_or_default();
+            let current_url = req
+                .url
                 .clone()
-                .unwrap_or_default();
-            Ok(BridgeRequest::GetFields { item_id, fields })
+                .ok_or_else(|| NmError::MissingField("url".into()))?;
+            Ok(BridgeRequest::GetFields {
+                item_id,
+                fields,
+                current_url,
+            })
         }
         "authorize" => {
             let hostname = req
@@ -136,9 +145,10 @@ fn request_to_bridge(req: &protocol::NmRequest) -> Result<BridgeRequest, NmError
 }
 
 /// Convert a [`BridgeResponse`] to an [`NmResponse`] for stdout.
-fn bridge_to_nm_response(response: BridgeResponse) -> NmResponse {
+fn bridge_to_nm_response(response: BridgeResponse, request_id: Option<String>) -> NmResponse {
     match response {
         BridgeResponse::QueryResult { items } => NmResponse::QueryResult {
+            request_id,
             items: items
                 .into_iter()
                 .map(|item| protocol::LoginSuggestionDto {
@@ -148,9 +158,17 @@ fn bridge_to_nm_response(response: BridgeResponse) -> NmResponse {
                 })
                 .collect(),
         },
-        BridgeResponse::FieldValues { fields } => NmResponse::GetFieldsResult { fields },
-        BridgeResponse::AuthResult { authorized } => NmResponse::AuthResult { authorized },
-        BridgeResponse::Error { message } => NmResponse::Error { message },
+        BridgeResponse::FieldValues { fields } => {
+            NmResponse::GetFieldsResult { request_id, fields }
+        }
+        BridgeResponse::AuthResult { authorized } => NmResponse::AuthResult {
+            request_id,
+            authorized,
+        },
+        BridgeResponse::Error { message } => NmResponse::Error {
+            request_id,
+            message,
+        },
         BridgeResponse::Pong => NmResponse::Pong,
     }
 }
@@ -222,6 +240,7 @@ fn run() -> Result<(), NmError> {
                 let error_msg = e.to_string();
                 eprintln!("[vault-nm-host] error: {error_msg}");
                 let response = NmResponse::Error {
+                    request_id: request.request_id.clone(),
                     message: error_msg,
                 };
                 write_message(&mut stdout_writer, &response)?;
@@ -236,6 +255,7 @@ fn run() -> Result<(), NmError> {
                 let error_msg = e.to_string();
                 eprintln!("[vault-nm-host] pipe error: {error_msg}");
                 let response = NmResponse::Error {
+                    request_id: request.request_id.clone(),
                     message: "Pipe connection lost — vault may be locked".to_string(),
                 };
                 write_message(&mut stdout_writer, &response)?;
@@ -245,7 +265,7 @@ fn run() -> Result<(), NmError> {
         };
 
         // Convert to NM response and write to stdout
-        let nm_response = bridge_to_nm_response(bridge_resp);
+        let nm_response = bridge_to_nm_response(bridge_resp, request.request_id.clone());
         write_message(&mut stdout_writer, &nm_response)?;
     }
 }
@@ -274,7 +294,7 @@ mod tests {
 
         let config = parse_cli_args_from(["exe".to_string()]);
         assert_eq!(config.pipe_name, DEFAULT_PIPE_NAME);
-        assert!(config.token_path.as_os_str().is_empty());
+        assert_eq!(config.token_path, default_token_path());
         assert!(!config.verbose);
     }
 
@@ -301,9 +321,11 @@ mod tests {
         let req = protocol::NmRequest {
             action: "query".into(),
             hostname: Some("github.com".into()),
+            url: None,
             id: None,
             fields: None,
             pin: None,
+            request_id: None,
         };
         let bridge = request_to_bridge(&req).unwrap();
         match bridge {
@@ -313,21 +335,109 @@ mod tests {
     }
 
     #[test]
+    fn test_request_to_bridge_query_prefers_current_url() {
+        let req = protocol::NmRequest {
+            action: "query".into(),
+            hostname: Some("github.com".into()),
+            url: Some("https://github.com/login?next=/settings".into()),
+            id: None,
+            fields: None,
+            pin: None,
+            request_id: None,
+        };
+        let bridge = request_to_bridge(&req).unwrap();
+        match bridge {
+            BridgeRequest::Query { hostname } => {
+                assert_eq!(hostname, "https://github.com/login?next=/settings")
+            }
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_request_to_bridge_query_preserves_full_hoteltech_url() {
+        let req = protocol::NmRequest {
+            action: "query".into(),
+            hostname: Some("www.hoteltech.cl".into()),
+            url: Some("https://www.hoteltech.cl/apps/sgm/manager/".into()),
+            id: None,
+            fields: None,
+            pin: None,
+            request_id: Some("req-hoteltech".into()),
+        };
+
+        let bridge = request_to_bridge(&req).unwrap();
+        match bridge {
+            BridgeRequest::Query { hostname } => {
+                assert_eq!(hostname, "https://www.hoteltech.cl/apps/sgm/manager/")
+            }
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_request_to_bridge_query_preserves_full_microsoft_oauth_url() {
+        let oauth_url = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fwww.hoteltech.cl%2Fapps%2Fsgm%2Fmanager%2F";
+        let req = protocol::NmRequest {
+            action: "query".into(),
+            hostname: Some("login.microsoftonline.com".into()),
+            url: Some(oauth_url.into()),
+            id: None,
+            fields: None,
+            pin: None,
+            request_id: Some("req-ms".into()),
+        };
+
+        let bridge = request_to_bridge(&req).unwrap();
+        match bridge {
+            BridgeRequest::Query { hostname } => assert_eq!(hostname, oauth_url),
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_request_to_bridge_get_fields() {
         let req = protocol::NmRequest {
             action: "get_fields".into(),
             hostname: None,
+            url: Some("https://github.com/login".into()),
             id: Some("abc-123".into()),
             fields: Some(vec!["username".into(), "password".into()]),
             pin: None,
+            request_id: None,
         };
         let bridge = request_to_bridge(&req).unwrap();
         match bridge {
-            BridgeRequest::GetFields { item_id, fields } => {
+            BridgeRequest::GetFields {
+                item_id,
+                fields,
+                current_url,
+            } => {
                 assert_eq!(item_id, "abc-123");
                 assert_eq!(fields, vec!["username", "password"]);
+                assert_eq!(current_url, "https://github.com/login");
             }
             other => panic!("expected GetFields, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_request_to_bridge_get_fields_requires_url_context() {
+        let req = protocol::NmRequest {
+            action: "get_fields".into(),
+            hostname: Some("github.com".into()),
+            url: None,
+            id: Some("abc-123".into()),
+            fields: Some(vec!["username".into()]),
+            pin: None,
+            request_id: None,
+        };
+
+        let result = request_to_bridge(&req);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            NmError::MissingField(field) => assert_eq!(field, "url"),
+            other => panic!("expected MissingField(url), got {other:?}"),
         }
     }
 
@@ -336,9 +446,11 @@ mod tests {
         let req = protocol::NmRequest {
             action: "authorize".into(),
             hostname: Some("github.com".into()),
+            url: None,
             id: None,
             fields: None,
             pin: Some("123456".into()),
+            request_id: None,
         };
         let bridge = request_to_bridge(&req).unwrap();
         match bridge {
@@ -355,9 +467,11 @@ mod tests {
         let req = protocol::NmRequest {
             action: "ping".into(),
             hostname: None,
+            url: None,
             id: None,
             fields: None,
             pin: None,
+            request_id: None,
         };
         let bridge = request_to_bridge(&req).unwrap();
         match bridge {
@@ -371,9 +485,11 @@ mod tests {
         let req = protocol::NmRequest {
             action: "bad_action".into(),
             hostname: None,
+            url: None,
             id: None,
             fields: None,
             pin: None,
+            request_id: None,
         };
         let result = request_to_bridge(&req);
         assert!(result.is_err());
@@ -388,9 +504,11 @@ mod tests {
         let req = protocol::NmRequest {
             action: "query".into(),
             hostname: None,
+            url: None,
             id: None,
             fields: None,
             pin: None,
+            request_id: None,
         };
         let result = request_to_bridge(&req);
         assert!(result.is_err());
@@ -409,9 +527,10 @@ mod tests {
                 match_rules: None,
             }],
         };
-        let nm = bridge_to_nm_response(bridge);
+        let nm = bridge_to_nm_response(bridge, Some("req-1".into()));
         match nm {
-            NmResponse::QueryResult { items } => {
+            NmResponse::QueryResult { request_id, items } => {
+                assert_eq!(request_id.as_deref(), Some("req-1"));
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].id, "abc");
                 assert_eq!(items[0].title, "Test");
@@ -423,7 +542,7 @@ mod tests {
     #[test]
     fn test_bridge_to_nm_response_pong() {
         let bridge = BridgeResponse::Pong;
-        let nm = bridge_to_nm_response(bridge);
+        let nm = bridge_to_nm_response(bridge, None);
         match nm {
             NmResponse::Pong => {} // expected
             other => panic!("expected Pong, got {other:?}"),
@@ -435,9 +554,15 @@ mod tests {
         let bridge = BridgeResponse::Error {
             message: "test error".into(),
         };
-        let nm = bridge_to_nm_response(bridge);
+        let nm = bridge_to_nm_response(bridge, Some("req-err".into()));
         match nm {
-            NmResponse::Error { message } => assert_eq!(message, "test error"),
+            NmResponse::Error {
+                request_id,
+                message,
+            } => {
+                assert_eq!(request_id.as_deref(), Some("req-err"));
+                assert_eq!(message, "test error");
+            }
             other => panic!("expected Error, got {other:?}"),
         }
     }

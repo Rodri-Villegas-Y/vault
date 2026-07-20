@@ -78,9 +78,38 @@ se divide en dos partes:
 
 ### Instalación rápida en desarrollo
 
-**Paso 1**: instala Vault con el `.msi` o ejecuta la app en modo desarrollo.
+**Paso 1**: compila el host nativo que usa la extensión.
 
-**Paso 2**: carga la extensión descomprimida.
+En desarrollo, Chrome ejecuta el binario registrado en el manifiesto de Native
+Messaging. Si cambia el protocolo extensión ↔ host nativo ↔ Vault, hay que
+recompilar `vault-nm-host.exe`; si no, la extensión puede estar actualizada pero
+el host seguir enviando mensajes viejos.
+
+```powershell
+cargo build --manifest-path src-tauri/Cargo.toml -p vault-nm-host
+```
+
+Si Windows no permite sobrescribir el `.exe`, probablemente el host está
+corriendo. Ciérralo y recompila:
+
+```powershell
+Stop-Process -Name vault-nm-host -Force
+cargo build --manifest-path src-tauri/Cargo.toml -p vault-nm-host
+```
+
+Para verificarlo:
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml -p vault-nm-host
+```
+
+**Paso 2**: instala Vault con el `.msi` o ejecuta la app en modo desarrollo.
+
+```powershell
+npm run tauri dev
+```
+
+**Paso 3**: carga la extensión descomprimida.
 
 ```text
 chrome://extensions
@@ -89,16 +118,40 @@ chrome://extensions
 - Activa **Modo desarrollador**.
 - Pulsa **Cargar descomprimida**.
 - Selecciona `C:\projectjs\vault\extension`.
+- Después de recompilar o modificar la extensión, pulsa **Recargar** en la tarjeta
+  de la extensión.
 
-**Paso 3**: registra el host nativo.
+**Paso 4**: registra el host nativo.
 
 Desde la raíz del repo:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "C:\projectjs\vault\src-tauri\target\release\vault-nm-host.exe"
+powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "C:\projectjs\vault\src-tauri\target\debug\vault-nm-host.exe"
 ```
 
-**Paso 4**: abre Vault y desbloquéalo.
+Para confirmar qué binario está usando Chrome, revisa el manifiesto:
+
+```text
+C:\Users\Rodrigo\AppData\Roaming\com.vault.app\com.vault.app.json
+```
+
+El campo `path` debe apuntar al `vault-nm-host.exe` que acabas de compilar.
+
+**Paso 5**: abre Vault y desbloquéalo.
+
+### Build de release
+
+Para generar instaladores:
+
+```powershell
+npm run tauri build
+```
+
+Cuando pruebes una instalación de release, registra el host nativo de release:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "C:\projectjs\vault\src-tauri\target\release\vault-nm-host.exe"
+```
 
 ### Fallback desde Settings
 

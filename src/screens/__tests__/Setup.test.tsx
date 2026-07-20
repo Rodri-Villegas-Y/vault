@@ -131,6 +131,6 @@ describe("Setup screen", () => {
     });
     // Verify setupVault received exactly one argument (no quickPin)
     expect(vi.mocked(setupVault).mock.calls[0][0]).toBe("super-valid-pw-12");
-    expect(vi.mocked(setupVault).mock.calls[0][1]).toBeUndefined();
+    expect(vi.mocked(setupVault).mock.calls[0]).toHaveLength(1);
   });
 });

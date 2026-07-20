@@ -92,7 +92,9 @@ mod tests {
     fn test_error_exit_codes() {
         // Protocol errors → exit code 1
         assert_eq!(
-            exit_code(&NmError::JsonParse(serde_json::from_str::<()>("").unwrap_err())),
+            exit_code(&NmError::JsonParse(
+                serde_json::from_str::<()>("").unwrap_err()
+            )),
             1
         );
         assert_eq!(exit_code(&NmError::UnknownAction("bad".into())), 1);
@@ -100,10 +102,7 @@ mod tests {
         assert_eq!(exit_code(&NmError::OversizedMessage(2_000_000)), 1);
 
         // Pipe errors → exit code 2
-        assert_eq!(
-            exit_code(&NmError::PipeDisconnected("broken".into())),
-            2
-        );
+        assert_eq!(exit_code(&NmError::PipeDisconnected("broken".into())), 2);
         assert_eq!(exit_code(&NmError::HandshakeRejected), 2);
     }
 
