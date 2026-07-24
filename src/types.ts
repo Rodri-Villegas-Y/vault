@@ -119,7 +119,13 @@ export interface NoteShortcutBinding {
 // ---------------------------------------------------------------------------
 
 /** Valid selector kinds for auto-fill field matching. */
-export type SelectorKind = "name" | "id" | "autocomplete" | "placeholder" | "type";
+export type SelectorKind =
+  | "name"
+  | "id"
+  | "class"
+  | "autocomplete"
+  | "placeholder"
+  | "type";
 
 /** One selector rule: what to match and the value to match against. */
 export interface SelectorRule {

@@ -1017,7 +1017,7 @@ pub fn clear_quick_wrap_inner(
 // ===========================================================================
 
 /// Valid selector kinds for match rules.
-const VALID_SELECTOR_KINDS: &[&str] = &["name", "id", "autocomplete", "placeholder", "type"];
+const VALID_SELECTOR_KINDS: &[&str] = &["name", "id", "class", "autocomplete", "placeholder", "type"];
 
 /// Valid field keys in match rules.
 const VALID_FIELD_KEYS: &[&str] = &["username", "password"];

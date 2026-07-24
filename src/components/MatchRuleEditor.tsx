@@ -13,6 +13,7 @@ type Props = {
 const SELECTOR_KINDS: Array<{ value: SelectorKind; label: string }> = [
   { value: "name", label: "name" },
   { value: "id", label: "id" },
+  { value: "class", label: strings.matchRules.kindClass },
   { value: "autocomplete", label: "autocomplete" },
   { value: "placeholder", label: "placeholder" },
   { value: "type", label: "type" },

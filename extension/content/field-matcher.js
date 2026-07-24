@@ -1,7 +1,7 @@
 /**
  * Selector engine for resolving MatchRules to DOM elements.
  *
- * Handles five selector kinds (name, id, autocomplete, placeholder, type)
+ * Handles six selector kinds (name, id, class, autocomplete, placeholder, type)
  * with priority-order matching, heuristic fallback, and hidden-input
  * skipping. Used by the content script auto-fill executor.
  *
@@ -22,10 +22,11 @@ const TEXT_INPUT_TYPES = new Set(["text", "email", "tel", "url", ""]);
 /**
  * Convert a SelectorRule to a CSS selector string.
  *
- * Escapes values using CSS.escape() to prevent injection. The `placeholder`
- * kind uses a case-insensitive substring match (`*=` with `i` flag).
+ * Escapes values using CSS.escape() to prevent injection. The `class` kind
+ * matches a complete CSS class token. The `placeholder` kind uses a
+ * case-insensitive substring match (`*=` with `i` flag).
  *
- * @param {string} kind  - One of: name, id, autocomplete, placeholder, type.
+ * @param {string} kind  - One of: name, id, class, autocomplete, placeholder, type.
  * @param {string} value - The value to match against.
  * @returns {string|null} A CSS selector string, or null if kind is unknown.
  */
@@ -38,6 +39,8 @@ function selectorToCss(kind, value) {
       return `input[name="${escaped}"],select[name="${escaped}"],textarea[name="${escaped}"]`;
     case "id":
       return `input[id="${escaped}"],select[id="${escaped}"],textarea[id="${escaped}"]`;
+    case "class":
+      return `input.${escaped},select.${escaped},textarea.${escaped}`;
     case "autocomplete":
       return `input[autocomplete="${escaped}"]`;
     case "placeholder":

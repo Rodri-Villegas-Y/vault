@@ -254,6 +254,7 @@ export const strings = {
     cancelAdd: "Cancelar",
     kindName: "name (nombre del input)",
     kindId: "id",
+    kindClass: "class (clase CSS)",
     kindAutocomplete: "autocomplete",
     kindPlaceholder: "placeholder (contiene)",
     kindType: "type",

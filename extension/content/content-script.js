@@ -38,6 +38,14 @@ function extractHostname(location) {
   return location?.hostname || "";
 }
 
+function safeCurrentUrlForLog(location) {
+  try {
+    return `${location.origin}${location.pathname || "/"}`;
+  } catch (_error) {
+    return location?.pathname || "/";
+  }
+}
+
 globalThis.VaultContentScript = {
   extractHostname,
   findPasswordInputs,
@@ -353,7 +361,22 @@ function fillInputValue(input, value) {
  */
 function fillCredentials(fields, matchRulesJson, doc) {
   const loginForms = detectLoginForms(doc);
-  if (loginForms.length === 0) return;
+  const diagnostic = {
+    formCount: loginForms.length,
+    usernameProvided: fields?.username !== undefined,
+    passwordProvided: fields?.password !== undefined,
+    frameUrl: safeCurrentUrlForLog(doc?.location ?? globalThis.window?.location),
+  };
+
+  if (loginForms.length === 0) {
+    console.warn("[Vault CS] Autofill not applied: no detectable login form", diagnostic);
+    return {
+      attempted: false,
+      verified: false,
+      reason: "no_login_form",
+      ...diagnostic,
+    };
+  }
 
   // Parse match rules (may be a JSON string or already an object)
   let matchRules = null;
@@ -385,10 +408,6 @@ function fillCredentials(fields, matchRulesJson, doc) {
     usernameInput = loginForms[0].textInput;
   }
 
-  if (usernameInput && usernameValue !== undefined) {
-    fillInputValue(usernameInput, usernameValue);
-  }
-
   // --- Password ---
   let passwordInput = null;
   if (matchRules?.password?.selectors?.length) {
@@ -401,12 +420,56 @@ function fillCredentials(fields, matchRulesJson, doc) {
     passwordInput = loginForms[0].passwordInput;
   }
 
+  const elementInfo = (element) => element ? {
+    tag: element.tagName,
+    type: element.type || "",
+    id: element.id || "",
+    name: element.getAttribute("name") || "",
+    autocomplete: element.getAttribute("autocomplete") || "",
+    visible: !isHidden(element),
+  } : null;
+
+  console.debug("[Vault CS] Autofill targets selected", {
+    ...diagnostic,
+    username: elementInfo(usernameInput),
+    password: elementInfo(passwordInput),
+    matchRules: {
+      usernameSelectors: matchRules?.username?.selectors?.length || 0,
+      passwordSelectors: matchRules?.password?.selectors?.length || 0,
+    },
+  });
+
+  if (usernameInput && usernameValue !== undefined) {
+    fillInputValue(usernameInput, usernameValue);
+  }
+
   if (passwordInput && passwordValue !== undefined) {
     fillInputValue(passwordInput, passwordValue);
   }
 
+  const verified =
+    (!usernameValue || usernameInput?.value === usernameValue) &&
+    (!passwordValue || passwordInput?.value === passwordValue);
+  const result = {
+    attempted: Boolean(usernameInput || passwordInput),
+    verified,
+    reason: verified ? "values_present_after_fill" : "value_missing_after_fill",
+    ...diagnostic,
+    usernameFound: Boolean(usernameInput),
+    passwordFound: Boolean(passwordInput),
+    usernameValuePresent: usernameInput?.value === usernameValue,
+    passwordValuePresent: passwordInput?.value === passwordValue,
+  };
+
+  if (verified) {
+    console.info("[Vault CS] Autofill verified in DOM", result);
+  } else {
+    console.warn("[Vault CS] Autofill attempted but DOM verification failed", result);
+  }
+
   // Store and start auto-clear timer
   storeFilledCredentials(usernameValue, passwordValue);
+  return result;
 }
 
 /**
@@ -597,6 +660,8 @@ function _selectorToCss(kind, value) {
       return `input[name="${escaped}"],select[name="${escaped}"],textarea[name="${escaped}"]`;
     case "id":
       return `input[id="${escaped}"],select[id="${escaped}"],textarea[id="${escaped}"]`;
+    case "class":
+      return `input.${escaped},select.${escaped},textarea.${escaped}`;
     case "autocomplete":
       return `input[autocomplete="${escaped}"]`;
     case "placeholder":
@@ -811,14 +876,15 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           if (chrome.runtime.lastError) return;
 
           if (fieldsResponse?.action === "get_fields_result" && fieldsResponse.fields) {
-            fillCredentials(
+            const fillResult = fillCredentials(
               fieldsResponse.fields,
               item.match_rules,
               document
             );
-            console.log(
-              "[Vault CS] Auto-filled credentials for",
-              item.title || item.id
+            console.info(
+              "[Vault CS] Autofill result for",
+              item.title || item.id,
+              fillResult
             );
           }
         }
@@ -836,14 +902,6 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         hostname: window.location.hostname,
         items,
       });
-    }
-  }
-
-  function safeCurrentUrlForLog(location) {
-    try {
-      return `${location.origin}${location.pathname || "/"}`;
-    } catch (_error) {
-      return location?.pathname || "/";
     }
   }
 

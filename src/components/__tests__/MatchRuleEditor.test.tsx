@@ -133,6 +133,29 @@ describe("MatchRuleEditor", () => {
     });
   });
 
+  it("adds a class selector to the username field", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<MatchRuleEditor matchRules={null} onChange={onChange} />);
+
+    await user.click(screen.getByText("Reglas de autocompletado"));
+    await user.click(screen.getAllByText("Agregar selector")[0]);
+
+    const kindSelect = screen.getByLabelText("Tipo");
+    expect(
+      within(kindSelect).getByRole("option", { name: "class (clase CSS)" }),
+    ).toBeInTheDocument();
+    await user.selectOptions(kindSelect, "class");
+    await user.type(screen.getByLabelText("Valor"), "nc_username_required");
+    await user.click(screen.getByRole("button", { name: "Agregar" }));
+
+    const lastCall = onChange.mock.calls[onChange.mock.calls.length - 1][0];
+    expect(JSON.parse(lastCall).username.selectors).toContainEqual({
+      kind: "class",
+      value: "nc_username_required",
+    });
+  });
+
   it("removes a selector", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();

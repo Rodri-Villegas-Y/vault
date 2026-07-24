@@ -1070,6 +1070,31 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
       expect(el.getAttribute("id")).toBe("login_field");
     });
 
+    it("test_field_matcher_class_selector — exact CSS class token matches", () => {
+      const doc = docFrom(`
+        <form>
+          <input class="nc_username_required_extra" data-target="decoy" type="text">
+          <input class="nc_username nc_username_required" data-target="username" type="text">
+        </form>
+      `);
+      const selectors = [{ kind: "class", value: "nc_username_required" }];
+
+      const el = fieldMatcher.findElement(selectors, doc);
+      expect(el).not.toBeNull();
+      expect(el.getAttribute("data-target")).toBe("username");
+    });
+
+    it("test_field_matcher_class_selector — CSS special characters are escaped", () => {
+      const doc = docFrom(
+        '<form><input class="field:username" data-target="username" type="text"></form>'
+      );
+      const selectors = [{ kind: "class", value: "field:username" }];
+
+      const el = fieldMatcher.findElement(selectors, doc);
+      expect(el).not.toBeNull();
+      expect(el.getAttribute("data-target")).toBe("username");
+    });
+
     it("test_field_matcher_autocomplete_selector — input[autocomplete] matches selector kind=autocomplete", () => {
       const doc = docFrom(
         '<form><input autocomplete="current-password" type="password"></form>'
@@ -1288,6 +1313,45 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
       const passInput = doc.querySelector('input[name="password"]');
       expect(emailInput.value).toBe("alice@example.com");
       expect(passInput.value).toBe("s3cret");
+    });
+
+    it("fillCredentials supports prioritized class-token selectors", () => {
+      const { doc } = docFrom(`
+        <form id="navbar-login">
+          <input name="LoginUserName" class="nc_username_required_extra" type="text">
+          <input class="nc_password_required_extra" type="password">
+        </form>
+        <form id="main-login">
+          <input name="LoginUserName" class="nc_username nc_username_required" type="text">
+          <input class="nc_password nc_password_required" type="password">
+        </form>
+      `);
+      const matchRules = JSON.stringify({
+        username: {
+          selectors: [
+            { kind: "class", value: "nc_username_required" },
+            { kind: "name", value: "LoginUserName" },
+          ],
+        },
+        password: {
+          selectors: [{ kind: "class", value: "nc_password_required" }],
+        },
+      });
+
+      contentModule.fillCredentials(
+        { username: "alice@example.com", password: "s3cret" },
+        matchRules,
+        doc
+      );
+
+      expect(doc.querySelector("#main-login input[type='text']").value).toBe(
+        "alice@example.com"
+      );
+      expect(doc.querySelector("#main-login input[type='password']").value).toBe(
+        "s3cret"
+      );
+      expect(doc.querySelector("#navbar-login input[type='text']").value).toBe("");
+      expect(doc.querySelector("#navbar-login input[type='password']").value).toBe("");
     });
 
     it("test_content_script_multi_match_sends_to_popup — 3 matches triggers picker flow", () => {
