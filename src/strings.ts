@@ -132,10 +132,6 @@ export const strings = {
     cancel: "Cancelar",
   },
 
-  notes: {
-    scrollToTop: "Volver arriba",
-  },
-
   copy: {
     copy: "Copiar",
     copied: "Copiado",

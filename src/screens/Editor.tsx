@@ -5,7 +5,6 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
 import { FieldRow } from "../components/FieldRow";
 import { MatchRuleEditor } from "../components/MatchRuleEditor";
-import { ScrollToTopButton } from "../components/ScrollToTopButton";
 import { GeneratorPanel } from "../containers/GeneratorPanel";
 import { IconButton } from "../components/IconButton";
 import { NeonButton } from "../components/NeonButton";
@@ -146,6 +145,8 @@ export function Editor() {
   }, [editingId]);
 
   const existingNote = !isNew && category === "note";
+  const showReadMode = !isNew && readMode;
+  const noteReadMode = showReadMode && category === "note";
 
   useEffect(() => {
     const editingExisting = !isNew && !readMode && category === "note";
@@ -225,17 +226,18 @@ export function Editor() {
   }
 
   const defs = FIELDS[category];
-  const showReadMode = !isNew && readMode;
 
-  // AD-05: note fullscreen layout
-  const panelWidth =
-    category === "note" ? "md:max-w-6xl md:px-8" : "md:max-w-2xl";
+  // AD-05: note fullscreen layout. Note read mode uses tighter padding so the
+  // many small lines of a notes-file don't drown in vertical whitespace; the
+  // edit mode keeps the roomy default because it hosts the form fields.
+  const panelPadding = noteReadMode ? "p-4" : "p-6";
+  const panelWidth = category === "note" ? "md:max-w-6xl md:px-8" : "md:max-w-2xl";
 
   return (
     <main className="scanlines relative flex min-h-screen flex-col bg-cyber-bg px-6 py-8 font-mono">
       <div
         data-testid="editor-panel"
-        className={`panel relative z-10 mx-auto flex w-full max-w-full flex-col gap-5 p-6 ${panelWidth}`}
+        className={`panel relative z-10 mx-auto flex w-full max-w-full flex-col gap-5 ${panelPadding} ${panelWidth}`}
       >
         <h1 className="text-glow-cyan text-2xl font-bold tracking-widest">
           {isNew ? strings.editor.titleNew : showReadMode ? values.title : strings.editor.titleEdit}
@@ -273,8 +275,8 @@ export function Editor() {
         </div>
         )}
 
-        {showReadMode && category === "note" ? (
-          <div className="flex flex-col gap-4">
+        {noteReadMode ? (
+          <div className="flex flex-col gap-2">
             <NoteViewer
               content={values.content ?? ""}
               onCopyLine={(line) => navigator.clipboard.writeText(line)}
@@ -400,9 +402,6 @@ export function Editor() {
           onCancel={() => setConfirmingDelete(false)}
         />
       )}
-
-      {/* AD-08: ScrollToTopButton — note only */}
-      {category === "note" && <ScrollToTopButton />}
     </main>
   );
 }

@@ -486,4 +486,62 @@ describe("Editor screen", () => {
     const deleteBtn = screen.getByText("Eliminar").closest("button");
     expect(deleteBtn!.querySelector("svg")).toBeNull();
   });
+
+  // --- Compact note read mode padding/whitespace ---
+
+  describe("note read mode compact layout", () => {
+    it("applies tight panel padding and wrapper gap for note read mode", async () => {
+      resetStores({ id: "note-1" });
+      vi.mocked(getItem).mockResolvedValue(NOTE_DETAIL);
+      render(<Editor />);
+      await waitFor(() =>
+        expect(screen.getByLabelText("Note read-only view")).toBeInTheDocument(),
+      );
+
+      const panel = screen.getByTestId("editor-panel");
+      expect(panel.className).toContain("p-4");
+      expect(panel.className).not.toContain("p-6");
+
+      // The NoteViewer wrapper has tight gap of 2 (down from the previous 4).
+      const wrapper = screen.getByLabelText("Note read-only view").parentElement;
+      expect(wrapper).not.toBeNull();
+      expect(wrapper!.className).toContain("gap-2");
+    });
+
+    it("does NOT apply tight padding when in EDIT mode for a new note", async () => {
+      resetStores({ category: "note" });
+      render(<Editor />);
+      await waitFor(() =>
+        expect(screen.getByLabelText("Contenido")).toBeInTheDocument(),
+      );
+
+      const panel = screen.getByTestId("editor-panel");
+      expect(panel.className).toContain("p-6");
+      expect(panel.className).not.toContain("p-4");
+    });
+
+    it("does NOT apply tight padding when VIEW mode is a non-note category", async () => {
+      resetStores({ id: "abc" });
+      vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+      render(<Editor />);
+      await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+
+      const panel = screen.getByTestId("editor-panel");
+      expect(panel.className).toContain("p-6");
+      expect(panel.className).not.toContain("p-4");
+    });
+  });
+
+  // --- ScrollToTopButton removal ---
+
+  it("does not render a 'Volver arriba' scroll button in note read mode", async () => {
+    resetStores({ id: "note-1" });
+    vi.mocked(getItem).mockResolvedValue(NOTE_DETAIL);
+    render(<Editor />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("Note read-only view")).toBeInTheDocument(),
+    );
+    expect(screen.queryByLabelText("Volver arriba")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Volver arriba" })).not.toBeInTheDocument();
+  });
 });

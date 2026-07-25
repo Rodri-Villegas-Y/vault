@@ -18,7 +18,7 @@ export function NoteViewer({ content, onCopyLine }: NoteViewerProps) {
   const lines = content.split("\n");
 
   return (
-    <div className="space-y-1 font-mono" aria-label="Note read-only view">
+    <div className="space-y-0 font-mono" aria-label="Note read-only view">
       {lines.map((line, index) => {
         const kind = classifyLine(line);
         const lineNumber = index + 1;
@@ -47,7 +47,11 @@ export function NoteViewer({ content, onCopyLine }: NoteViewerProps) {
 }
 
 function lineClassName(kind: NoteLineKind): string {
-  const base = "flex min-h-7 items-center gap-3 rounded-sm px-2 py-1 text-sm";
+  // Compact layout for the note read mode: rows are slightly shorter than the
+  // default form-field rows so long notes don't waste vertical space. Note
+  // layout keeps flex-1 min-w-0 on the text span and the inline CopyButton
+  // so the inline copy behaviour is preserved.
+  const base = "flex min-h-6 items-center gap-2 rounded-sm px-2 py-0.5 text-sm";
   if (kind === "blank") return `${base} text-cyber-neon/30`;
   if (kind === "comment") return `${base} text-cyber-purple/60`;
   return `${base} text-cyber-neon/90 hover:bg-cyber-panel/60 hover:shadow-[0_0_8px_rgba(0,255,_255,0.15)]`;

@@ -50,4 +50,31 @@ describe("NoteViewer", () => {
     expect(onCopyLine).toHaveBeenCalledWith("SELECT 1 -- trailing", 3);
     expect(within(screen.getByTestId("note-line-3")).queryByRole("button")).not.toBeInTheDocument();
   });
+
+  it("uses compact classes suitable for note read mode (tighter spacing)", () => {
+    render(<NoteViewer content={"npm test"} onCopyLine={vi.fn()} />);
+
+    const root = screen.getByLabelText("Note read-only view");
+    // space-y-0 keeps the lines visually tight to the wrapper gap-2 (vs the
+    // previous space-y-1 / gap-4 combo which was roomy enough to require
+    // scrolling even for short notes).
+    expect(root.className).toContain("space-y-0");
+
+    const line = screen.getByTestId("note-line-0");
+    expect(line.className).toContain("min-h-6");
+    expect(line.className).toContain("gap-2");
+    expect(line.className).toContain("px-2");
+    expect(line.className).toContain("py-0.5");
+    // Negative assertions to lock against accidental re-growth.
+    expect(line.className).not.toContain("min-h-7");
+    expect(line.className).not.toContain("gap-3");
+    expect(line.className).not.toContain("py-1");
+
+    // flex-1 min-w-0 on the text span is preserved so the inline CopyButton
+    // still sits on the right when the line is very long.
+    const text = line.querySelector("span");
+    expect(text).not.toBeNull();
+    expect(text!.className).toContain("flex-1");
+    expect(text!.className).toContain("min-w-0");
+  });
 });
