@@ -205,4 +205,79 @@ describe("List screen", () => {
     useViewStore.setState({ current: "List" });
     expect(useViewStore.getState().viewMode).toBe("grid");
   });
+
+  // --- Tab-switch focus on the search input ---
+
+  it("focuses the search input on the initial mount", async () => {
+    vi.mocked(listItems).mockResolvedValue([]);
+    render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+
+    const search = screen.getByPlaceholderText("Buscar por título…");
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("focuses the search input when the user switches category tabs", async () => {
+    vi.mocked(listItems).mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+
+    // Move focus off the search so the tab switch is the cause of refocus.
+    const search = screen.getByPlaceholderText("Buscar por título…");
+    search.blur();
+
+    // Switch to Card from the default Login.
+    await user.click(screen.getByText("Tarjeta"));
+    expect(document.activeElement).toBe(search);
+
+    // Switch to Note — focus must move again.
+    await user.click(screen.getByText("Nota"));
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("does NOT focus the search input when re-clicking the active tab", async () => {
+    vi.mocked(listItems).mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+
+    // The initial mount focuses the search. Re-clicking the active tab is a
+    // no-op (the category didn't change), so the focus effect must NOT
+    // re-fire. The button itself becomes the active element after the click
+    // — the search input is NOT focused.
+    const search = screen.getByPlaceholderText("Buscar por título…");
+    await user.click(screen.getByText("Login"));
+    expect(document.activeElement).not.toBe(search);
+  });
+
+  it("focuses the search input again when returning from Editor (unmount/remount)", async () => {
+    // The Editor unmounts the List component (App renders <Editor /> when
+    // view === "Editor"), so a return from Editor remounts it and re-fires
+    // the focus effect. This is the "type to filter" continuity path — the
+    // user edits an item, presses Escape, and lands back on List with the
+    // search field ready for input. The test harness doesn't render the
+    // view-switching <App /> router, so we manually unmount and remount
+    // the List to simulate the lifecycle.
+    vi.mocked(listItems).mockResolvedValue([]);
+    const firstRender = render(<List />);
+    await waitFor(() => expect(listItems).toHaveBeenCalled());
+
+    const search = screen.getByPlaceholderText("Buscar por título…");
+    expect(document.activeElement).toBe(search);
+
+    // Simulate navigation to Editor by unmounting the List component.
+    firstRender.unmount();
+    expect(screen.queryByPlaceholderText("Buscar por título…")).not.toBeInTheDocument();
+
+    // Simulate navigation back to List by re-rendering — the focus effect
+    // must fire on this fresh mount.
+    render(<List />);
+    await waitFor(() =>
+      expect(screen.getByPlaceholderText("Buscar por título…")).toBeInTheDocument(),
+    );
+    expect(document.activeElement).toBe(
+      screen.getByPlaceholderText("Buscar por título…"),
+    );
+  });
 });

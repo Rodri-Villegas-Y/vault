@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LayoutGrid, List as ListIcon, Plus } from "lucide-react";
 
 import { IconButton } from "../components/IconButton";
@@ -37,6 +37,19 @@ export function List() {
   const viewMode = useViewStore((s) => s.viewMode);
   const setViewMode = useViewStore((s) => s.setViewMode);
   const [query, setQuery] = useState("");
+  // NeonInput is a forwardRef component (see NeonInput.tsx) so the screen can
+  // focus the search field directly when the user switches category tabs or
+  // returns to List from a deeper screen (Editor/Settings/etc.).
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  // Focus the search input on mount and on every category change. The
+  // List view unmounts when navigating to Editor/Settings, so this effect
+  // also fires on the Editor → List return path, restoring focus to the
+  // search field for "type to filter" continuity. Re-clicking the active
+  // tab does not change `category`, so the effect does not re-fire.
+  useEffect(() => {
+    searchRef.current?.focus();
+  }, [category]);
 
   function handleSelect(item: ItemSummary) {
     navigate("Editor", { id: item.id });
@@ -94,6 +107,7 @@ export function List() {
         </div>
 
         <NeonInput
+          ref={searchRef}
           type="search"
           value={query}
           placeholder={strings.list.searchPlaceholder}

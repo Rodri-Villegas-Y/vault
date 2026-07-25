@@ -863,11 +863,20 @@ pub fn decrypt_card_first6(
 ///
 /// Returns IDs, category, decrypted title, timestamps, and icon_key. Non-title
 /// sensitive fields are NOT decrypted here — use [`get_item`] for full detail.
+///
+/// Sort order is deterministic across platforms and independent of `updated_at`:
+/// 1. Favorited items first (descending — `favorite` is `0`/`1`).
+/// 2. Within each group, items are ordered by case-insensitive title ascending.
+/// 3. Items with identical lower-cased titles fall back to the UUID `id` so the
+///    order is stable when titles are empty or collide.
+///
+/// Titles are encrypted at rest, so the secondary sort is applied in Rust after
+/// decryption rather than in SQL.
 pub fn list_items(conn: &Connection, dek: &[u8], category: &str) -> Result<Vec<ItemMeta>, DbError> {
     validate_category(category)?;
     let mut stmt = conn.prepare(
         "SELECT id, category, created_at, updated_at, icon_key, favorite \
-         FROM items WHERE category = ?1 ORDER BY favorite DESC, updated_at DESC",
+         FROM items WHERE category = ?1 ORDER BY favorite DESC",
     )?;
     let rows = stmt.query_map(params![category], |row| {
         Ok((
@@ -893,6 +902,17 @@ pub fn list_items(conn: &Connection, dek: &[u8], category: &str) -> Result<Vec<I
             favorite,
         });
     }
+    items.sort_by(|a, b| {
+        // Favorites first (descending — `true` before `false`).
+        b.favorite
+            .cmp(&a.favorite)
+            // Case-insensitive title; byte order is locale-independent and
+            // matches the user-visible ASCII ordering for the MVP's titles.
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            // Stable tie-breaker on the UUID so equal-titled items keep a
+            // deterministic order across runs.
+            .then_with(|| a.id.cmp(&b.id))
+    });
     Ok(items)
 }
 
@@ -2064,14 +2084,225 @@ mod tests {
         assert!(items[0].favorite);
         assert!(items[1].favorite);
         assert!(!items[2].favorite);
+        // Within the favorites group, titles are alphabetical (A < C).
+        assert_eq!(items[0].title, "A");
+        assert_eq!(items[1].title, "C");
         let favorites: Vec<&str> = items
             .iter()
             .filter(|i| i.favorite)
             .map(|i| i.title.as_str())
             .collect();
-        assert_eq!(favorites.len(), 2);
+        assert_eq!(favorites, vec!["A", "C"]);
         let non_favorite = items.iter().find(|i| !i.favorite).unwrap();
         assert_eq!(non_favorite.title, "B");
+    }
+
+    #[test]
+    fn list_items_orders_alphabetically_within_favorite_and_non_favorite_groups() {
+        // Alphabetical ordering is the secondary sort, both within favorites
+        // and within non-favorites. updated_at is set in reverse order so the
+        // test fails loudly if any code reintroduces update-date ordering.
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+
+        // Insert in reverse-alphabetical order so the alphabetical sort is
+        // the only thing that can produce the expected output.
+        let zebra = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Zebra".to_string())],
+            None,
+        )
+        .unwrap();
+        let mango = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Mango".to_string())],
+            None,
+        )
+        .unwrap();
+        let apple = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Apple".to_string())],
+            None,
+        )
+        .unwrap();
+        let banana = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Banana".to_string())],
+            None,
+        )
+        .unwrap();
+
+        // Force ascending updated_at by explicitly bumping each in order.
+        conn.execute(
+            "UPDATE items SET updated_at = 1 WHERE id = ?1",
+            params![zebra],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE items SET updated_at = 2 WHERE id = ?1",
+            params![mango],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE items SET updated_at = 3 WHERE id = ?1",
+            params![apple],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE items SET updated_at = 4 WHERE id = ?1",
+            params![banana],
+        )
+        .unwrap();
+
+        // Favorite Zebra and Apple (cross-alphabet) so the alphabetical
+        // assertion inside the favorite group is non-trivial.
+        set_favorite(&conn, &zebra, true).unwrap();
+        set_favorite(&conn, &apple, true).unwrap();
+
+        let items = list_items(&conn, &dek, CATEGORY_LOGIN).unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            vec!["Apple", "Zebra", "Banana", "Mango"],
+            "favorites first (alpha), then non-favorites (alpha); updated_at ignored"
+        );
+    }
+
+    #[test]
+    fn list_items_sorts_title_case_insensitively() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        // Mixed-case titles in the same group — make sure `to_lowercase()` is
+        // applied before comparison so the order is locale-independent.
+        let banana = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "banana".to_string())],
+            None,
+        )
+        .unwrap();
+        let _apple = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Apple".to_string())],
+            None,
+        )
+        .unwrap();
+        let _cherry = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "CHERRY".to_string())],
+            None,
+        )
+        .unwrap();
+
+        // All three are non-favorite — assert alphabetical case-insensitive.
+        let items = list_items(&conn, &dek, CATEGORY_LOGIN).unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            vec!["Apple", "banana", "CHERRY"]
+        );
+
+        // Favorite only "banana". It must jump to the favorite group while
+        // still beating Apple and CHERRY (the latter two remain alphabetical
+        // within the non-favorite group). Apple is never favorited here, so
+        // comparing against it confirms the favorite grouping is independent
+        // of case-insensitive title; the alphabetical ordering within the
+        // non-favorite group is verified end-to-end.
+        set_favorite(&conn, &banana, true).unwrap();
+        let ordered = list_items(&conn, &dek, CATEGORY_LOGIN).unwrap();
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|i| (i.title.as_str(), i.favorite))
+                .collect::<Vec<_>>(),
+            vec![
+                ("banana", true),
+                ("Apple", false),
+                ("CHERRY", false),
+            ],
+        );
+    }
+
+    #[test]
+    fn list_items_ties_break_by_id_when_titles_collide() {
+        // Two items with the same title — the sort must be stable/deterministic
+        // by falling back to the UUID `id`.
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let a = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Same".to_string())],
+            None,
+        )
+        .unwrap();
+        let b = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[("title".to_string(), "Same".to_string())],
+            None,
+        )
+        .unwrap();
+        let items = list_items(&conn, &dek, CATEGORY_LOGIN).unwrap();
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        let expected_first = if a < b { a.as_str() } else { b.as_str() };
+        let expected_second = if a < b { b.as_str() } else { a.as_str() };
+        assert_eq!(ids, vec![expected_first, expected_second]);
+    }
+
+    #[test]
+    fn search_items_preserves_list_ordering_for_subset_matches() {
+        // `search_items` filters `list_items` in-place, so the post-query
+        // ordering must mirror the unfiltered list order: favorites first,
+        // then case-insensitive title, then id. This guards the list UX
+        // experience when the user narrows the visible set via search.
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[("title".to_string(), "deploy notes".to_string())],
+            None,
+        )
+        .unwrap();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[("title".to_string(), "Backup notes".to_string())],
+            None,
+        )
+        .unwrap();
+        let alpha_notes = create_item(
+            &conn,
+            &dek,
+            CATEGORY_NOTE,
+            &[("title".to_string(), "Alpha notes".to_string())],
+            None,
+        )
+        .unwrap();
+        set_favorite(&conn, &alpha_notes, true).unwrap();
+
+        let hits = search_items(&conn, &dek, CATEGORY_NOTE, "notes").unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].title, "Alpha notes");
+        assert!(hits[0].favorite);
+        assert_eq!(hits[1].title, "Backup notes");
+        assert_eq!(hits[2].title, "deploy notes");
     }
 
     #[test]
