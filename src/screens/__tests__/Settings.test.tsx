@@ -11,6 +11,7 @@ vi.mock("../../lib/tauri", async (importOriginal) => {
     listNoteShortcuts: vi.fn(),
     switchToBackup: vi.fn(),
     setSessionConfig: vi.fn(),
+    sessionStatus: vi.fn(),
     clearNoteShortcut: vi.fn(),
     setQuickPin: vi.fn(),
     clearQuickPin: vi.fn(),
@@ -39,6 +40,7 @@ import {
   listNoteShortcuts,
   registerExtensionBrowser,
   revokeExtensionSite,
+  sessionStatus,
   setQuickPin,
   setSessionConfig,
   switchToBackup,
@@ -55,6 +57,7 @@ function resetSessionStore() {
       quickPinConfigured: false,
       loading: false,
       error: null,
+      idleLockUpdating: false,
   });
 }
 
@@ -119,10 +122,14 @@ describe("Settings screen", () => {
     ).toBeInTheDocument();
   });
 
-  it("wires disable-lock toggle to set_session_config", async () => {
+  it("wires disable-lock toggle to set_session_config and clears any stale warning", async () => {
     const user = userEvent.setup();
     vi.mocked(listBackups).mockResolvedValue([]);
     vi.mocked(setSessionConfig).mockResolvedValue(undefined);
+    // A stale warning is sitting in the store when the user toggles off.
+    useSessionStore.setState({
+      idleWarning: { idle_secs: 60, timeout_secs: 300 },
+    });
     render(<Settings />);
 
     const toggle = (await screen.findByLabelText(
@@ -133,8 +140,128 @@ describe("Settings screen", () => {
 
     await user.click(toggle);
 
+    // The toggle is routed through the global session action, which clears
+    // any pending warning immediately and persists via setSessionConfig.
+    expect(useSessionStore.getState().config.idle_lock_enabled).toBe(false);
+    expect(useSessionStore.getState().idleWarning).toBeNull();
     expect(setSessionConfig).toHaveBeenCalledWith({ idleLockEnabled: false });
     expect(toggle.checked).toBe(true);
+  });
+
+  it("rolls back the toggle when persistence fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(setSessionConfig).mockRejectedValueOnce(new Error("ipc down"));
+    vi.mocked(sessionStatus).mockResolvedValueOnce({
+      locked: false,
+      lock_kind: "Unlocked",
+      setup: true,
+      quick_pin_configured: false,
+      timeout_secs: 300,
+      clipboard_clear_secs: 20,
+      idle_lock_enabled: true,
+    });
+    render(<Settings />);
+
+    const toggle = (await screen.findByLabelText(
+      /Deshabilitar bloqueo por inactividad/,
+    )) as HTMLInputElement;
+    await user.click(toggle);
+
+    // The global config was optimistically flipped, then rolled back via
+    // sessionStatus. The checkbox is bound directly to the global store
+    // and re-enabled after the rollback.
+    await waitFor(() =>
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(true),
+    );
+    expect(toggle.checked).toBe(false);
+    expect(toggle.disabled).toBe(false);
+  });
+
+  it("disables the checkbox while the toggle persistence is pending and re-enables after settle", async () => {
+    // Use a deferred promise so the IPC stays in flight while we assert
+    // the checkbox is disabled. The single-flight lock must keep the
+    // checkbox disabled through both persistence and any failure rollback +
+    // status resync.
+    let resolveIpc: (() => void) | undefined;
+    const pending = new Promise<void>((r) => {
+      resolveIpc = r;
+    });
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(setSessionConfig).mockReturnValueOnce(pending);
+
+    const user = userEvent.setup();
+    render(<Settings />);
+
+    const toggle = (await screen.findByLabelText(
+      /Deshabilitar bloqueo por inactividad/,
+    )) as HTMLInputElement;
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.checked).toBe(false);
+
+    await user.click(toggle);
+
+    // While the IPC is pending, the checkbox is disabled and reflects the
+    // optimistic flip.
+    await waitFor(() => expect(toggle.disabled).toBe(true));
+    expect(toggle.checked).toBe(true);
+    expect(useSessionStore.getState().idleLockUpdating).toBe(true);
+
+    // Resolve the IPC and verify the lock is released + the checkbox is
+    // re-enabled.
+    resolveIpc!();
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(useSessionStore.getState().idleLockUpdating).toBe(false);
+    expect(toggle.checked).toBe(true);
+  });
+
+  it("keeps the checkbox disabled through persistence failure + status resync", async () => {
+    // The single-flight lock must remain held through the catch block's
+    // rollback + sessionStatus resync so the user cannot issue a second
+    // toggle that the store would reject.
+    let rejectIpc: ((reason?: unknown) => void) | undefined;
+    const pending = new Promise<void>((_r, reject) => {
+      rejectIpc = reject;
+    });
+    let resolveStatus: ((value: unknown) => void) | undefined;
+    const pendingStatus = new Promise<unknown>((resolve) => {
+      resolveStatus = resolve;
+    });
+    vi.mocked(listBackups).mockResolvedValue([]);
+    vi.mocked(setSessionConfig).mockReturnValueOnce(pending);
+    vi.mocked(sessionStatus).mockReturnValueOnce(pendingStatus as never);
+
+    const user = userEvent.setup();
+    render(<Settings />);
+
+    const toggle = (await screen.findByLabelText(
+      /Deshabilitar bloqueo por inactividad/,
+    )) as HTMLInputElement;
+    await user.click(toggle);
+
+    // While the catch block is awaiting the status resync, the lock is
+    // still held and the checkbox is still disabled.
+    rejectIpc!(new Error("ipc down"));
+    await new Promise<void>((r) => setTimeout(r, 0));
+    expect(toggle.disabled).toBe(true);
+    expect(useSessionStore.getState().idleLockUpdating).toBe(true);
+
+    // Resolve the status resync and verify the lock is released, the
+    // checkbox is re-enabled, and the config is rolled back to the
+    // authoritative state.
+    resolveStatus!({
+      locked: false,
+      lock_kind: "Unlocked",
+      setup: true,
+      quick_pin_configured: false,
+      timeout_secs: 300,
+      clipboard_clear_secs: 20,
+      idle_lock_enabled: true,
+    });
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(useSessionStore.getState().idleLockUpdating).toBe(false);
+    expect(useSessionStore.getState().config.idle_lock_enabled).toBe(true);
+    expect(toggle.checked).toBe(false);
   });
 
   it("renders pinned notes without shortcut edit controls", async () => {

@@ -24,7 +24,7 @@ vi.mock("../../lib/tauri", () => ({
   listBackups: vi.fn(),
 }));
 
-import { clearQuickPin, lockVault, sessionStatus, setQuickPin, setupVault, unlockQuick, unlockVault } from "../../lib/tauri";
+import { clearQuickPin, lockVault, sessionStatus, setQuickPin, setSessionConfig, setupVault, unlockQuick, unlockVault } from "../../lib/tauri";
 import { useSessionStore } from "../session";
 
 function resetStore() {
@@ -35,6 +35,8 @@ function resetStore() {
     quickPinConfigured: false,
     loading: false,
     error: null,
+    idleWarning: null,
+    idleLockUpdating: false,
     shortcutUnlockMode: null,
     pendingShortcutNoteId: null,
   });
@@ -217,6 +219,265 @@ describe("session store", () => {
       useSessionStore.setState({ error: "boom" });
       useSessionStore.getState().clearError();
       expect(useSessionStore.getState().error).toBeNull();
+    });
+  });
+
+  describe("idle warning + idle_lock_enabled", () => {
+    it("setIdleWarning clears an existing warning", () => {
+      useSessionStore.setState({
+        idleWarning: { idle_secs: 60, timeout_secs: 300 },
+      });
+      useSessionStore.getState().setIdleWarning(null);
+      expect(useSessionStore.getState().idleWarning).toBeNull();
+    });
+
+    it("setIdleWarning accepts a payload when idle_lock_enabled is true", () => {
+      useSessionStore.setState({
+        config: {
+          timeout_secs: 300,
+          clipboard_clear_secs: 20,
+          idle_lock_enabled: true,
+        },
+      });
+      useSessionStore.getState().setIdleWarning({
+        idle_secs: 12,
+        timeout_secs: 300,
+      });
+      expect(useSessionStore.getState().idleWarning).toEqual({
+        idle_secs: 12,
+        timeout_secs: 300,
+      });
+    });
+
+    it("setIdleWarning ignores incoming payloads while disabled", () => {
+      // The user has disabled AFK locking — an in-flight `vault://idling`
+      // payload must NOT resurrect the warning banner. The native watcher
+      // also stops emitting, but this is the belt-and-braces store guard.
+      useSessionStore.setState({
+        config: {
+          timeout_secs: 300,
+          clipboard_clear_secs: 20,
+          idle_lock_enabled: false,
+        },
+        idleWarning: null,
+      });
+      useSessionStore.getState().setIdleWarning({
+        idle_secs: 99,
+        timeout_secs: 300,
+      });
+      expect(useSessionStore.getState().idleWarning).toBeNull();
+    });
+
+    it("syncFromStatus clears stale warning when idle_lock_enabled is false", () => {
+      useSessionStore.setState({
+        idleWarning: { idle_secs: 60, timeout_secs: 300 },
+      });
+      useSessionStore.getState().syncFromStatus({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        quick_pin_configured: false,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+        idle_lock_enabled: false,
+      });
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(false);
+      expect(useSessionStore.getState().idleWarning).toBeNull();
+    });
+
+    it("syncFromStatus preserves the warning when idle_lock_enabled is true", () => {
+      // A pre-existing warning is not a "stale" signal — re-syncing with
+      // idle-lock enabled must NOT silently clear it.
+      useSessionStore.setState({
+        idleWarning: { idle_secs: 60, timeout_secs: 300 },
+      });
+      useSessionStore.getState().syncFromStatus({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        quick_pin_configured: false,
+        timeout_secs: 240,
+        clipboard_clear_secs: 20,
+        idle_lock_enabled: true,
+      });
+      expect(useSessionStore.getState().idleWarning).toEqual({
+        idle_secs: 60,
+        timeout_secs: 300,
+      });
+    });
+
+    it("checkStatus with disabled config clears a stale warning", () => {
+      vi.mocked(sessionStatus).mockResolvedValueOnce({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        quick_pin_configured: false,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+        idle_lock_enabled: false,
+      });
+      useSessionStore.setState({
+        idleWarning: { idle_secs: 60, timeout_secs: 300 },
+      });
+      void useSessionStore.getState().checkStatus();
+      return Promise.resolve().then(() => {
+        expect(useSessionStore.getState().config.idle_lock_enabled).toBe(false);
+        expect(useSessionStore.getState().idleWarning).toBeNull();
+      });
+    });
+  });
+
+  describe("setIdleLockEnabled", () => {
+    it("disables immediately, clears any in-flight warning, and persists", async () => {
+      useSessionStore.setState({
+        idleWarning: { idle_secs: 60, timeout_secs: 300 },
+      });
+      vi.mocked(setSessionConfig).mockResolvedValueOnce(undefined);
+
+      const ok = await useSessionStore.getState().setIdleLockEnabled(false);
+      expect(ok).toBe(true);
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(false);
+      expect(useSessionStore.getState().idleWarning).toBeNull();
+      expect(setSessionConfig).toHaveBeenCalledWith({ idleLockEnabled: false });
+    });
+
+    it("re-enables: warning is preserved when setting true", async () => {
+      useSessionStore.setState({
+        config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: false },
+        idleWarning: { idle_secs: 60, timeout_secs: 300 },
+      });
+      vi.mocked(setSessionConfig).mockResolvedValueOnce(undefined);
+
+      const ok = await useSessionStore.getState().setIdleLockEnabled(true);
+      expect(ok).toBe(true);
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(true);
+      // When re-enabling, the existing warning is not silently cleared.
+      expect(useSessionStore.getState().idleWarning).toEqual({
+        idle_secs: 60,
+        timeout_secs: 300,
+      });
+    });
+
+    it("rolls back the local config and re-resolves status if persistence fails", async () => {
+      vi.mocked(setSessionConfig).mockRejectedValueOnce(new Error("ipc down"));
+      vi.mocked(sessionStatus).mockResolvedValueOnce({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        quick_pin_configured: false,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+        idle_lock_enabled: true,
+      });
+      useSessionStore.setState({
+        config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
+        idleWarning: null,
+      });
+
+      const ok = await useSessionStore.getState().setIdleLockEnabled(false);
+      expect(ok).toBe(false);
+      // The local config was optimistically disabled, then rolled back via
+      // sessionStatus returning idle_lock_enabled = true.
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(true);
+      expect(useSessionStore.getState().error).toContain("ipc down");
+      expect(sessionStatus).toHaveBeenCalled();
+      // The single-flight lock is released after the operation settles — the
+      // failure path goes through rollback + status resync + finally.
+      expect(useSessionStore.getState().idleLockUpdating).toBe(false);
+    });
+
+    it("treats a same-value toggle as a no-op (no IPC, no lock)", async () => {
+      // The current config is already idle_lock_enabled = true. Asking for
+      // true again must skip the IPC and the single-flight lock.
+      useSessionStore.setState({
+        config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: true },
+      });
+
+      const ok = await useSessionStore.getState().setIdleLockEnabled(true);
+      expect(ok).toBe(true);
+      expect(setSessionConfig).not.toHaveBeenCalled();
+      expect(useSessionStore.getState().idleLockUpdating).toBe(false);
+    });
+
+    it("single-flight: rejects a second rapid toggle while the first is pending", async () => {
+      // Use a deferred promise so the first IPC keeps the lock held while
+      // the second toggle is attempted.
+      let resolveIpc: (() => void) | undefined;
+      const pending = new Promise<void>((r) => {
+        resolveIpc = r;
+      });
+      vi.mocked(setSessionConfig).mockReturnValueOnce(pending);
+
+      // Kick off the first toggle without awaiting it.
+      const first = useSessionStore.getState().setIdleLockEnabled(false);
+      // The lock is now held for the full round-trip (persistence +
+      // any failure rollback + status resync).
+      expect(useSessionStore.getState().idleLockUpdating).toBe(true);
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(false);
+
+      // A second toggle while the first is in flight must be rejected.
+      // The action returns `false` synchronously without engaging the
+      // IPC and without touching the optimistic state.
+      const second = await useSessionStore
+        .getState()
+        .setIdleLockEnabled(true);
+      expect(second).toBe(false);
+      // Optimistic state MUST NOT have been flipped for the rejected call.
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(false);
+      // The original IPC was the only one dispatched.
+      expect(setSessionConfig).toHaveBeenCalledTimes(1);
+      expect(setSessionConfig).toHaveBeenCalledWith({ idleLockEnabled: false });
+
+      // Resolve the pending IPC and let the first call settle.
+      resolveIpc!();
+      await first;
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(false);
+      expect(useSessionStore.getState().idleLockUpdating).toBe(false);
+    });
+
+    it("single-flight: persists the single-flight lock through failure rollback + status resync", async () => {
+      // Use a deferred promise so we can assert the lock is still held while
+      // the catch block is executing its rollback + sessionStatus resync.
+      let rejectIpc: ((reason?: unknown) => void) | undefined;
+      const pending = new Promise<void>((_r, reject) => {
+        rejectIpc = reject;
+      });
+      vi.mocked(setSessionConfig).mockReturnValueOnce(pending);
+      // Second deferred for the sessionStatus resync path.
+      let resolveStatus: ((value: unknown) => void) | undefined;
+      const pendingStatus = new Promise<unknown>((resolve) => {
+        resolveStatus = resolve;
+      });
+      vi.mocked(sessionStatus).mockReturnValueOnce(
+        pendingStatus as never,
+      );
+
+      const first = useSessionStore.getState().setIdleLockEnabled(false);
+      expect(useSessionStore.getState().idleLockUpdating).toBe(true);
+
+      // Reject the persist call so the catch block fires.
+      rejectIpc!(new Error("ipc down"));
+      // The catch block awaits sessionStatus; the lock must still be held
+      // while that resync is in flight.
+      // Microtask drain so the catch block attaches to the pending status.
+      await new Promise<void>((r) => setTimeout(r, 0));
+      expect(useSessionStore.getState().idleLockUpdating).toBe(true);
+
+      // Now resolve the status resync and let the operation settle.
+      resolveStatus!({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        quick_pin_configured: false,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+        idle_lock_enabled: true,
+      });
+      await first;
+      // The lock is released only after the entire operation settles.
+      expect(useSessionStore.getState().idleLockUpdating).toBe(false);
+      // And the rollback/resync restored the authoritative state.
+      expect(useSessionStore.getState().config.idle_lock_enabled).toBe(true);
     });
   });
 

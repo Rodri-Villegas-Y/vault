@@ -704,6 +704,65 @@ fn set_session_config_validates_ranges() {
     assert!(!meta.idle_lock_enabled);
 }
 
+#[test]
+fn session_status_returns_config_refreshed_from_persisted_metadata() {
+    // Regression for the stale-config bug: session_status_inner must NOT
+    // return a snapshot of `state.config` taken before `load_meta_and_config`
+    // refreshed it from disk. After a successful persistence, the snapshot
+    // must reflect the authoritative persisted values.
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+
+    // Persist a known config.
+    set_session_config_inner(&mut state, Some(120), Some(15), Some(false)).unwrap();
+    assert_eq!(state.config.timeout_sec, 120);
+
+    // Simulate a stale in-memory state that diverges from disk — the
+    // snapshot must re-read and return the persisted values, not these
+    // stale ones.
+    state.config.timeout_sec = 999;
+    state.config.clipboard_clear_sec = 999;
+    state.config.idle_lock_enabled = true;
+
+    let st = session_status_inner(&mut state).unwrap();
+    assert_eq!(st.timeout_secs, 120, "snapshot must use persisted timeout");
+    assert_eq!(st.clipboard_clear_secs, 15, "snapshot must use persisted clipboard");
+    assert!(!st.idle_lock_enabled, "snapshot must use persisted idle_lock_enabled");
+}
+
+#[test]
+fn set_session_config_does_not_apply_in_memory_when_persistence_fails() {
+    // Regression: with the old "mutate then persist" layout, a failed
+    // `db::update_session_config` left `state.config` carrying the
+    // requested-but-unpersisted values. The new "persist first, then
+    // apply" layout rolls back the in-memory update on any error.
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+
+    // Capture the initial in-memory config (the defaults from setup).
+    let prev_timeout = state.config.timeout_sec;
+    let prev_clipboard = state.config.clipboard_clear_sec;
+    let prev_idle = state.config.idle_lock_enabled;
+
+    // Force the persistence to fail: keep the active.db file in place
+    // (so `state.is_setup()` still returns true and the persist branch
+    // is entered) but corrupt its contents so `db::open` rejects the
+    // garbage. Drop the cached connection so the next `open_active_conn`
+    // actually re-opens the file.
+    let active_path = dir.path().join("active.db");
+    std::fs::write(&active_path, b"not a valid sqlite db").unwrap();
+    state.conn = None;
+
+    // The new values must NOT be applied because the persistence failed.
+    let err =
+        set_session_config_inner(&mut state, Some(120), Some(15), Some(false)).unwrap_err();
+    assert_eq!(state.config.timeout_sec, prev_timeout);
+    assert_eq!(state.config.clipboard_clear_sec, prev_clipboard);
+    assert_eq!(state.config.idle_lock_enabled, prev_idle);
+}
+
 // ---------------------------------------------------------------------------
 // Portability commands (Unit 4 — export/import/switch/list_backups)
 // ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ import type { BackupInfo, ItemSummary } from "../types";
 export function Settings() {
   const navigate = useViewStore((s) => s.navigate);
   const config = useSessionStore((s) => s.config);
+  const idleLockUpdating = useSessionStore((s) => s.idleLockUpdating);
   const quickPinConfigured = useSessionStore((s) => s.quickPinConfigured);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
   const [backupsLoading, setBackupsLoading] = useState(true);
@@ -166,19 +167,19 @@ export function Settings() {
     }
   }
 
-  // Local mirrors of persisted session config so the controls feel instant.
+  // Local mirrors of the slider values so the controls feel instant. The
+  // idle-lock toggle is bound directly to the global store config (the
+  // store action updates it optimistically and reverts on persistence
+  // failure) and the checkbox is disabled while the toggle round-trip is
+  // in flight — see `idleLockUpdating` on the session store.
   const [timeoutSecs, setTimeoutSecs] = useState(config.timeout_secs);
   const [clipboardClearSecs, setClipboardClearSecs] = useState(
     config.clipboard_clear_secs,
-  );
-  const [idleLockEnabled, setIdleLockEnabled] = useState(
-    config.idle_lock_enabled,
   );
 
   useEffect(() => {
     setTimeoutSecs(config.timeout_secs);
     setClipboardClearSecs(config.clipboard_clear_secs);
-    setIdleLockEnabled(config.idle_lock_enabled);
   }, [config]);
 
   useEffect(() => {
@@ -250,8 +251,12 @@ export function Settings() {
   }
 
   function updateIdleLockEnabled(next: boolean) {
-    setIdleLockEnabled(next);
-    void setSessionConfig({ idleLockEnabled: next });
+    // Route through the global session action. The store is the single
+    // source of truth: it applies the optimistic update, persists via
+    // setSessionConfig, and on failure rolls back + re-resolves the
+    // authoritative sessionStatus. The action is single-flight — a second
+    // rapid toggle is rejected while one is pending.
+    void useSessionStore.getState().setIdleLockEnabled(next);
   }
 
   async function removeShortcut(note: ItemSummary) {
@@ -324,7 +329,8 @@ export function Settings() {
             <label className="flex cursor-pointer items-center gap-3 text-xs uppercase tracking-widest text-cyber-neon/70">
               <input
                 type="checkbox"
-                checked={!idleLockEnabled}
+                checked={!config.idle_lock_enabled}
+                disabled={idleLockUpdating}
                 onChange={(e) => updateIdleLockEnabled(!e.target.checked)}
                 className="accent-cyber-neon"
               />

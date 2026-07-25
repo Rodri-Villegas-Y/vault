@@ -49,6 +49,7 @@ function App() {
   const clearShortcutRoute = useSessionStore((s) => s.clearShortcutRoute);
   const setIdleWarning = useSessionStore((s) => s.setIdleWarning);
   const idleWarning = useSessionStore((s) => s.idleWarning);
+  const idleLockEnabled = useSessionStore((s) => s.config.idle_lock_enabled);
   const view = useViewStore((s) => s.current);
   const navigate = useViewStore((s) => s.navigate);
   const forceLock = useViewStore((s) => s.forceLock);
@@ -68,13 +69,21 @@ function App() {
   }, [checkStatus]);
 
   // Lock event listener — manual or idle-timeout lock from the backend.
+  // Order matters: `markLocked()` runs synchronously so phase flips to
+  // "locked", lockKind falls back to FullyLocked, and any in-flight idle
+  // warning clears immediately. Only then do we clear the shortcut route
+  // and force the Lock view. The trailing `checkStatus()` is the
+  // authoritative refinement that distinguishes `IdleLocked` (PIN-eligible)
+  // from `FullyLocked` (master-password required) — that round-trip is
+  // async and intentionally last so the gate closes synchronously.
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     onVaultLocked(() => {
-      void checkStatus();
+      markLocked();
       clearShortcutRoute();
       forceLock();
+      void checkStatus();
     })
       .then((fn) => {
         if (cancelled) fn();
@@ -87,7 +96,7 @@ function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, [markLocked, clearShortcutRoute, forceLock]);
+  }, [checkStatus, markLocked, clearShortcutRoute, forceLock]);
 
   // Startup shortcut diagnostics — check if registered hotkeys are alive.
   useEffect(() => {
@@ -245,7 +254,7 @@ function App() {
   return (
     <>
       <List />
-      {idleWarning && (
+      {idleWarning && idleLockEnabled && (
         <div className="fixed bottom-0 left-0 right-0 z-50 border-t border-cyber-magenta/40 bg-cyber-bg/90 px-6 py-2 text-center font-mono text-xs uppercase tracking-widest text-cyber-magenta">
           {strings.idle.warning}
         </div>

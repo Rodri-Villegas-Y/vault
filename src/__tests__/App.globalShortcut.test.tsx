@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import type { GlobalShortcutPayload, SessionStatus } from "../types";
+import type { GlobalShortcutPayload, IdlingPayload, SessionStatus } from "../types";
 
 const mocks = vi.hoisted(() => ({
   globalShortcutHandler: null as ((payload: GlobalShortcutPayload) => void) | null,
+  idlingHandler: null as ((payload: IdlingPayload) => void) | null,
+  lockedHandler: null as (() => void) | null,
   authorizeExtensionDomain: vi.fn(),
   focusMainWindow: vi.fn(),
   sessionStatus: vi.fn<() => Promise<SessionStatus>>(),
@@ -31,8 +33,14 @@ vi.mock("../lib/tauri", () => ({
   switchToBackup: vi.fn(),
   listBackups: vi.fn().mockResolvedValue([]),
   focusMainWindow: mocks.focusMainWindow,
-  onVaultLocked: vi.fn().mockResolvedValue(vi.fn()),
-  onVaultIdling: vi.fn().mockResolvedValue(vi.fn()),
+  onVaultLocked: vi.fn((cb: () => void) => {
+    mocks.lockedHandler = cb;
+    return Promise.resolve(vi.fn());
+  }),
+  onVaultIdling: vi.fn((cb: (payload: IdlingPayload) => void) => {
+    mocks.idlingHandler = cb;
+    return Promise.resolve(vi.fn());
+  }),
   onVaultClipboardCleared: vi.fn().mockResolvedValue(vi.fn()),
   onVaultGlobalShortcut: vi.fn((cb: (payload: GlobalShortcutPayload) => void) => {
     mocks.globalShortcutHandler = cb;
@@ -64,6 +72,7 @@ vi.mock("../lib/tauri", () => ({
 }));
 
 import App from "../App";
+import { strings } from "../strings";
 import { useSessionStore } from "../store/session";
 import { useViewStore } from "../store/view";
 
@@ -90,6 +99,7 @@ describe("App global shortcut handoff", () => {
       loading: false,
       error: null,
       idleWarning: null,
+      idleLockUpdating: false,
       shortcutUnlockMode: null,
       pendingShortcutNoteId: null,
       authRequest: null,
@@ -206,6 +216,258 @@ describe("App global shortcut handoff", () => {
 
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent(/1\.5 s/);
+    });
+  });
+
+  // --- AFK-disabled warning guard ---
+
+  describe("AFK-disabled warning guard", () => {
+    const WARNING = "Inactividad detectada, se bloqueará pronto";
+
+    beforeEach(() => {
+      mocks.idlingHandler = null;
+    });
+
+    it("does NOT render the warning banner when idle_lock_enabled is false even if a stale warning is in state", async () => {
+      // The user disabled AFK locking, but a stale idleWarning from a
+      // previous tick is still in the store. App must hide the banner
+      // because the global config is the authoritative gate.
+      mocks.sessionStatus.mockResolvedValueOnce({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        quick_pin_configured: false,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+        idle_lock_enabled: false,
+      });
+      useSessionStore.setState({
+        phase: "unlocked",
+        lockKind: "Unlocked",
+        quickPinConfigured: false,
+        config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: false },
+        idleWarning: { idle_secs: 60, timeout_secs: 300 },
+      });
+
+      render(<App />);
+
+      expect(await screen.findByText(strings.app.title)).toBeInTheDocument();
+      expect(screen.queryByText(WARNING)).not.toBeInTheDocument();
+    });
+
+    it("does NOT render the warning banner when an in-flight idling event arrives while disabled", async () => {
+      // The native watcher is supposed to stop emitting once disabled, but
+      // a payload that was already in transit can still arrive. The store
+      // rejects the payload while disabled, and the UI never shows it.
+      mocks.sessionStatus.mockResolvedValueOnce({
+        locked: false,
+        lock_kind: "Unlocked",
+        setup: true,
+        quick_pin_configured: false,
+        timeout_secs: 300,
+        clipboard_clear_secs: 20,
+        idle_lock_enabled: false,
+      });
+      useSessionStore.setState({
+        phase: "unlocked",
+        lockKind: "Unlocked",
+        quickPinConfigured: false,
+        config: { timeout_secs: 300, clipboard_clear_secs: 20, idle_lock_enabled: false },
+        idleWarning: null,
+      });
+
+      render(<App />);
+
+      await waitFor(() => expect(mocks.idlingHandler).toBeTruthy());
+      // Simulate an in-flight vault://idling payload that was already on the
+      // IPC bus before the disable toggle landed.
+      mocks.idlingHandler?.({ idle_secs: 30, timeout_secs: 300 });
+
+      await waitFor(() =>
+        expect(screen.getByText(strings.app.title)).toBeInTheDocument(),
+      );
+      expect(useSessionStore.getState().idleWarning).toBeNull();
+      expect(screen.queryByText(WARNING)).not.toBeInTheDocument();
+    });
+  });
+
+  // --- vault://locked event handler ---
+
+  describe("vault://locked event handler", () => {
+    // These tests prove the lock event closes the gate SYNCHRONOUSLY
+    // (phase=locked, lockKind=FullyLocked, idleWarning cleared, no List
+    // rendered) and that the trailing `checkStatus()` is the authoritative
+    // refinement that distinguishes IdleLocked from FullyLocked.
+    //
+    // App's mount useEffect calls `checkStatus()` once, so we always
+    // queue a mount-time mock first. The lock event triggers a SECOND
+    // `sessionStatus()` call — we hold it as a controllable deferred so
+    // the synchronous assertions below exercise the gate, not the async
+    // refinement. The deferred is intentionally distinct from the mount
+    // resolution so a test cannot pass by accidentally exercising
+    // startup rather than the event.
+
+    beforeEach(() => {
+      mocks.lockedHandler = null;
+    });
+
+    it("synchronously closes the lock gate: phase=locked, lockKind=FullyLocked, idleWarning cleared, no List rendered", async () => {
+      // Deferred for the event-triggered checkStatus — held UNRESOLVED so
+      // the assertions below reflect the sync gate, not the async refinement.
+      let resolveSecond!: (s: SessionStatus) => void;
+      const pending = new Promise<SessionStatus>((r) => {
+        resolveSecond = r;
+      });
+      mocks.sessionStatus
+        .mockResolvedValueOnce(status("Unlocked")) // mount-time checkStatus
+        .mockReturnValueOnce(pending); // event-triggered checkStatus (deferred)
+
+      useSessionStore.setState({
+        phase: "unlocked",
+        lockKind: "Unlocked",
+        quickPinConfigured: false,
+        config: {
+          timeout_secs: 300,
+          clipboard_clear_secs: 20,
+          idle_lock_enabled: true,
+        },
+        // Stale in-flight warning + stale shortcut route — both must be
+        // cleared by the synchronous portion of the lock handler.
+        idleWarning: { idle_secs: 60, timeout_secs: 300 },
+        shortcutUnlockMode: "quick",
+        pendingShortcutNoteId: "ghost-note",
+      });
+
+      render(<App />);
+
+      // Wait for the unlocked List to render — proves mount-time
+      // checkStatus resolved and the app is past the loading screen.
+      expect(await screen.findByText(strings.app.title)).toBeInTheDocument();
+      await waitFor(() => expect(mocks.lockedHandler).toBeTruthy());
+
+      // Fire the locked event. markLocked() runs SYNCHRONOUSLY before the
+      // pending checkStatus has had any chance to update state. Wrap in
+      // act() so the subsequent re-render is bounded by the assertion pass.
+      act(() => {
+        mocks.lockedHandler?.();
+      });
+
+      // SYNCHRONOUS gate assertions — state is what markLocked() set, not
+      // what the deferred checkStatus would later produce.
+      const state = useSessionStore.getState();
+      expect(state.phase).toBe("locked");
+      expect(state.lockKind).toBe("FullyLocked");
+      expect(state.idleWarning).toBeNull();
+      expect(state.shortcutUnlockMode).toBeNull();
+      expect(state.pendingShortcutNoteId).toBeNull();
+      expect(useViewStore.getState().current).toBe("Lock");
+
+      // The deferred checkStatus was dispatched but has NOT resolved —
+      // the sessionStatus call count is 2 (mount + event) and the state is
+      // still the markLocked fallback.
+      expect(mocks.sessionStatus).toHaveBeenCalledTimes(2);
+
+      // DOM: the gate is fail-closed — List is gone, the lock screen is
+      // rendered. This re-render reads the same locked state; the deferred
+      // still has not resolved.
+      await waitFor(() =>
+        expect(screen.queryByText(strings.app.title)).not.toBeInTheDocument(),
+      );
+      expect(screen.getByText(strings.lock.title)).toBeInTheDocument();
+
+      // The deferred is intentionally NOT resolved in this test — we are
+      // proving the gate closes WITHOUT depending on the async refinement.
+      void resolveSecond;
+    });
+
+    it("refines lockKind to IdleLocked when authoritative status resolves after the gate closes", async () => {
+      let resolveSecond!: (s: SessionStatus) => void;
+      const pending = new Promise<SessionStatus>((r) => {
+        resolveSecond = r;
+      });
+      mocks.sessionStatus
+        .mockResolvedValueOnce(status("Unlocked"))
+        .mockReturnValueOnce(pending);
+
+      useSessionStore.setState({
+        phase: "unlocked",
+        lockKind: "Unlocked",
+        quickPinConfigured: false,
+      });
+
+      render(<App />);
+
+      expect(await screen.findByText(strings.app.title)).toBeInTheDocument();
+      await waitFor(() => expect(mocks.lockedHandler).toBeTruthy());
+      act(() => {
+        mocks.lockedHandler?.();
+      });
+
+      // Pre-resolution: the gate is the safe-closed fallback. The lock
+      // event has already been observed, so lockKind is FullyLocked
+      // until the authoritative snapshot lands.
+      expect(useSessionStore.getState().phase).toBe("locked");
+      expect(useSessionStore.getState().lockKind).toBe("FullyLocked");
+
+      // The authoritative snapshot is IdleLocked → lockKind is refined.
+      // Wrap in act() so the resulting App re-render is bounded.
+      await act(async () => {
+        resolveSecond(status("IdleLocked"));
+      });
+
+      await waitFor(() => {
+        expect(useSessionStore.getState().lockKind).toBe("IdleLocked");
+      });
+      // phase MUST stay locked — the gate does not reopen on refinement.
+      expect(useSessionStore.getState().phase).toBe("locked");
+      // The gate stays closed: List is gone, lock screen is shown.
+      expect(screen.queryByText(strings.app.title)).not.toBeInTheDocument();
+      expect(screen.getByText(strings.lock.title)).toBeInTheDocument();
+    });
+
+    it("rejected checkStatus keeps the gate locked (phase=locked, lockKind=FullyLocked, no List)", async () => {
+      let rejectSecond!: (e: unknown) => void;
+      const pending = new Promise<SessionStatus>((_r, reject) => {
+        rejectSecond = reject;
+      });
+      mocks.sessionStatus
+        .mockResolvedValueOnce(status("Unlocked"))
+        .mockReturnValueOnce(pending);
+
+      useSessionStore.setState({
+        phase: "unlocked",
+        lockKind: "Unlocked",
+        quickPinConfigured: false,
+      });
+
+      render(<App />);
+
+      expect(await screen.findByText(strings.app.title)).toBeInTheDocument();
+      await waitFor(() => expect(mocks.lockedHandler).toBeTruthy());
+      act(() => {
+        mocks.lockedHandler?.();
+      });
+
+      // SYNCHRONOUS gate before the reject — the gate closes even if the
+      // async refinement never resolves.
+      expect(useSessionStore.getState().phase).toBe("locked");
+      expect(useSessionStore.getState().lockKind).toBe("FullyLocked");
+
+      // The reject path: checkStatus rejects → loading=false, error is
+      // set, but phase and lockKind were already locked by markLocked().
+      // The store's catch block does NOT re-open the gate.
+      await act(async () => {
+        rejectSecond(new Error("ipc down"));
+      });
+
+      await waitFor(() => {
+        expect(useSessionStore.getState().error).toBe("ipc down");
+      });
+      expect(useSessionStore.getState().phase).toBe("locked");
+      expect(useSessionStore.getState().lockKind).toBe("FullyLocked");
+      // The gate is still closed: List is gone, lock screen is shown.
+      expect(screen.queryByText(strings.app.title)).not.toBeInTheDocument();
+      expect(screen.getByText(strings.lock.title)).toBeInTheDocument();
     });
   });
 });

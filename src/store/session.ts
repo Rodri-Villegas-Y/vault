@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import type { AuthRequestPayload, IdlingPayload, LockKind, SessionStatus, SetupResult } from "../types";
-import { clearQuickPin, lockVault, sessionStatus, setQuickPin, setupVault, unlockQuick, unlockVault } from "../lib/tauri";
+import { clearQuickPin, lockVault, sessionStatus, setQuickPin, setSessionConfig, setupVault, unlockQuick, unlockVault } from "../lib/tauri";
 import type { ShortcutUnlockMode } from "../lib/globalShortcutRouter";
 
 // Session store — the frontend's mirror of the Rust `VaultState` session.
@@ -35,6 +35,14 @@ interface SessionState {
   error: string | null;
   /** Latest idle warning payload from the backend idle watcher. */
   idleWarning: IdlingPayload | null;
+  /**
+   * Single-flight lock for `setIdleLockEnabled`. True while a toggle round-trip
+   * (persistence + failure rollback + authoritative `sessionStatus` resync) is
+   * still settling. A second invocation while this is true is rejected so
+   * the Settings checkbox can be disabled during the operation and direct
+   * programmatic callers cannot race the in-flight rollback.
+   */
+  idleLockUpdating: boolean;
   shortcutUnlockMode: ShortcutUnlockMode | null;
   pendingShortcutNoteId: string | null;
   /** Payload for the extension auth dialog (Slice G). null when no dialog. */
@@ -64,6 +72,16 @@ interface SessionState {
   clearQuickPin: (masterPassword: string) => Promise<boolean>;
   setShortcutRoute: (mode: ShortcutUnlockMode | null, noteId: string | null) => void;
   clearShortcutRoute: () => void;
+  /**
+   * Toggle the global idle-lock toggle. Updates the local config immediately
+   * so the UI reflects the change without waiting for the IPC round-trip,
+   * clears any in-flight idle warning when disabling, and persists the
+   * change via `setSessionConfig`. Returns the new persisted state on
+   * success; on failure reverts the local config to the prior value and
+   * re-resolves the authoritative backend status so the UI cannot remain
+   * divergent from the native state.
+   */
+  setIdleLockEnabled: (enabled: boolean) => Promise<boolean>;
   /** Set or clear the idle warning shown by <App />. */
   setIdleWarning: (p: IdlingPayload | null) => void;
   /** Clear the last error. */
@@ -72,7 +90,7 @@ interface SessionState {
   setAuthRequest: (p: AuthRequestPayload | null) => void;
   /** Set auth dialog loading state. */
   setAuthLoading: (loading: boolean) => void;
-  /** Set auth dialog error. */
+  /** Set auth dialog error string. */
   setAuthError: (error: string | null) => void;
 }
 
@@ -101,7 +119,20 @@ function sessionPatch(s: SessionStatus) {
   } as const;
 }
 
-export const useSessionStore = create<SessionState>((set) => ({
+/**
+ * Auth-status sync with a stale-warning guard. When an authoritative
+ * backend snapshot reports `idle_lock_enabled: false`, any in-flight
+ * `idleWarning` payload is cleared so the UI does not keep showing the
+ * "Inactividad detectada, se bloqueará pronto" banner.
+ */
+function syncFromStatusImpl(s: SessionStatus): Partial<SessionState> {
+  if (!s.idle_lock_enabled) {
+    return { ...sessionPatch(s), idleWarning: null };
+  }
+  return sessionPatch(s);
+}
+
+export const useSessionStore = create<SessionState>((set, get) => ({
   phase: "unknown",
   lockKind: "FullyLocked",
   config: INITIAL_CONFIG,
@@ -109,19 +140,20 @@ export const useSessionStore = create<SessionState>((set) => ({
   loading: false,
   error: null,
   idleWarning: null,
+  idleLockUpdating: false,
   shortcutUnlockMode: null,
   pendingShortcutNoteId: null,
   authRequest: null,
   authLoading: false,
   authError: null,
 
-  syncFromStatus: (status) => set(sessionPatch(status)),
+  syncFromStatus: (status) => set(syncFromStatusImpl(status)),
 
   checkStatus: async () => {
     set({ loading: true, error: null });
     try {
       const s = await sessionStatus();
-      set(sessionPatch(s));
+      set(syncFromStatusImpl(s));
     } catch (e) {
       // If the IPC layer itself fails (not running inside Tauri), surface a
       // generic error and leave the phase as unknown so <App /> can show a
@@ -157,7 +189,7 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ loading: true, error: null });
     try {
       const s = await unlockVault(masterPassword);
-      set(sessionPatch(s));
+      set(syncFromStatusImpl(s));
       return !s.locked;
     } catch (e) {
       // The backend returns a Display string for VaultError; for
@@ -175,7 +207,7 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ loading: true, error: null });
     try {
       const s = await unlockQuick(pin);
-      set(sessionPatch(s));
+      set(syncFromStatusImpl(s));
       return !s.locked;
     } catch (e) {
       set({
@@ -239,7 +271,61 @@ export const useSessionStore = create<SessionState>((set) => ({
     set({ shortcutUnlockMode, pendingShortcutNoteId }),
   clearShortcutRoute: () =>
     set({ shortcutUnlockMode: null, pendingShortcutNoteId: null }),
-  setIdleWarning: (p) => set({ idleWarning: p }),
+  setIdleLockEnabled: async (enabled) => {
+    // Same-value no-op: short-circuit before any IPC and without engaging
+    // the single-flight lock. The Settings checkbox can produce this when a
+    // double-click lands on the same target value.
+    const previous = get().config.idle_lock_enabled;
+    if (previous === enabled) return true;
+
+    // Single-flight guard: reject a second invocation while the previous
+    // one is still pending. The Settings checkbox is disabled for the
+    // duration, so this is also a defense for direct programmatic callers
+    // and against rapid retries. An older failed request cannot rollback
+    // or resync over a newer request because the second call is blocked
+    // until the first fully settles (including failure rollback + status
+    // resync in the `finally`).
+    if (get().idleLockUpdating) return false;
+
+    set({ idleLockUpdating: true });
+    // Optimistic update: clear the warning on disable so a stale banner
+    // does not linger while the toggle is in flight.
+    set((state) => ({
+      config: { ...state.config, idle_lock_enabled: enabled },
+      idleWarning: enabled ? state.idleWarning : null,
+    }));
+    try {
+      await setSessionConfig({ idleLockEnabled: enabled });
+      return true;
+    } catch (e) {
+      // Roll the local config back AND re-resolve the authoritative status
+      // so the UI cannot diverge from the native state (e.g. partial writes,
+      // IPC failures, vault-not-yet-setup).
+      set({ config: { ...get().config, idle_lock_enabled: previous } });
+      set({ error: String(e instanceof Error ? e.message : e) });
+      try {
+        const s = await sessionStatus();
+        set(syncFromStatusImpl(s));
+      } catch {
+        // Status sync best-effort.
+      }
+      return false;
+    } finally {
+      // Always release the single-flight lock so the next call can proceed.
+      // A second invocation that arrives while this is still settling has
+      // already been rejected above.
+      set({ idleLockUpdating: false });
+    }
+  },
+  setIdleWarning: (p) => {
+    // Defense in depth: when the user has disabled idle-lock, never let an
+    // in-flight `vault://idling` payload show the warning banner. The native
+    // watcher also stops emitting in this state, but this belt-and-braces
+    // guard ensures an event that was already in transit before the
+    // disable toggle cannot resurrect a stale warning.
+    if (p != null && !get().config.idle_lock_enabled) return;
+    set({ idleWarning: p });
+  },
   clearError: () => set({ error: null }),
   setAuthRequest: (p) => set({ authRequest: p, authError: null }),
   setAuthLoading: (loading) => set({ authLoading: loading }),

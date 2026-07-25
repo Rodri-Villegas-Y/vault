@@ -288,13 +288,18 @@ fn apply_persisted_quick_unlock(session: &mut AppSession, meta: &VaultMeta) {
 /// Build a [`SessionStatus`] snapshot from current state.
 pub fn session_status_inner(state: &mut VaultState) -> Result<SessionStatus, VaultError> {
     let setup = state.is_setup();
-    let config = state.config;
+    // Refresh `state.config` from disk first, then snapshot. The previous
+    // version copied the in-memory config before calling
+    // `load_meta_and_config`, which mutates `state.config` from the
+    // persisted metadata — returning a stale snapshot of values that no
+    // longer matched the authoritative source.
     let quick_pin_configured = if setup {
         let meta = load_meta_and_config(state)?;
         !meta.quick_wrap.is_empty() && meta.quick_salt.len() == crypto::ARGON2_SALT_LEN
     } else {
         false
     };
+    let config = state.config;
     Ok(SessionStatus {
         locked: state.lock_kind() != LockKind::Unlocked,
         lock_kind: state.lock_kind(),
@@ -416,12 +421,18 @@ pub fn idle_tick_inner(
 /// `set_session_config`. Validates ranges (clipboard clear within 10-30s per
 /// the clipboard-security spec) and persists to `vault_meta` so the values
 /// survive a lock/unlock cycle. A locked session still accepts config changes.
+///
+/// Persistence-safe: validates first, persists to disk (if setup), then
+/// applies the supplied values to `state.config`. If either validation or
+/// persistence fails, `state.config` is left untouched — the in-memory
+/// snapshot never reports a value that the persisted layer rejected.
 pub fn set_session_config_inner(
     state: &mut VaultState,
     timeout_secs: Option<u32>,
     clipboard_clear_secs: Option<u32>,
     idle_lock_enabled: Option<bool>,
 ) -> Result<(), VaultError> {
+    // 1. Validate first — no in-memory side effects on failure.
     if let Some(t) = timeout_secs {
         if t < MIN_TIMEOUT_SEC {
             return Err(VaultError::InvalidConfig(format!(
@@ -436,6 +447,17 @@ pub fn set_session_config_inner(
             )));
         }
     }
+    // 2. Persist to disk first (if setup) — if this fails, the in-memory
+    // config stays aligned with what the persisted layer actually holds.
+    if state.is_setup() {
+        open_active_conn(state)?;
+        let conn = state
+            .conn
+            .as_ref()
+            .expect("conn open after open_active_conn");
+        db::update_session_config(conn, timeout_secs, clipboard_clear_secs, idle_lock_enabled)?;
+    }
+    // 3. Only after a successful persistence, apply to the in-memory cache.
     if let Some(t) = timeout_secs {
         state.config.timeout_sec = t;
     }
@@ -444,14 +466,6 @@ pub fn set_session_config_inner(
     }
     if let Some(enabled) = idle_lock_enabled {
         state.config.idle_lock_enabled = enabled;
-    }
-    if state.is_setup() {
-        open_active_conn(state)?;
-        let conn = state
-            .conn
-            .as_ref()
-            .expect("conn open after open_active_conn");
-        db::update_session_config(conn, timeout_secs, clipboard_clear_secs, idle_lock_enabled)?;
     }
     Ok(())
 }

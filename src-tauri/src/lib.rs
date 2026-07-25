@@ -699,6 +699,24 @@ fn list_backups(state: State<'_, Arc<Mutex<VaultState>>>) -> Result<Vec<BackupIn
 // Idle watcher
 // ---------------------------------------------------------------------------
 
+/// Pure decision: should the idle watcher emit a `vault://idling` payload on
+/// this tick? Returns `None` when no event should be emitted (no active
+/// session, or idle-lock disabled by the user).
+///
+/// Extracted as a small helper so the watcher tick can be unit-tested without
+/// standing up a Tauri `AppHandle`. The watcher still owns the actual emit
+/// path; this helper is the predicate.
+fn idling_event_payload(state: &VaultState, now: u64) -> Option<IdlingPayload> {
+    let sess = state.session.as_ref()?;
+    if !state.config.idle_lock_enabled {
+        return None;
+    }
+    Some(IdlingPayload {
+        idle_secs: sess.idle_secs(now),
+        timeout_secs: state.config.timeout_sec,
+    })
+}
+
 /// Spawn a background thread that ticks every [`IDLE_TICK_SECS`] seconds,
 /// emits `vault://idling` with the current idle counter, and locks the session
 /// when the inactivity timeout has elapsed (then emits `vault://locked`).
@@ -707,23 +725,15 @@ fn spawn_idle_watcher(app: AppHandle) {
         std::thread::sleep(Duration::from_secs(IDLE_TICK_SECS));
         let now = crate::session::now_unix_secs();
 
-        // Idle feedback for the UI.
-        let (idle_secs, timeout_secs, emit_idling) = {
+        // Idle feedback for the UI. Guarded by `idle_lock_enabled` so the
+        // banner never appears when the user has disabled AFK locking.
+        let payload = {
             let st = app.state::<Arc<Mutex<VaultState>>>();
             let s = st.lock().unwrap_or_else(|p| p.into_inner());
-            match &s.session {
-                Some(sess) => (sess.idle_secs(now), s.config.timeout_sec, true),
-                None => (0, 0, false),
-            }
+            idling_event_payload(&s, now)
         };
-        if emit_idling {
-            let _ = app.emit(
-                EVENT_IDLING,
-                IdlingPayload {
-                    idle_secs,
-                    timeout_secs,
-                },
-            );
+        if let Some(payload) = payload {
+            let _ = app.emit(EVENT_IDLING, payload);
         }
 
         // Lock if idle-expired.
@@ -877,6 +887,55 @@ mod tests {
         // Clear
         state.auth_tokens.clear();
         assert!(state.auth_tokens.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Idle watcher: idling_event_payload predicate
+    // -----------------------------------------------------------------------
+
+    fn harness_state_with_session(idle_lock_enabled: bool) -> VaultState {
+        let dir = std::env::temp_dir().join(format!("vault-idle-helper-{}", db::gen_uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = VaultState::new(dir, Arc::new(TestClipboard));
+        let session = AppSession::new(Zeroizing::new([7; 32]), 1);
+        session.bump_activity(crate::session::now_unix_secs());
+        state.session = Some(session);
+        state.config.idle_lock_enabled = idle_lock_enabled;
+        state
+    }
+
+    #[test]
+    fn idling_event_payload_emits_when_session_active_and_idle_lock_enabled() {
+        let state = harness_state_with_session(true);
+        let payload = idling_event_payload(&state, crate::session::now_unix_secs());
+        assert!(payload.is_some(), "expected a payload when idle-lock is enabled");
+        let p = payload.unwrap();
+        assert_eq!(p.timeout_secs, state.config.timeout_sec);
+    }
+
+    #[test]
+    fn idling_event_payload_skips_emit_when_idle_lock_disabled() {
+        let state = harness_state_with_session(false);
+        let now = crate::session::now_unix_secs();
+        // Idle has accumulated for over an hour — without the disabled guard
+        // this would emit a payload telling the UI to show the warning.
+        if let Some(sess) = state.session.as_ref() {
+            sess.bump_activity(now - 3_600);
+        }
+        assert!(
+            idling_event_payload(&state, now).is_none(),
+            "AFK-disabled sessions must NOT emit vault://idling"
+        );
+    }
+
+    #[test]
+    fn idling_event_payload_skips_emit_when_no_session() {
+        let dir = std::env::temp_dir().join(format!("vault-idle-helper-{}", db::gen_uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = VaultState::new(dir, Arc::new(TestClipboard));
+        state.config.idle_lock_enabled = true;
+        assert!(state.session.is_none());
+        assert!(idling_event_payload(&state, crate::session::now_unix_secs()).is_none());
     }
 
     // -----------------------------------------------------------------------
