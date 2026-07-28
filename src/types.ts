@@ -24,6 +24,8 @@ export interface SessionStatus {
   clipboard_clear_secs: number;
   /** Whether inactivity locks are enabled. */
   idle_lock_enabled: boolean;
+  /** Non-blocking degraded-mode warning for auxiliary services. */
+  warning?: string;
 }
 
 /** `commands::SetupResult` — returned by `setup_vault`. */
@@ -148,15 +150,37 @@ export interface MatchRules {
 // Browser extension DTOs — pipe protocol (Slice D)
 // ---------------------------------------------------------------------------
 
-/** A login item suggestion returned by `search_logins_by_hostname`. */
+export const PRIMARY_ACCOUNT_ID = "primary" as const;
+export const LOGIN_ACCOUNTS_PAYLOAD_VERSION = 1 as const;
+
+export interface LoginSecondaryAccount {
+  id: string;
+  username: string;
+  password: string;
+}
+
+export interface LoginAccountsBlob {
+  version: typeof LOGIN_ACCOUNTS_PAYLOAD_VERSION;
+  accounts: LoginSecondaryAccount[];
+}
+
+export interface LoginAccountSummary {
+  account_id: string;
+  username: string;
+  is_primary: boolean;
+}
+
+/** A login item suggestion shape used by the native-messaging pipe flow. */
 export interface LoginSuggestion {
   id: string;
   title: string;
   /** Decrypted match_rules JSON string or null. */
   match_rules: string | null;
+  /** Username-only account summaries. Primary first when present. */
+  accounts: LoginAccountSummary[];
 }
 
-/** Decrypted field values returned by `get_login_fields_by_id`. */
+/** Decrypted field values returned only after authorized native-messaging release. */
 export interface FieldValues {
   fields: Record<string, string>;
 }

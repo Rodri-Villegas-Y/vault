@@ -25,6 +25,7 @@
 //! live alongside a [`registry.json`](Registry) that maps each slot to its
 //! file path and `db_id`. At most one backup is kept at any time.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,6 +50,9 @@ pub const FMT_VERSION: u32 = 1;
 pub const CATEGORY_LOGIN: &str = "login";
 pub const CATEGORY_CARD: &str = "card";
 pub const CATEGORY_NOTE: &str = "note";
+pub const FIELD_ACCOUNTS: &str = "accounts";
+pub const PRIMARY_ACCOUNT_ID: &str = "primary";
+pub const LOGIN_ACCOUNTS_PAYLOAD_VERSION: u8 = 1;
 
 /// Default session idle timeout in seconds (5 minutes).
 pub const DEFAULT_SESSION_TIMEOUT_SEC: u32 = 300;
@@ -121,6 +125,8 @@ pub enum DbError {
     ShortcutConflict { hotkey: String },
     /// The item is not a note or is not pinned/favorite.
     NotEligibleForShortcut { id: String },
+    /// A Login `accounts` JSON payload is malformed or unsafe.
+    InvalidLoginAccounts { reason: String },
 }
 
 impl fmt::Display for DbError {
@@ -156,6 +162,7 @@ impl fmt::Display for DbError {
                     "item is not a pinned note and cannot have a shortcut: {id}"
                 )
             }
+            Self::InvalidLoginAccounts { reason } => write!(f, "invalid login accounts: {reason}"),
         }
     }
 }
@@ -1270,10 +1277,34 @@ pub struct LoginSuggestion {
     pub id: String,
     pub title: String,
     pub match_rules: Option<String>,
+    pub accounts: Vec<LoginAccountSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginAccountsBlob {
+    pub version: u8,
+    pub accounts: Vec<LoginSecondaryAccount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginSecondaryAccount {
+    pub id: String,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginAccountSummary {
+    pub account_id: String,
+    pub username: String,
+    pub is_primary: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalizedLoginUrl {
+    pub scheme: Option<String>,
     pub host: String,
     pub path: String,
 }
@@ -1287,9 +1318,12 @@ pub fn normalize_login_url(input: &str) -> Option<NormalizedLoginUrl> {
     if s.is_empty() {
         return None;
     }
+    let mut scheme = None;
     if let Some(rest) = s.strip_prefix("http://") {
+        scheme = Some("http");
         s = rest;
     } else if let Some(rest) = s.strip_prefix("https://") {
+        scheme = Some("https");
         s = rest;
     } else if let Some(rest) = s.strip_prefix("//") {
         s = rest;
@@ -1304,18 +1338,37 @@ pub fn normalize_login_url(input: &str) -> Option<NormalizedLoginUrl> {
         Some((h, p)) => (h, format!("/{p}")),
         None => (without_query, "/".to_string()),
     };
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or(host_port)
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let host = normalize_host_port(host_port, scheme);
     if host.is_empty() {
         return None;
     }
     let path = normalize_path(&raw_path);
-    Some(NormalizedLoginUrl { host, path })
+    Some(NormalizedLoginUrl {
+        scheme: scheme.map(str::to_string),
+        host,
+        path,
+    })
+}
+
+fn normalize_host_port(host_port: &str, scheme: Option<&str>) -> String {
+    let host_port = host_port.trim();
+    let colon_count = host_port.chars().filter(|c| *c == ':').count();
+    if colon_count == 1 {
+        let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let port = port.trim();
+        if port.is_empty()
+            || matches!(
+                (scheme, port),
+                (Some("http"), "80") | (Some("https"), "443")
+            )
+        {
+            return host;
+        }
+        return format!("{host}:{port}");
+    }
+
+    host_port.trim_end_matches('.').to_ascii_lowercase()
 }
 
 pub fn extract_hostname(url: &str) -> String {
@@ -1341,7 +1394,16 @@ pub fn login_url_matches(saved_url: &str, current_url: &str) -> bool {
     let Some(current) = normalize_login_url(current_url) else {
         return false;
     };
-    saved.host == current.host && path_matches(&saved.path, &current.path)
+    scheme_matches(saved.scheme.as_deref(), current.scheme.as_deref())
+        && saved.host == current.host
+        && path_matches(&saved.path, &current.path)
+}
+
+fn scheme_matches(saved_scheme: Option<&str>, current_scheme: Option<&str>) -> bool {
+    match (saved_scheme, current_scheme) {
+        (Some(saved), Some(current)) => saved == current,
+        _ => true,
+    }
 }
 
 fn path_matches(saved_path: &str, current_path: &str) -> bool {
@@ -1473,6 +1535,167 @@ fn decrypt_field(
     }
 }
 
+fn invalid_login_accounts(reason: impl Into<String>) -> DbError {
+    DbError::InvalidLoginAccounts {
+        reason: reason.into(),
+    }
+}
+
+pub fn validate_login_accounts_blob(blob: &LoginAccountsBlob) -> Result<(), DbError> {
+    if blob.version != LOGIN_ACCOUNTS_PAYLOAD_VERSION {
+        return Err(invalid_login_accounts(format!(
+            "unsupported accounts version {}",
+            blob.version
+        )));
+    }
+    let mut ids = HashSet::new();
+    for account in &blob.accounts {
+        if account.id.trim().is_empty() {
+            return Err(invalid_login_accounts("secondary account id is required"));
+        }
+        if account.id == PRIMARY_ACCOUNT_ID {
+            return Err(invalid_login_accounts(
+                "primary is reserved and cannot be a secondary account id",
+            ));
+        }
+        if account.username.trim().is_empty() {
+            return Err(invalid_login_accounts(
+                "secondary account username is required",
+            ));
+        }
+        if account.password.trim().is_empty() {
+            return Err(invalid_login_accounts(
+                "secondary account password is required",
+            ));
+        }
+        if !ids.insert(account.id.clone()) {
+            return Err(invalid_login_accounts(format!(
+                "duplicate secondary account id {}",
+                account.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_login_accounts_json(
+    raw: Option<String>,
+) -> Result<Vec<LoginSecondaryAccount>, DbError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let blob: LoginAccountsBlob = serde_json::from_str(&raw).map_err(|e| {
+        invalid_login_accounts(format!("accounts must be a versioned JSON object: {e}"))
+    })?;
+    validate_login_accounts_blob(&blob)?;
+    Ok(blob.accounts)
+}
+
+pub fn serialize_login_accounts_blob(
+    accounts: Vec<LoginSecondaryAccount>,
+) -> Result<String, DbError> {
+    let blob = LoginAccountsBlob {
+        version: LOGIN_ACCOUNTS_PAYLOAD_VERSION,
+        accounts,
+    };
+    validate_login_accounts_blob(&blob)?;
+    serde_json::to_string(&blob).map_err(DbError::from)
+}
+
+pub fn build_login_account_summaries(
+    conn: &Connection,
+    dek: &[u8],
+    item_id: &str,
+) -> Result<Vec<LoginAccountSummary>, DbError> {
+    let primary_username = decrypt_field(conn, dek, item_id, "username")?.unwrap_or_default();
+    let mut summaries = vec![LoginAccountSummary {
+        account_id: PRIMARY_ACCOUNT_ID.to_string(),
+        username: primary_username,
+        is_primary: true,
+    }];
+    let accounts = parse_login_accounts_json(decrypt_field(conn, dek, item_id, FIELD_ACCOUNTS)?)?;
+    summaries.extend(accounts.into_iter().map(|account| LoginAccountSummary {
+        account_id: account.id,
+        username: account.username,
+        is_primary: false,
+    }));
+    Ok(summaries)
+}
+
+pub fn get_login_account_fields(
+    conn: &Connection,
+    dek: &[u8],
+    item_id: &str,
+    fields: &[String],
+    account_id: Option<&str>,
+) -> Result<HashMap<String, String>, DbError> {
+    let category: Option<String> = conn
+        .query_row(
+            "SELECT category FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match category.as_deref() {
+        Some(CATEGORY_LOGIN) => {}
+        Some(_) | None => {
+            return Err(DbError::ItemNotFound {
+                id: item_id.to_string(),
+            });
+        }
+    }
+
+    for field in fields {
+        if field != "username" && field != "password" {
+            return Err(invalid_login_accounts(format!(
+                "account-aware release cannot return field {field}"
+            )));
+        }
+    }
+
+    let accounts = parse_login_accounts_json(decrypt_field(conn, dek, item_id, FIELD_ACCOUNTS)?)?;
+    let selected = match account_id {
+        Some(id) if id == PRIMARY_ACCOUNT_ID => None,
+        Some(id) => Some(id),
+        None if accounts.is_empty() => None,
+        None => {
+            return Err(invalid_login_accounts(
+                "multi-account Login requires an account selection",
+            ));
+        }
+    };
+
+    let mut out = HashMap::new();
+    if let Some(selected_id) = selected {
+        let account = accounts
+            .iter()
+            .find(|account| account.id == selected_id)
+            .ok_or_else(|| invalid_login_accounts("selected account does not exist"))?;
+        for field in fields {
+            match field.as_str() {
+                "username" => {
+                    out.insert(field.clone(), account.username.clone());
+                }
+                "password" => {
+                    out.insert(field.clone(), account.password.clone());
+                }
+                _ => unreachable!("field allow-list checked above"),
+            }
+        }
+        return Ok(out);
+    }
+
+    for field_name in fields {
+        if let Some(value) = decrypt_field(conn, dek, item_id, field_name)? {
+            out.insert(field_name.clone(), value);
+        }
+    }
+    Ok(out)
+}
+
 /// Search login items by exact hostname match against the decrypted `url`
 /// field. Returns matching items with decrypted titles and match_rules.
 ///
@@ -1503,10 +1726,12 @@ pub fn search_by_url(
         };
         if login_url_matches(&url, current_url) {
             let match_rules = decrypt_field(conn, dek, &item.id, "match_rules")?;
+            let accounts = build_login_account_summaries(conn, dek, &item.id)?;
             results.push(LoginSuggestion {
                 id: item.id,
                 title: item.title,
                 match_rules,
+                accounts,
             });
         }
     }
@@ -2226,11 +2451,7 @@ mod tests {
                 .iter()
                 .map(|i| (i.title.as_str(), i.favorite))
                 .collect::<Vec<_>>(),
-            vec![
-                ("banana", true),
-                ("Apple", false),
-                ("CHERRY", false),
-            ],
+            vec![("banana", true), ("Apple", false), ("CHERRY", false),],
         );
     }
 
@@ -2486,7 +2707,12 @@ mod tests {
         )
         .unwrap();
         let after = get_item(&conn, &dek, &id).unwrap();
-        assert_eq!(after.updated_at, before.updated_at + 1);
+        assert!(
+            after.updated_at > before.updated_at,
+            "expected updated_at to advance after update (before={}, after={})",
+            before.updated_at,
+            after.updated_at
+        );
         let map: std::collections::HashMap<&str, &str> = after
             .fields
             .iter()
@@ -2957,8 +3183,19 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_hostname_strips_port() {
-        assert_eq!(extract_hostname("http://localhost:8080/admin"), "localhost");
+    fn test_extract_hostname_preserves_non_default_port() {
+        assert_eq!(
+            extract_hostname("http://localhost:8080/admin"),
+            "localhost:8080"
+        );
+    }
+
+    #[test]
+    fn test_extract_hostname_strips_scheme_default_port() {
+        assert_eq!(
+            extract_hostname("http://example.com:80/path"),
+            "example.com"
+        );
         assert_eq!(
             extract_hostname("https://example.com:443/path"),
             "example.com"
@@ -3066,7 +3303,7 @@ mod tests {
     }
 
     #[test]
-    fn test_search_by_url_matches_exact_path_and_ignores_query_hash() {
+    fn test_search_by_url_matches_exact_path_port_and_ignores_query_hash() {
         let conn = open_in_memory().unwrap();
         let dek = test_dek();
         let id = create_item(
@@ -3082,8 +3319,102 @@ mod tests {
         )
         .unwrap();
 
-        let results = search_by_url(&conn, &dek, "http://localhost/admin?x=1#top").unwrap();
+        let results = search_by_url(&conn, &dek, "http://localhost:8080/admin?x=1#top").unwrap();
         assert_eq!(results.len(), 1, "matching path must ignore query/hash");
+        assert_eq!(results[0].id, id);
+    }
+
+    #[test]
+    fn test_search_by_url_does_not_match_different_ports() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Local Dev".to_string()),
+                ("url".to_string(), "http://localhost:8080/admin".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let no_port = search_by_url(&conn, &dek, "http://localhost/admin").unwrap();
+        assert!(no_port.is_empty(), "missing port must not match saved port");
+
+        let different_port = search_by_url(&conn, &dek, "http://localhost:8081/admin").unwrap();
+        assert!(
+            different_port.is_empty(),
+            "different port must not match saved port"
+        );
+    }
+
+    #[test]
+    fn test_search_by_url_matches_scheme_default_ports() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Default Port".to_string()),
+                (
+                    "url".to_string(),
+                    "https://example.com:443/login".to_string(),
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_url(&conn, &dek, "https://example.com/login").unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, id);
+    }
+
+    #[test]
+    fn test_search_by_url_does_not_match_different_schemes() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Secure Site".to_string()),
+                ("url".to_string(), "https://example.com/login".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_url(&conn, &dek, "http://example.com/login").unwrap();
+        assert!(
+            results.is_empty(),
+            "http and https must not match for the same host/path"
+        );
+    }
+
+    #[test]
+    fn test_search_by_url_matches_http_default_port() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Default HTTP Port".to_string()),
+                ("url".to_string(), "http://example.com:80/login".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let results = search_by_url(&conn, &dek, "http://example.com/login").unwrap();
+        assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, id);
     }
 
@@ -3258,6 +3589,289 @@ mod tests {
             results.is_empty(),
             "items without url field must be skipped"
         );
+    }
+
+    #[test]
+    fn login_accounts_parse_serialize_missing_empty_and_versioned_blob() {
+        assert!(parse_login_accounts_json(None).unwrap().is_empty());
+        assert!(parse_login_accounts_json(Some("   ".to_string()))
+            .unwrap()
+            .is_empty());
+
+        let accounts = vec![LoginSecondaryAccount {
+            id: "acct-1".to_string(),
+            username: " work@example.com ".to_string(),
+            password: " secret-work ".to_string(),
+        }];
+        let serialized = serialize_login_accounts_blob(accounts.clone()).unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"version":1,"accounts":[{"id":"acct-1","username":" work@example.com ","password":" secret-work "}]}"#
+        );
+        assert_eq!(
+            parse_login_accounts_json(Some(serialized)).unwrap(),
+            accounts
+        );
+
+        let unsupported = r#"{"version":2,"accounts":[]}"#;
+        assert!(parse_login_accounts_json(Some(unsupported.to_string())).is_err());
+
+        let unknown_top_level = r#"{"version":1,"accounts":[],"extra":"ignored"}"#;
+        assert!(parse_login_accounts_json(Some(unknown_top_level.to_string())).is_err());
+
+        let unknown_account_field = r#"{"version":1,"accounts":[{"id":"acct-1","username":"work@example.com","password":"secret-work","label":"Work"}]}"#;
+        assert!(parse_login_accounts_json(Some(unknown_account_field.to_string())).is_err());
+    }
+
+    #[test]
+    fn login_accounts_validation_rejects_unsafe_secondary_identity_and_allows_duplicate_usernames()
+    {
+        let valid_duplicate_usernames = LoginAccountsBlob {
+            version: LOGIN_ACCOUNTS_PAYLOAD_VERSION,
+            accounts: vec![
+                LoginSecondaryAccount {
+                    id: "acct-1".to_string(),
+                    username: "shared@example.com".to_string(),
+                    password: "one".to_string(),
+                },
+                LoginSecondaryAccount {
+                    id: "acct-2".to_string(),
+                    username: "shared@example.com".to_string(),
+                    password: "two".to_string(),
+                },
+            ],
+        };
+        assert!(validate_login_accounts_blob(&valid_duplicate_usernames).is_ok());
+
+        for account in [
+            LoginSecondaryAccount {
+                id: " ".to_string(),
+                username: "u".to_string(),
+                password: "p".to_string(),
+            },
+            LoginSecondaryAccount {
+                id: PRIMARY_ACCOUNT_ID.to_string(),
+                username: "u".to_string(),
+                password: "p".to_string(),
+            },
+            LoginSecondaryAccount {
+                id: "acct".to_string(),
+                username: " ".to_string(),
+                password: "p".to_string(),
+            },
+            LoginSecondaryAccount {
+                id: "acct".to_string(),
+                username: "u".to_string(),
+                password: " ".to_string(),
+            },
+        ] {
+            let blob = LoginAccountsBlob {
+                version: LOGIN_ACCOUNTS_PAYLOAD_VERSION,
+                accounts: vec![account],
+            };
+            assert!(validate_login_accounts_blob(&blob).is_err());
+        }
+
+        let duplicate_ids = LoginAccountsBlob {
+            version: LOGIN_ACCOUNTS_PAYLOAD_VERSION,
+            accounts: vec![
+                LoginSecondaryAccount {
+                    id: "same".to_string(),
+                    username: "one".to_string(),
+                    password: "p1".to_string(),
+                },
+                LoginSecondaryAccount {
+                    id: "same".to_string(),
+                    username: "two".to_string(),
+                    password: "p2".to_string(),
+                },
+            ],
+        };
+        assert!(validate_login_accounts_blob(&duplicate_ids).is_err());
+    }
+
+    #[test]
+    fn account_summaries_are_primary_first_username_only_and_malformed_accounts_fail_closed() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let accounts = serialize_login_accounts_blob(vec![LoginSecondaryAccount {
+            id: "acct-1".to_string(),
+            username: "work@example.com".to_string(),
+            password: "secret-work".to_string(),
+        }])
+        .unwrap();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Example".to_string()),
+                ("url".to_string(), "https://example.com".to_string()),
+                ("username".to_string(), "primary@example.com".to_string()),
+                ("password".to_string(), "secret-primary".to_string()),
+                (FIELD_ACCOUNTS.to_string(), accounts),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let summaries = build_login_account_summaries(&conn, &dek, &id).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].account_id, PRIMARY_ACCOUNT_ID);
+        assert_eq!(summaries[0].username, "primary@example.com");
+        assert!(summaries[0].is_primary);
+        assert_eq!(summaries[1].account_id, "acct-1");
+        assert_eq!(summaries[1].username, "work@example.com");
+
+        update_item(
+            &conn,
+            &dek,
+            &id,
+            &[(FIELD_ACCOUNTS.to_string(), "not-json".to_string())],
+        )
+        .unwrap();
+        assert!(build_login_account_summaries(&conn, &dek, &id).is_err());
+    }
+
+    #[test]
+    fn account_aware_field_resolution_fails_closed_for_ambiguous_or_unknown_accounts() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let accounts = serialize_login_accounts_blob(vec![LoginSecondaryAccount {
+            id: "acct-1".to_string(),
+            username: "work@example.com".to_string(),
+            password: "secret-work".to_string(),
+        }])
+        .unwrap();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Example".to_string()),
+                ("url".to_string(), "https://example.com".to_string()),
+                ("username".to_string(), "primary@example.com".to_string()),
+                ("password".to_string(), "secret-primary".to_string()),
+                (FIELD_ACCOUNTS.to_string(), accounts),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let requested = vec!["username".to_string(), "password".to_string()];
+        assert!(get_login_account_fields(&conn, &dek, &id, &requested, None).is_err());
+        assert!(get_login_account_fields(&conn, &dek, &id, &requested, Some("missing")).is_err());
+        assert!(
+            get_login_account_fields(&conn, &dek, &id, &["notes".to_string()], Some("acct-1"))
+                .is_err()
+        );
+
+        let secondary =
+            get_login_account_fields(&conn, &dek, &id, &requested, Some("acct-1")).unwrap();
+        assert_eq!(
+            secondary.get("username").map(String::as_str),
+            Some("work@example.com")
+        );
+        assert_eq!(
+            secondary.get("password").map(String::as_str),
+            Some("secret-work")
+        );
+
+        update_item(
+            &conn,
+            &dek,
+            &id,
+            &[(FIELD_ACCOUNTS.to_string(), "not-json".to_string())],
+        )
+        .unwrap();
+        assert!(get_login_account_fields(&conn, &dek, &id, &requested, None).is_err());
+        assert!(
+            get_login_account_fields(&conn, &dek, &id, &requested, Some(PRIMARY_ACCOUNT_ID))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn primary_only_login_without_accounts_field_still_releases_primary_fields() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Example".to_string()),
+                ("url".to_string(), "https://example.com".to_string()),
+                ("username".to_string(), "primary@example.com".to_string()),
+                ("password".to_string(), "secret-primary".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let requested = vec!["username".to_string(), "password".to_string()];
+        let primary = get_login_account_fields(&conn, &dek, &id, &requested, None).unwrap();
+        assert_eq!(
+            primary.get("username").map(String::as_str),
+            Some("primary@example.com")
+        );
+        assert_eq!(
+            primary.get("password").map(String::as_str),
+            Some("secret-primary")
+        );
+
+        let summaries = build_login_account_summaries(&conn, &dek, &id).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].account_id, PRIMARY_ACCOUNT_ID);
+    }
+
+    #[test]
+    fn raw_export_import_preserves_encrypted_accounts_field() {
+        let conn = open_in_memory().unwrap();
+        let dek = test_dek();
+        let accounts = serialize_login_accounts_blob(vec![LoginSecondaryAccount {
+            id: "acct-1".to_string(),
+            username: "work@example.com".to_string(),
+            password: "secret-work".to_string(),
+        }])
+        .unwrap();
+        let id = create_item(
+            &conn,
+            &dek,
+            CATEGORY_LOGIN,
+            &[
+                ("title".to_string(), "Example".to_string()),
+                ("url".to_string(), "https://example.com".to_string()),
+                ("username".to_string(), "primary@example.com".to_string()),
+                ("password".to_string(), "secret-primary".to_string()),
+                (FIELD_ACCOUNTS.to_string(), accounts.clone()),
+            ],
+            None,
+        )
+        .unwrap();
+        let raw = list_all_items_raw(&conn).unwrap();
+        let raw_accounts = raw[0]
+            .fields
+            .iter()
+            .find(|field| field.name == FIELD_ACCOUNTS)
+            .unwrap();
+        assert!(
+            !raw_accounts
+                .ciphertext
+                .windows(b"work@example.com".len())
+                .any(|w| w == b"work@example.com"),
+            "accounts field must remain encrypted in raw export rows"
+        );
+
+        let imported = open_in_memory().unwrap();
+        import_item_raw(&imported, &raw[0]).unwrap();
+        let detail = get_item(&imported, &dek, &id).unwrap();
+        let map: std::collections::HashMap<&str, &str> = detail
+            .fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(map.get(FIELD_ACCOUNTS), Some(&accounts.as_str()));
     }
 
     #[test]

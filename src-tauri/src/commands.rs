@@ -52,6 +52,9 @@ pub struct SessionStatus {
     pub clipboard_clear_secs: u32,
     /// Whether inactivity locks are enabled for this vault.
     pub idle_lock_enabled: bool,
+    /// Non-blocking degraded-mode warning for auxiliary services.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Per-category list/search result. Title is decrypted in session; non-title
@@ -100,16 +103,24 @@ pub struct IdlingPayload {
     pub timeout_secs: u32,
 }
 
-/// A login item suggestion returned by `search_logins_by_hostname`.
+/// A login item suggestion returned after the extension query authorization gate.
 /// Includes decrypted title and match_rules for the content script.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginSuggestion {
     pub id: String,
     pub title: String,
     pub match_rules: Option<String>,
+    pub accounts: Vec<LoginAccountSummaryDto>,
 }
 
-/// Decrypted field values returned by `get_login_fields_by_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginAccountSummaryDto {
+    pub account_id: String,
+    pub username: String,
+    pub is_primary: bool,
+}
+
+/// Decrypted field values returned by account-aware authorized credential release.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldValues {
     pub fields: HashMap<String, String>,
@@ -308,6 +319,7 @@ pub fn session_status_inner(state: &mut VaultState) -> Result<SessionStatus, Vau
         timeout_secs: config.timeout_sec,
         clipboard_clear_secs: config.clipboard_clear_sec,
         idle_lock_enabled: config.idle_lock_enabled,
+        warning: None,
     })
 }
 
@@ -338,6 +350,7 @@ pub fn unlock_vault_inner(
                 timeout_secs: state.config.timeout_sec,
                 clipboard_clear_secs: state.config.clipboard_clear_sec,
                 idle_lock_enabled: state.config.idle_lock_enabled,
+                warning: None,
             })
         }
         Err(_) => {
@@ -393,6 +406,7 @@ pub fn unlock_quick_inner(state: &mut VaultState, pin: &str) -> Result<SessionSt
                 timeout_secs: state.config.timeout_sec,
                 clipboard_clear_secs: state.config.clipboard_clear_sec,
                 idle_lock_enabled: state.config.idle_lock_enabled,
+                warning: None,
             })
         }
         Err(_) => {
@@ -634,6 +648,63 @@ fn fields_vec(fields: &HashMap<String, String>) -> Vec<(String, String)> {
     v
 }
 
+fn validate_primary_login_fields(fields: &HashMap<String, String>) -> Result<(), String> {
+    for field_name in ["username", "password"] {
+        let value = fields
+            .get(field_name)
+            .ok_or_else(|| format!("Login {field_name} is required"))?;
+        if value.trim().is_empty() {
+            return Err(format!("Login {field_name} is required"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_login_accounts_in_fields(fields: &HashMap<String, String>) -> Result<(), String> {
+    if let Some(raw) = fields.get(db::FIELD_ACCOUNTS) {
+        db::parse_login_accounts_json(Some(raw.clone())).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn validate_login_create_fields(fields: &HashMap<String, String>) -> Result<(), String> {
+    validate_primary_login_fields(fields)?;
+    validate_login_accounts_in_fields(fields)
+}
+
+fn validate_login_update_fields(
+    conn: &rusqlite::Connection,
+    dek: &[u8],
+    id: &str,
+    fields: &HashMap<String, String>,
+) -> Result<(), VaultError> {
+    let detail = db::get_item(conn, dek, id)?;
+    if detail.category != db::CATEGORY_LOGIN {
+        return Ok(());
+    }
+    let touches_login_accounts = fields.contains_key(db::FIELD_ACCOUNTS)
+        || fields.contains_key("username")
+        || fields.contains_key("password");
+    if !touches_login_accounts {
+        return Ok(());
+    }
+    let mut merged: HashMap<String, String> = detail.fields.into_iter().collect();
+    for (name, value) in fields {
+        merged.insert(name.clone(), value.clone());
+    }
+    validate_primary_login_fields(&merged).map_err(VaultError::InvalidConfig)?;
+    validate_login_accounts_in_fields(&merged).map_err(VaultError::InvalidConfig)?;
+    Ok(())
+}
+
+fn map_login_account_summary(summary: db::LoginAccountSummary) -> LoginAccountSummaryDto {
+    LoginAccountSummaryDto {
+        account_id: summary.account_id,
+        username: summary.username,
+        is_primary: summary.is_primary,
+    }
+}
+
 /// `create_item`. Per-field encrypts every value under the session DEK.
 /// Returns the new item's UUID id.
 pub fn create_item_inner(
@@ -643,6 +714,9 @@ pub fn create_item_inner(
 ) -> Result<String, VaultError> {
     // Validate match_rules if provided
     validate_match_rules_in_fields(&fields).map_err(VaultError::InvalidConfig)?;
+    if category == db::CATEGORY_LOGIN {
+        validate_login_create_fields(&fields).map_err(VaultError::InvalidConfig)?;
+    }
     let now = now_unix_secs();
     let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
     let dek = sess.dek.as_slice().to_vec();
@@ -660,12 +734,13 @@ pub fn update_item_inner(
     id: String,
     fields: HashMap<String, String>,
 ) -> Result<(), VaultError> {
-    // Validate match_rules if provided
-    validate_match_rules_in_fields(&fields).map_err(VaultError::InvalidConfig)?;
     let now = now_unix_secs();
     let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
     let dek = sess.dek.as_slice().to_vec();
     let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    // Validate match_rules if provided
+    validate_match_rules_in_fields(&fields).map_err(VaultError::InvalidConfig)?;
+    validate_login_update_fields(conn, &dek, &id, &fields)?;
     let pairs = fields_vec(&fields);
     db::update_item(conn, &dek, &id, &pairs)?;
     bump_activity(state, now);
@@ -693,13 +768,29 @@ pub fn generate_password_inner(options: PasswordGenOptions) -> Result<String, Va
     Ok(crypto::generate_password(&options)?)
 }
 
-/// `copy_field`. Decrypts the requested field in session and places the value
-/// on the clipboard via the vault's [`ClipboardBackend`], recording ownership
-/// in the session so a later guarded clear can verify it.
+/// Copy a plaintext value through the vault-owned clipboard path, recording
+/// ownership in the session so a later guarded clear can verify it.
 ///
 /// Returns a [`CopyOutcome`] so the command wrapper can asynchronously clear
 /// the clipboard after the configured delay WITHOUT holding the `VaultState`
 /// lock across the delay.
+fn guarded_copy_value(
+    state: &mut VaultState,
+    value: &str,
+    now: u64,
+) -> Result<CopyOutcome, VaultError> {
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    guarded_copy(state.clipboard.as_ref(), &sess.clipboard_owner, value)?;
+    let outcome = CopyOutcome {
+        owner: sess.clipboard_owner.clone(),
+        clear_after_secs: state.config.clipboard_clear_sec,
+    };
+    bump_activity(state, now);
+    Ok(outcome)
+}
+
+/// `copy_field`. Decrypts the requested field in session and places the value
+/// on the clipboard via the vault's guarded auto-clear path.
 pub fn copy_field_inner(
     state: &mut VaultState,
     item_id: String,
@@ -719,13 +810,41 @@ pub fn copy_field_inner(
         .ok_or_else(|| VaultError::ItemNotFound {
             id: format!("{item_id}::{field_name}"),
         })?;
-    guarded_copy(state.clipboard.as_ref(), &sess.clipboard_owner, &value)?;
-    let outcome = CopyOutcome {
-        owner: sess.clipboard_owner.clone(),
-        clear_after_secs: state.config.clipboard_clear_sec,
-    };
-    bump_activity(state, now);
-    Ok(outcome)
+    guarded_copy_value(state, &value, now)
+}
+
+/// `copy_login_account_field`. Resolves one Login account username/password
+/// field and places it on the same backend-owned, auto-cleared clipboard path
+/// used by primary Login credentials. This command is for the unlocked desktop
+/// editor surface; extension credential release still uses the URL-authorized
+/// pipe path.
+pub fn copy_login_account_field_inner(
+    state: &mut VaultState,
+    item_id: String,
+    account_id: String,
+    field_name: String,
+) -> Result<CopyOutcome, VaultError> {
+    let now = now_unix_secs();
+    if field_name != "username" && field_name != "password" {
+        return Err(VaultError::InvalidConfig(
+            "account copy supports only username or password".into(),
+        ));
+    }
+
+    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+    let dek = sess.dek.as_slice().to_vec();
+    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
+    let fields = vec![field_name.clone()];
+    let account_fields =
+        db::get_login_account_fields(conn, &dek, &item_id, &fields, Some(account_id.as_str()))?;
+    let value = account_fields
+        .get(&field_name)
+        .ok_or_else(|| VaultError::ItemNotFound {
+            id: format!("{item_id}::{account_id}::{field_name}"),
+        })?
+        .clone();
+
+    guarded_copy_value(state, &value, now)
 }
 
 // ===========================================================================
@@ -850,71 +969,221 @@ pub fn import_vault_inner(
     state.ensure_vault_dir()?;
     let dir = state.vault_dir.clone();
     let active_path = state.active_db_path();
+    let previous_registry = db::read_registry(&dir)?;
+    let backup_path = dir.join(db::BACKUP_FILE);
+    let rollback_backup_path = dir.join("backup.db.import-rollback-tmp");
+    let mut demoted_active = false;
+    let mut preserved_previous_backup = false;
 
     if active_path.exists() {
+        if rollback_backup_path.exists() {
+            std::fs::remove_file(&rollback_backup_path)?;
+        }
+        if backup_path.exists() {
+            std::fs::rename(&backup_path, &rollback_backup_path)?;
+            preserved_previous_backup = true;
+        }
+
         // Demote the current active to backup, enforcing one-backup-max
         // (discards any existing backup first).
-        let reg = db::demote_current_to_backup(&dir)?;
-        debug_assert!(reg.active.is_none());
-    }
-
-    // Write the freshly imported active DB.
-    // `db::open` creates the file if missing and initialises the schema +
-    // verifies the format version. We then overwrite vault_meta and replay the
-    // items with their original per-field ciphertext (no re-seal).
-    let conn = db::open(&active_path)?;
-    let pw_salt = parsed.pw_salt;
-
-    let meta = VaultMeta {
-        db_id: payload.db_id.clone(),
-        pw_salt: pw_salt.to_vec(),
-        mnem_salt: Vec::new(),
-        argon2_m: payload.argon2_m,
-        argon2_t: payload.argon2_t,
-        argon2_p: payload.argon2_p,
-        pw_wrap: payload.pw_wrap.clone(),
-        mnem_wrap: vec![],
-        mnemonic_ack: false,
-        created_at: payload.created_at,
-        fmt_version: db::FMT_VERSION,
-        session_timeout_sec: payload.session_timeout_sec,
-        clipboard_clear_sec: payload.clipboard_clear_sec,
-        idle_lock_enabled: db::DEFAULT_IDLE_LOCK_ENABLED,
-        quick_wrap: vec![],
-        quick_salt: vec![],
-    };
-    db::write_vault_meta(&conn, &meta)?;
-    for item in &payload.items {
-        let raw = db::RawItem {
-            id: item.id.clone(),
-            category: item.category.clone(),
-            created_at: item.created_at,
-            updated_at: item.updated_at,
-            icon_key: item.icon_key.clone(),
-            favorite: item.favorite,
-            fields: item
-                .fields
-                .iter()
-                .map(|f| db::RawField {
-                    name: f.field_name.clone(),
-                    ciphertext: f.ciphertext.clone(),
-                    field_order: f.field_order,
-                })
-                .collect(),
+        let reg = match db::demote_current_to_backup(&dir) {
+            Ok(reg) => reg,
+            Err(err) => {
+                if preserved_previous_backup && rollback_backup_path.exists() {
+                    let _ = std::fs::rename(&rollback_backup_path, &backup_path);
+                }
+                return Err(err.into());
+            }
         };
-        db::import_item_raw(&conn, &raw)?;
+        debug_assert!(reg.active.is_none());
+        demoted_active = true;
     }
 
-    db::set_active(&dir, active_path.clone(), payload.db_id.clone())?;
+    let import_result = (|| -> Result<SessionStatus, VaultError> {
+        #[cfg(test)]
+        maybe_fail_import_after_demote(&dir)?;
 
-    state.conn = Some(conn);
-    state.config = config_from_meta(&meta);
+        // Write the freshly imported active DB.
+        // `db::open` creates the file if missing and initialises the schema +
+        // verifies the format version. We then overwrite vault_meta and replay the
+        // items with their original per-field ciphertext (no re-seal).
+        let conn = db::open(&active_path)?;
+        let pw_salt = parsed.pw_salt;
 
-    // Auto-unlock the freshly-imported vault with the master password that
-    // just decrypted the file. We reopen via the live conn so the rate-limit
-    // counter never sees a failure.
-    let status = unlock_vault_inner(state, &master_password)?;
-    Ok(status)
+        let meta = VaultMeta {
+            db_id: payload.db_id.clone(),
+            pw_salt: pw_salt.to_vec(),
+            mnem_salt: Vec::new(),
+            argon2_m: payload.argon2_m,
+            argon2_t: payload.argon2_t,
+            argon2_p: payload.argon2_p,
+            pw_wrap: payload.pw_wrap.clone(),
+            mnem_wrap: vec![],
+            mnemonic_ack: false,
+            created_at: payload.created_at,
+            fmt_version: db::FMT_VERSION,
+            session_timeout_sec: payload.session_timeout_sec,
+            clipboard_clear_sec: payload.clipboard_clear_sec,
+            idle_lock_enabled: db::DEFAULT_IDLE_LOCK_ENABLED,
+            quick_wrap: vec![],
+            quick_salt: vec![],
+        };
+        db::write_vault_meta(&conn, &meta)?;
+        for item in &payload.items {
+            let raw = db::RawItem {
+                id: item.id.clone(),
+                category: item.category.clone(),
+                created_at: item.created_at,
+                updated_at: item.updated_at,
+                icon_key: item.icon_key.clone(),
+                favorite: item.favorite,
+                fields: item
+                    .fields
+                    .iter()
+                    .map(|f| db::RawField {
+                        name: f.field_name.clone(),
+                        ciphertext: f.ciphertext.clone(),
+                        field_order: f.field_order,
+                    })
+                    .collect(),
+            };
+            db::import_item_raw(&conn, &raw)?;
+        }
+
+        db::set_active(&dir, active_path.clone(), payload.db_id.clone())?;
+
+        state.conn = Some(conn);
+        state.config = config_from_meta(&meta);
+
+        #[cfg(test)]
+        maybe_fail_import_after_set_conn(&dir)?;
+
+        // Auto-unlock the freshly-imported vault with the master password that
+        // just decrypted the file. We reopen via the live conn so the rate-limit
+        // counter never sees a failure.
+        unlock_vault_inner(state, &master_password)
+    })();
+
+    if import_result.is_err() {
+        state.conn = None;
+        if state.session.is_some() || state.idle_locked.is_some() {
+            let _ = crate::session::lock_session(state, LockSessionKind::Full);
+        } else {
+            state.auth_tokens.clear();
+        }
+    }
+
+    if import_result.is_err() && demoted_active {
+        restore_import_demote(
+            &dir,
+            &active_path,
+            &backup_path,
+            &rollback_backup_path,
+            &previous_registry,
+            preserved_previous_backup,
+        )?;
+    } else if import_result.is_err() {
+        restore_failed_empty_import(&dir, &active_path, &previous_registry)?;
+    } else if import_result.is_ok() && preserved_previous_backup {
+        let _ = std::fs::remove_file(&rollback_backup_path);
+    }
+
+    import_result
+}
+
+fn restore_import_demote(
+    dir: &std::path::Path,
+    active_path: &std::path::Path,
+    backup_path: &std::path::Path,
+    rollback_backup_path: &std::path::Path,
+    previous_registry: &db::Registry,
+    preserved_previous_backup: bool,
+) -> Result<(), VaultError> {
+    if active_path.exists() {
+        std::fs::remove_file(active_path)?;
+    }
+    if backup_path.exists() {
+        std::fs::rename(backup_path, active_path)?;
+    }
+    if preserved_previous_backup && rollback_backup_path.exists() {
+        std::fs::rename(rollback_backup_path, backup_path)?;
+    }
+    db::write_registry(dir, previous_registry)?;
+    Ok(())
+}
+
+fn restore_failed_empty_import(
+    dir: &std::path::Path,
+    active_path: &std::path::Path,
+    previous_registry: &db::Registry,
+) -> Result<(), VaultError> {
+    if active_path.exists() {
+        std::fs::remove_file(active_path)?;
+    }
+    db::write_registry(dir, previous_registry)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn maybe_fail_import_after_set_conn(dir: &std::path::Path) -> Result<(), VaultError> {
+    let should_fail = fail_import_after_set_conn_dirs()
+        .lock()
+        .unwrap()
+        .remove(dir);
+    if should_fail {
+        return Err(VaultError::Io(
+            "test failure after import set conn".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn maybe_fail_import_after_demote(dir: &std::path::Path) -> Result<(), VaultError> {
+    let should_fail = fail_import_after_demote_dirs().lock().unwrap().remove(dir);
+    if should_fail {
+        let reg = db::read_registry(dir)?;
+        if reg.active.is_none() && reg.backup.is_some() {
+            return Err(VaultError::Io(
+                "test failure after import demote".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn fail_import_after_set_conn_dirs(
+) -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static DIRS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(test)]
+fn fail_import_after_demote_dirs(
+) -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static DIRS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(test)]
+fn fail_next_import_after_set_conn_for_dir(dir: &std::path::Path) {
+    fail_import_after_set_conn_dirs()
+        .lock()
+        .unwrap()
+        .insert(dir.to_path_buf());
+}
+
+#[cfg(test)]
+fn fail_next_import_after_demote_for_dir(dir: &std::path::Path) {
+    fail_import_after_demote_dirs()
+        .lock()
+        .unwrap()
+        .insert(dir.to_path_buf());
 }
 
 /// `switch_to_backup`. Swaps the active and backup DB files via the
@@ -987,7 +1256,7 @@ pub fn set_quick_pin_inner(
                 .to_vec();
             let quick_salt = session.quick_salt;
             let _ = session;
-            let conn = state.conn().map_err(VaultError::from)?;
+            let conn = state.conn()?;
             db::update_quick_unlock_config(conn, Some(quick_wrap.as_slice()), Some(&quick_salt))?;
             Ok(())
         }
@@ -1015,7 +1284,7 @@ pub fn clear_quick_wrap_inner(
             let session = state.session.as_mut().expect("checked above");
             session.quick_wrap = None;
             session.quick_salt = [0u8; 32];
-            let conn = state.conn().map_err(VaultError::from)?;
+            let conn = state.conn()?;
             db::update_quick_unlock_config(conn, None, None)?;
             Ok(())
         }
@@ -1031,7 +1300,8 @@ pub fn clear_quick_wrap_inner(
 // ===========================================================================
 
 /// Valid selector kinds for match rules.
-const VALID_SELECTOR_KINDS: &[&str] = &["name", "id", "class", "autocomplete", "placeholder", "type"];
+const VALID_SELECTOR_KINDS: &[&str] =
+    &["name", "id", "class", "autocomplete", "placeholder", "type"];
 
 /// Valid field keys in match rules.
 const VALID_FIELD_KEYS: &[&str] = &["username", "password"];
@@ -1304,7 +1574,9 @@ fn hydrate_extension_authorization_cache_best_effort(state: &mut VaultState) {
 }
 
 fn persist_authorized_host(state: &mut VaultState, hostname: &str) -> Result<(), VaultError> {
-    let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = db::normalize_login_url(hostname)
+        .map(|url| url.host)
+        .unwrap_or_else(|| hostname.trim().trim_end_matches('.').to_ascii_lowercase());
     let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
     let dek = sess.dek.as_slice().to_vec();
     let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
@@ -1325,7 +1597,9 @@ pub fn revoke_extension_site_inner(
     state: &mut VaultState,
     hostname: &str,
 ) -> Result<bool, VaultError> {
-    let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = db::normalize_login_url(hostname)
+        .map(|url| url.host)
+        .unwrap_or_else(|| hostname.trim().trim_end_matches('.').to_ascii_lowercase());
     let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
     let dek = sess.dek.as_slice().to_vec();
     let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
@@ -1339,6 +1613,16 @@ pub fn get_authorized_login_fields_inner(
     item_id: &str,
     fields: Vec<String>,
     current_url: &str,
+) -> Result<FieldValues, VaultError> {
+    get_authorized_login_account_fields_inner(state, item_id, fields, current_url, None)
+}
+
+pub fn get_authorized_login_account_fields_inner(
+    state: &mut VaultState,
+    item_id: &str,
+    fields: Vec<String>,
+    current_url: &str,
+    account_id: Option<String>,
 ) -> Result<FieldValues, VaultError> {
     let now = now_unix_secs();
     let normalized = db::normalize_login_url(current_url).ok_or_else(|| {
@@ -1357,7 +1641,7 @@ pub fn get_authorized_login_fields_inner(
         ));
     }
 
-    let result = db::get_login_fields(conn, &dek, item_id, &fields)?;
+    let result = db::get_login_account_fields(conn, &dek, item_id, &fields, account_id.as_deref())?;
     bump_activity(state, now);
     Ok(FieldValues { fields: result })
 }
@@ -1415,18 +1699,8 @@ pub fn authorize_extension_domain_inner(
 }
 
 // ===========================================================================
-// Extension services (Slice D — search + get_fields commands)
+// Extension services (authorized search + get_fields paths)
 // ===========================================================================
-
-/// `search_logins_by_hostname`. Requires an unlocked session (needs DEK to
-/// decrypt the url field). Scans all login items and returns matching
-/// suggestions with decrypted titles and match_rules.
-pub fn search_logins_by_hostname_inner(
-    state: &mut VaultState,
-    hostname: &str,
-) -> Result<Vec<LoginSuggestion>, VaultError> {
-    search_logins_by_url_inner(state, hostname)
-}
 
 pub fn search_logins_by_url_inner(
     state: &mut VaultState,
@@ -1444,24 +1718,146 @@ pub fn search_logins_by_url_inner(
             id: item.id,
             title: item.title,
             match_rules: item.match_rules,
+            accounts: item
+                .accounts
+                .into_iter()
+                .map(map_login_account_summary)
+                .collect(),
         })
         .collect())
 }
 
-/// `get_login_fields_by_id`. Decrypts only the requested fields for a single
-/// item and returns them as a `FieldValues` map. Requires unlocked session.
-pub fn get_login_fields_inner(
-    state: &mut VaultState,
-    item_id: &str,
-    fields: Vec<String>,
-) -> Result<FieldValues, VaultError> {
-    let now = now_unix_secs();
-    let sess = state.session.as_ref().ok_or(VaultError::Locked)?;
+fn map_pipe_login_suggestion(item: db::LoginSuggestion) -> pipe_server::LoginSuggestion {
+    pipe_server::LoginSuggestion {
+        id: item.id,
+        title: item.title,
+        match_rules: item.match_rules,
+        accounts: item
+            .accounts
+            .into_iter()
+            .map(|account| pipe_server::LoginAccountSummary {
+                account_id: account.account_id,
+                username: account.username,
+                is_primary: account.is_primary,
+            })
+            .collect(),
+    }
+}
+
+fn handle_pipe_query<F>(
+    state: &VaultState,
+    current_url: &str,
+    emit_auth_request: F,
+) -> pipe_server::BridgeResponse
+where
+    F: FnOnce(String, String),
+{
+    use crate::pipe_server::BridgeResponse;
+
+    let current_host = match crate::db::normalize_login_url(current_url) {
+        Some(url) => url.host,
+        None => current_url
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+    };
+    let sess = match state.session.as_ref() {
+        Some(sess) => sess,
+        None => {
+            return BridgeResponse::Error {
+                message: "Vault locked".into(),
+            };
+        }
+    };
     let dek = sess.dek.as_slice().to_vec();
-    let conn = state.conn.as_ref().ok_or(VaultError::Locked)?;
-    let result = db::get_login_fields(conn, &dek, item_id, &fields)?;
-    bump_activity(state, now);
-    Ok(FieldValues { fields: result })
+    let conn = match state.conn.as_ref() {
+        Some(c) => c,
+        None => {
+            return BridgeResponse::Error {
+                message: "No database connection".into(),
+            };
+        }
+    };
+
+    match crate::db::search_by_url(conn, &dek, current_url) {
+        Ok(items) => {
+            if !items.is_empty() && !state.auth_tokens.contains_key(&current_host) {
+                let item_title = items[0].title.clone();
+                emit_auth_request(current_host, item_title);
+                return BridgeResponse::AuthResult { authorized: false };
+            }
+
+            BridgeResponse::QueryResult {
+                items: items.into_iter().map(map_pipe_login_suggestion).collect(),
+            }
+        }
+        Err(e) => BridgeResponse::Error {
+            message: format!("query error: {e}"),
+        },
+    }
+}
+
+fn handle_pipe_authorize(
+    state: &mut VaultState,
+    hostname: &str,
+    pin: &str,
+) -> (pipe_server::BridgeResponse, bool, Option<u64>) {
+    use crate::pipe_server::BridgeResponse;
+
+    let sess = match state.session.as_ref() {
+        Some(sess) => sess,
+        None => {
+            return (
+                BridgeResponse::Error {
+                    message: "Vault locked".into(),
+                },
+                false,
+                None,
+            );
+        }
+    };
+
+    let quick_wrap = match &sess.quick_wrap {
+        Some(w) => w.clone(),
+        None => {
+            return (
+                BridgeResponse::Error {
+                    message: "Configurar PIN rápido en la app antes de usar la extensión.".into(),
+                },
+                false,
+                None,
+            );
+        }
+    };
+
+    let quick_salt = sess.quick_salt;
+    let authorized = match crate::crypto::derive_quick_kek(pin.as_bytes(), &quick_salt) {
+        Ok(quick_kek) => {
+            crate::crypto::unwrap_dek(quick_wrap.as_slice(), quick_kek.as_slice()).is_ok()
+        }
+        Err(_) => false,
+    };
+
+    if authorized {
+        if let Err(e) = persist_authorized_host(state, hostname) {
+            return (
+                BridgeResponse::Error {
+                    message: format!("authorization persistence error: {e}"),
+                },
+                false,
+                None,
+            );
+        }
+        state.quick_failure.reset();
+        (BridgeResponse::AuthResult { authorized: true }, true, None)
+    } else {
+        let delay = state.quick_failure.record_failure();
+        (
+            BridgeResponse::AuthResult { authorized: false },
+            false,
+            Some(delay),
+        )
+    }
 }
 
 // ===========================================================================
@@ -1481,7 +1877,7 @@ pub fn start_pipe_server(
     vault_arc: std::sync::Arc<std::sync::Mutex<crate::session::VaultState>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), VaultError> {
-    use crate::pipe_server::{BridgeRequest, BridgeResponse, DispatchFn, LoginSuggestion};
+    use crate::pipe_server::{BridgeRequest, BridgeResponse, DispatchFn};
 
     let token = pipe_server::ensure_nm_token(&state.vault_dir)
         .map_err(|e| VaultError::Io(e.to_string()))?;
@@ -1491,79 +1887,37 @@ pub fn start_pipe_server(
             let s = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
             match request {
                 BridgeRequest::Ping => BridgeResponse::Pong,
-                BridgeRequest::Query { hostname } => {
-                    let current_host = match crate::db::normalize_login_url(&hostname) {
-                        Some(url) => url.host,
-                        None => hostname.trim().trim_end_matches('.').to_ascii_lowercase(),
-                    };
-                    // Require unlocked session (DEK is needed to decrypt url field)
-                    let sess = match s.session.as_ref() {
-                        Some(sess) => sess,
-                        None => {
-                            return BridgeResponse::Error {
-                                message: "Vault locked".into(),
-                            };
-                        }
-                    };
-                    let dek = sess.dek.as_slice().to_vec();
-                    let conn = match s.conn.as_ref() {
-                        Some(c) => c,
-                        None => {
-                            return BridgeResponse::Error {
-                                message: "No database connection".into(),
-                            };
-                        }
-                    };
-                    match crate::db::search_by_url(conn, &dek, &hostname) {
-                        Ok(items) => {
-                            // --- Slice G: PIN-per-domain auth check ---
-                            // If we found matching items but the hostname is not
-                            // authorized, emit the auth-request event and return
-                            // AuthResult instead of QueryResult.
-                            if !items.is_empty() && !s.auth_tokens.contains_key(&current_host) {
-                                // Drop the lock before emitting event (event emission
-                                // shouldn't hold the mutex)
-                                let item_title = items[0].title.clone();
-                                drop(s);
-
-                                let _ = app_handle.emit(
-                                    crate::EVENT_EXTERNAL_AUTH_REQUEST,
-                                    crate::ExternalAuthRequestPayload {
-                                        hostname: current_host.clone(),
-                                        item_title,
-                                    },
-                                );
-
-                                return BridgeResponse::AuthResult { authorized: false };
-                            }
-
-                            let suggestions: Vec<LoginSuggestion> = items
-                                .into_iter()
-                                .map(|item| LoginSuggestion {
-                                    id: item.id,
-                                    title: item.title,
-                                    match_rules: item.match_rules,
-                                })
-                                .collect();
-                            BridgeResponse::QueryResult { items: suggestions }
-                        }
-                        Err(e) => BridgeResponse::Error {
-                            message: format!("query error: {e}"),
-                        },
+                BridgeRequest::Query { current_url } => {
+                    let mut auth_request = None;
+                    let response = handle_pipe_query(&s, &current_url, |hostname, item_title| {
+                        auth_request = Some((hostname, item_title));
+                    });
+                    drop(s);
+                    if let Some((hostname, item_title)) = auth_request {
+                        let _ = app_handle.emit(
+                            crate::EVENT_EXTERNAL_AUTH_REQUEST,
+                            crate::ExternalAuthRequestPayload {
+                                hostname,
+                                item_title,
+                            },
+                        );
                     }
+                    response
                 }
                 BridgeRequest::GetFields {
                     item_id,
                     fields: requested_fields,
                     current_url,
+                    account_id,
                 } => {
                     drop(s);
                     let mut s2 = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
-                    match get_authorized_login_fields_inner(
+                    match get_authorized_login_account_fields_inner(
                         &mut s2,
                         &item_id,
                         requested_fields,
                         &current_url,
+                        account_id,
                     ) {
                         Ok(values) => BridgeResponse::FieldValues {
                             fields: values.fields,
@@ -1574,69 +1928,29 @@ pub fn start_pipe_server(
                     }
                 }
                 BridgeRequest::Authorize { hostname, pin } => {
-                    // Pipe-level authorize: extension can send PIN directly through
-                    // the NM host bridge for authorization.
-                    let sess = match s.session.as_ref() {
-                        Some(sess) => sess,
-                        None => {
-                            return BridgeResponse::Error {
-                                message: "Vault locked".into(),
-                            };
-                        }
-                    };
-
-                    let quick_wrap = match &sess.quick_wrap {
-                        Some(w) => w,
-                        None => {
-                            return BridgeResponse::Error {
-                                message:
-                                    "Configurar PIN rápido en la app antes de usar la extensión."
-                                        .into(),
-                            };
-                        }
-                    };
-
-                    let quick_salt = sess.quick_salt;
-                    // Drop the session borrow before derive_quick_kek (which needs &[u8])
-                    let wrap_bytes = quick_wrap.clone();
-                    let _ = sess;
-                    // We need to re-lock for mutation. Use the vault_arc.
                     drop(s);
-
-                    let authorized =
-                        match crate::crypto::derive_quick_kek(pin.as_bytes(), &quick_salt) {
-                            Ok(quick_kek) => crate::crypto::unwrap_dek(
-                                wrap_bytes.as_slice(),
-                                quick_kek.as_slice(),
-                            )
-                            .is_ok(),
-                            Err(_) => false,
-                        };
-
-                    // Re-lock to mutate state
-                    {
+                    let (response, emit_authorized, delay_ms) = {
                         let mut s2 = vault_arc.lock().unwrap_or_else(|p| p.into_inner());
-                        if authorized {
-                            if let Err(e) = persist_authorized_host(&mut s2, &hostname) {
-                                return BridgeResponse::Error {
-                                    message: format!("authorization persistence error: {e}"),
-                                };
-                            }
-                            s2.quick_failure.reset();
+                        handle_pipe_authorize(&mut s2, &hostname, &pin)
+                    };
 
-                            let _ = app_handle.emit(
-                                crate::EVENT_EXTERNAL_AUTHORIZED,
-                                crate::ExternalAuthRequestPayload {
-                                    hostname: hostname.clone(),
-                                    item_title: String::new(),
-                                },
-                            );
-                        } else {
-                            s2.quick_failure.record_failure();
+                    if let Some(delay_ms) = delay_ms {
+                        if delay_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                         }
                     }
 
-                    BridgeResponse::AuthResult { authorized }
+                    if emit_authorized {
+                        let _ = app_handle.emit(
+                            crate::EVENT_EXTERNAL_AUTHORIZED,
+                            crate::ExternalAuthRequestPayload {
+                                hostname: hostname.clone(),
+                                item_title: String::new(),
+                            },
+                        );
+                    }
+
+                    response
                 }
             }
         });
@@ -1654,7 +1968,7 @@ mod tests {
     use crate::crypto::Argon2Params;
     use crate::session::LockKind;
     use rusqlite::Connection;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     struct TestDir(std::path::PathBuf);
 
     impl TestDir {
@@ -1685,6 +1999,31 @@ mod tests {
             Ok(String::new())
         }
         fn clear(&self) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingClipboard {
+        text: Mutex<String>,
+    }
+
+    impl RecordingClipboard {
+        fn current_text(&self) -> String {
+            self.text.lock().unwrap().clone()
+        }
+    }
+
+    impl ClipboardBackend for RecordingClipboard {
+        fn set_text(&self, text: &str) -> Result<(), ClipboardError> {
+            *self.text.lock().unwrap() = text.to_string();
+            Ok(())
+        }
+        fn get_text(&self) -> Result<String, ClipboardError> {
+            Ok(self.current_text())
+        }
+        fn clear(&self) -> Result<(), ClipboardError> {
+            self.text.lock().unwrap().clear();
             Ok(())
         }
     }
@@ -2056,7 +2395,7 @@ mod tests {
 
         let id = create_login_with_fields(&mut state, vec![("match_rules", MATCH_RULES_JSON)]);
 
-        let detail = get_item_inner(&mut state, id).unwrap();
+        let detail = get_item_inner(&mut state, id.clone()).unwrap();
         let mr = detail.fields.get("match_rules");
         assert!(
             mr.is_some(),
@@ -2078,7 +2417,7 @@ mod tests {
 
         let id = create_login_with_fields(&mut state, vec![]);
 
-        let detail = get_item_inner(&mut state, id).unwrap();
+        let detail = get_item_inner(&mut state, id.clone()).unwrap();
         assert!(
             !detail.fields.contains_key("match_rules"),
             "match_rules key must be absent when not provided"
@@ -2103,7 +2442,7 @@ mod tests {
         assert_eq!(state.lock_kind(), LockKind::Unlocked);
 
         // Verify match_rules survived
-        let detail = get_item_inner(&mut state, id).unwrap();
+        let detail = get_item_inner(&mut state, id.clone()).unwrap();
         let mr = detail.fields.get("match_rules");
         assert!(mr.is_some(), "match_rules must survive lock/unlock");
         assert_eq!(
@@ -2154,6 +2493,188 @@ mod tests {
             mr.unwrap(),
             MATCH_RULES_JSON,
             "match_rules JSON must survive export/import"
+        );
+    }
+
+    #[test]
+    fn import_failure_after_demote_restores_previous_active() {
+        let pw = "correct horse battery staple";
+        let export_dir = TestDir::new();
+        let mut exported_state =
+            VaultState::new(export_dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(&mut exported_state, pw, &fast_params()).unwrap();
+        create_login_with_fields(&mut exported_state, vec![("title", "Prepared Import")]);
+        let export_path = export_dir.path().join("prepared.vault");
+        export_vault_inner(
+            &mut exported_state,
+            export_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        )
+        .unwrap();
+
+        let replacement_dir = TestDir::new();
+        let mut replacement_state = VaultState::new(
+            replacement_dir.path().to_path_buf(),
+            Arc::new(TestClipboard),
+        );
+        setup_vault_with_params(&mut replacement_state, pw, &fast_params()).unwrap();
+        create_login_with_fields(&mut replacement_state, vec![("title", "Current Active")]);
+        let replacement_export_path = replacement_dir.path().join("replacement.vault");
+        export_vault_inner(
+            &mut replacement_state,
+            replacement_export_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        )
+        .unwrap();
+
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(&mut state, pw, &fast_params()).unwrap();
+        create_login_with_fields(&mut state, vec![("title", "Original Backup")]);
+
+        import_vault_inner(
+            &mut state,
+            replacement_export_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        )
+        .unwrap();
+        let registry_before_failed_import = db::read_registry(dir.path()).unwrap();
+        assert!(registry_before_failed_import.active.is_some());
+        assert!(registry_before_failed_import.backup.is_some());
+
+        fail_next_import_after_demote_for_dir(dir.path());
+        let result = import_vault_inner(
+            &mut state,
+            export_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        );
+
+        assert!(
+            result.is_err(),
+            "injected post-demote failure must fail import"
+        );
+        let registry_after_failed_import = db::read_registry(dir.path()).unwrap();
+        assert_eq!(registry_after_failed_import, registry_before_failed_import);
+        assert!(dir.path().join(db::ACTIVE_FILE).exists());
+        assert!(dir.path().join(db::BACKUP_FILE).exists());
+
+        unlock_vault_inner(&mut state, pw).unwrap();
+        let active_items =
+            search_items_inner(&mut state, None, "Current Active".to_string()).unwrap();
+        assert_eq!(active_items.len(), 1, "previous active must remain active");
+
+        switch_to_backup_inner(&mut state).unwrap();
+        unlock_vault_inner(&mut state, pw).unwrap();
+        let backup_items =
+            search_items_inner(&mut state, None, "Original Backup".to_string()).unwrap();
+        assert_eq!(
+            backup_items.len(),
+            1,
+            "previous backup must remain recoverable"
+        );
+    }
+
+    #[test]
+    fn import_failure_after_setting_imported_conn_closes_conn_before_rollback() {
+        let pw = "correct horse battery staple";
+        let import_dir = TestDir::new();
+        let mut import_state =
+            VaultState::new(import_dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(&mut import_state, pw, &fast_params()).unwrap();
+        create_login_with_fields(&mut import_state, vec![("title", "Imported")]);
+        let import_path = import_dir.path().join("import.vault");
+        export_vault_inner(
+            &mut import_state,
+            import_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        )
+        .unwrap();
+
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(&mut state, pw, &fast_params()).unwrap();
+        create_login_with_fields(&mut state, vec![("title", "Original Active")]);
+        let registry_before_failed_import = db::read_registry(dir.path()).unwrap();
+
+        fail_next_import_after_set_conn_for_dir(dir.path());
+        let result = import_vault_inner(
+            &mut state,
+            import_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        );
+
+        assert!(
+            result.is_err(),
+            "injected post-conn failure must fail import"
+        );
+        assert!(
+            state.conn.is_none(),
+            "rollback must not keep imported DB open"
+        );
+        assert!(
+            state.session.is_none(),
+            "rollback must not keep imported session"
+        );
+        assert_eq!(
+            db::read_registry(dir.path()).unwrap(),
+            registry_before_failed_import
+        );
+
+        unlock_vault_inner(&mut state, pw).unwrap();
+        let items = search_items_inner(&mut state, None, "Original Active".to_string()).unwrap();
+        assert_eq!(items.len(), 1, "previous active must remain active");
+    }
+
+    #[test]
+    fn import_failure_into_empty_vault_removes_partial_active() {
+        let pw = "correct horse battery staple";
+        let import_dir = TestDir::new();
+        let mut import_state =
+            VaultState::new(import_dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(&mut import_state, pw, &fast_params()).unwrap();
+        create_login_with_fields(&mut import_state, vec![("title", "Imported")]);
+        let import_path = import_dir.path().join("import.vault");
+        export_vault_inner(
+            &mut import_state,
+            import_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        )
+        .unwrap();
+
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        let registry_before_failed_import = db::read_registry(dir.path()).unwrap();
+
+        fail_next_import_after_set_conn_for_dir(dir.path());
+        let result = import_vault_inner(
+            &mut state,
+            import_path.to_string_lossy().to_string(),
+            pw.to_string(),
+        );
+
+        assert!(
+            result.is_err(),
+            "injected post-conn failure must fail import"
+        );
+        assert!(
+            state.conn.is_none(),
+            "failed empty import must not keep imported DB open"
+        );
+        assert!(
+            state.session.is_none(),
+            "failed empty import must not keep imported session"
+        );
+        assert!(
+            !dir.path().join(db::ACTIVE_FILE).exists(),
+            "failed empty import must remove partial active.db"
+        );
+        assert_eq!(
+            db::read_registry(dir.path()).unwrap(),
+            registry_before_failed_import
+        );
+        assert!(
+            !state.is_setup(),
+            "failed empty import must leave vault empty"
         );
     }
 
@@ -2416,6 +2937,391 @@ mod tests {
             fields.fields.get("password").map(String::as_str),
             Some("s3cret")
         );
+    }
+
+    #[test]
+    fn create_and_update_login_reject_malformed_accounts_without_partial_persistence() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(&mut state, "correct horse battery staple", &fast_params())
+            .unwrap();
+
+        let mut create_fields: HashMap<String, String> = [
+            ("title".to_string(), "Bad".to_string()),
+            ("url".to_string(), "https://example.com".to_string()),
+            ("username".to_string(), "primary@example.com".to_string()),
+            ("password".to_string(), "secret-primary".to_string()),
+            (db::FIELD_ACCOUNTS.to_string(), "not-json".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(create_item_inner(
+            &mut state,
+            db::CATEGORY_LOGIN.to_string(),
+            create_fields.clone()
+        )
+        .is_err());
+        assert!(
+            list_items_inner(&mut state, Some(db::CATEGORY_LOGIN.to_string()))
+                .unwrap()
+                .is_empty()
+        );
+
+        create_fields.insert(
+            db::FIELD_ACCOUNTS.to_string(),
+            r#"{"version":1,"accounts":[]}"#.to_string(),
+        );
+        let id =
+            create_item_inner(&mut state, db::CATEGORY_LOGIN.to_string(), create_fields).unwrap();
+
+        let mut update_fields = HashMap::new();
+        update_fields.insert(
+            db::FIELD_ACCOUNTS.to_string(),
+            r#"{"version":1,"accounts":[{"id":"primary","username":"u","password":"p"}]}"#
+                .to_string(),
+        );
+        assert!(update_item_inner(&mut state, id.clone(), update_fields).is_err());
+        let detail = get_item_inner(&mut state, id.clone()).unwrap();
+        assert_eq!(
+            detail.fields.get(db::FIELD_ACCOUNTS).map(String::as_str),
+            Some(r#"{"version":1,"accounts":[]}"#)
+        );
+
+        let mut unknown_field_update = HashMap::new();
+        unknown_field_update.insert(
+            db::FIELD_ACCOUNTS.to_string(),
+            r#"{"version":1,"accounts":[{"id":"acct-1","username":"work@example.com","password":"secret-work","label":"Work"}]}"#
+                .to_string(),
+        );
+        assert!(update_item_inner(&mut state, id.clone(), unknown_field_update).is_err());
+        let detail = get_item_inner(&mut state, id.clone()).unwrap();
+        assert_eq!(
+            detail.fields.get(db::FIELD_ACCOUNTS).map(String::as_str),
+            Some(r#"{"version":1,"accounts":[]}"#)
+        );
+    }
+
+    #[test]
+    fn login_create_requires_primary_username_and_password_without_accounts_blob() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(&mut state, "correct horse battery staple", &fast_params())
+            .unwrap();
+
+        let missing_username: HashMap<String, String> = [
+            ("title".to_string(), "Missing username".to_string()),
+            ("url".to_string(), "https://example.com".to_string()),
+            ("password".to_string(), "secret-primary".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(matches!(
+            create_item_inner(&mut state, db::CATEGORY_LOGIN.to_string(), missing_username),
+            Err(VaultError::InvalidConfig(message)) if message.contains("Login username is required")
+        ));
+
+        let empty_password: HashMap<String, String> = [
+            ("title".to_string(), "Empty password".to_string()),
+            ("url".to_string(), "https://example.com".to_string()),
+            ("username".to_string(), "primary@example.com".to_string()),
+            ("password".to_string(), "   ".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(matches!(
+            create_item_inner(&mut state, db::CATEGORY_LOGIN.to_string(), empty_password),
+            Err(VaultError::InvalidConfig(message)) if message.contains("Login password is required")
+        ));
+
+        assert!(
+            list_items_inner(&mut state, Some(db::CATEGORY_LOGIN.to_string()))
+                .unwrap()
+                .is_empty(),
+            "invalid primary-only creates must not persist partial Login items"
+        );
+    }
+
+    #[test]
+    fn login_update_rejects_empty_primary_username_without_accounts_blob() {
+        let (mut state, item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+
+        let mut update_fields = HashMap::new();
+        update_fields.insert("username".to_string(), "   ".to_string());
+
+        assert!(matches!(
+            update_item_inner(&mut state, item_id.clone(), update_fields),
+            Err(VaultError::InvalidConfig(message)) if message.contains("Login username is required")
+        ));
+        let detail = get_item_inner(&mut state, item_id).unwrap();
+        assert_eq!(
+            detail.fields.get("username").map(String::as_str),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn login_account_validation_trims_for_empty_checks_without_normalizing_persisted_values() {
+        let dir = TestDir::new();
+        let mut state = VaultState::new(dir.path().to_path_buf(), Arc::new(TestClipboard));
+        setup_vault_with_params(&mut state, "correct horse battery staple", &fast_params())
+            .unwrap();
+
+        let accounts = r#"{"version":1,"accounts":[{"id":"acct-1","username":" work@example.com ","password":" secret-work "}]}"#;
+        let fields: HashMap<String, String> = [
+            ("title".to_string(), "Example".to_string()),
+            ("url".to_string(), "https://example.com".to_string()),
+            ("username".to_string(), " primary@example.com ".to_string()),
+            ("password".to_string(), " secret-primary ".to_string()),
+            (db::FIELD_ACCOUNTS.to_string(), accounts.to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let id = create_item_inner(&mut state, db::CATEGORY_LOGIN.to_string(), fields).unwrap();
+        let detail = get_item_inner(&mut state, id).unwrap();
+        assert_eq!(
+            detail.fields.get("username").map(String::as_str),
+            Some(" primary@example.com ")
+        );
+        assert_eq!(
+            detail.fields.get("password").map(String::as_str),
+            Some(" secret-primary ")
+        );
+        assert_eq!(
+            detail.fields.get(db::FIELD_ACCOUNTS).map(String::as_str),
+            Some(accounts)
+        );
+    }
+
+    #[test]
+    fn authorized_account_release_enforces_selection_url_authorization_and_field_allow_list() {
+        let (mut state, item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+        let accounts = r#"{"version":1,"accounts":[{"id":"acct-1","username":"work@example.com","password":"secret-work"}]}"#;
+        let mut fields = HashMap::new();
+        fields.insert(db::FIELD_ACCOUNTS.to_string(), accounts.to_string());
+        update_item_inner(&mut state, item_id.clone(), fields).unwrap();
+
+        let requested = vec!["username".to_string(), "password".to_string()];
+        let denied = get_authorized_login_account_fields_inner(
+            &mut state,
+            &item_id,
+            requested.clone(),
+            "https://github.com/login",
+            Some("acct-1".to_string()),
+        );
+        assert!(
+            denied.is_err(),
+            "missing site authorization must fail closed"
+        );
+
+        authorize_extension_domain_inner(&mut state, "github.com", "123456").unwrap();
+        assert!(get_authorized_login_account_fields_inner(
+            &mut state,
+            &item_id,
+            requested.clone(),
+            "https://github.com/settings",
+            Some("acct-1".to_string())
+        )
+        .is_err());
+        assert!(get_authorized_login_account_fields_inner(
+            &mut state,
+            &item_id,
+            requested.clone(),
+            "https://github.com/login",
+            None
+        )
+        .is_err());
+        assert!(get_authorized_login_account_fields_inner(
+            &mut state,
+            &item_id,
+            requested.clone(),
+            "https://github.com/login",
+            Some("missing".to_string())
+        )
+        .is_err());
+        assert!(get_authorized_login_account_fields_inner(
+            &mut state,
+            &item_id,
+            vec!["notes".to_string()],
+            "https://github.com/login",
+            Some("acct-1".to_string())
+        )
+        .is_err());
+
+        let note_fields: HashMap<String, String> = [("title".to_string(), "Note".to_string())]
+            .into_iter()
+            .collect();
+        let note_id = create_item_inner(&mut state, db::CATEGORY_NOTE.to_string(), note_fields)
+            .expect("note setup must succeed");
+        assert!(get_authorized_login_account_fields_inner(
+            &mut state,
+            &note_id,
+            requested.clone(),
+            "https://github.com/login",
+            Some("acct-1".to_string())
+        )
+        .is_err());
+
+        let selected = get_authorized_login_account_fields_inner(
+            &mut state,
+            &item_id,
+            requested,
+            "https://github.com/login",
+            Some("acct-1".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            selected.fields.get("username").map(String::as_str),
+            Some("work@example.com")
+        );
+        assert_eq!(
+            selected.fields.get("password").map(String::as_str),
+            Some("secret-work")
+        );
+
+        let mut removed_fields = HashMap::new();
+        removed_fields.insert(
+            db::FIELD_ACCOUNTS.to_string(),
+            r#"{"version":1,"accounts":[]}"#.to_string(),
+        );
+        update_item_inner(&mut state, item_id.clone(), removed_fields).unwrap();
+        assert!(get_authorized_login_account_fields_inner(
+            &mut state,
+            &item_id,
+            vec!["username".to_string(), "password".to_string()],
+            "https://github.com/login",
+            Some("acct-1".to_string())
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn copy_login_account_field_uses_guarded_clipboard_for_selected_secondary_field() {
+        let dir = TestDir::new();
+        let clipboard = Arc::new(RecordingClipboard::default());
+        let mut state = VaultState::new(dir.path().to_path_buf(), clipboard.clone());
+        setup_vault_with_params(&mut state, "correct horse battery staple", &fast_params())
+            .unwrap();
+        let accounts = r#"{"version":1,"accounts":[{"id":"acct-1","username":"work@example.com","password":"secret-work"}]}"#;
+        let fields: HashMap<String, String> = [
+            ("title".to_string(), "GitHub".to_string()),
+            ("url".to_string(), "https://github.com".to_string()),
+            ("username".to_string(), "alice".to_string()),
+            ("password".to_string(), "s3cret".to_string()),
+            (db::FIELD_ACCOUNTS.to_string(), accounts.to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let item_id =
+            create_item_inner(&mut state, db::CATEGORY_LOGIN.to_string(), fields).unwrap();
+
+        let outcome = copy_login_account_field_inner(
+            &mut state,
+            item_id.clone(),
+            "acct-1".to_string(),
+            "password".to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(clipboard.current_text(), "secret-work");
+        assert_eq!(outcome.clear_after_secs, state.config.clipboard_clear_sec);
+        assert!(copy_login_account_field_inner(
+            &mut state,
+            item_id,
+            "acct-1".to_string(),
+            db::FIELD_ACCOUNTS.to_string(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn direct_search_login_suggestions_include_username_only_account_summaries() {
+        let (mut state, item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+        let accounts = r#"{"version":1,"accounts":[{"id":"acct-1","username":"work@example.com","password":"secret-work"}]}"#;
+        let mut fields = HashMap::new();
+        fields.insert(db::FIELD_ACCOUNTS.to_string(), accounts.to_string());
+        update_item_inner(&mut state, item_id, fields).unwrap();
+
+        let suggestions =
+            search_logins_by_url_inner(&mut state, "https://github.com/login").unwrap();
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].accounts.len(), 2);
+        assert_eq!(
+            suggestions[0].accounts[0].account_id,
+            db::PRIMARY_ACCOUNT_ID
+        );
+        assert_eq!(suggestions[0].accounts[0].username, "alice");
+        assert_eq!(suggestions[0].accounts[1].username, "work@example.com");
+        assert!(suggestions.iter().all(|suggestion| suggestion
+            .accounts
+            .iter()
+            .all(|account| account.username != "secret-work")));
+    }
+
+    #[test]
+    fn pipe_query_auth_gate_hides_account_summaries_until_site_authorized() {
+        let (mut state, item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+        let accounts = r#"{"version":1,"accounts":[{"id":"acct-1","username":"work@example.com","password":"secret-work"}]}"#;
+        let mut fields = HashMap::new();
+        fields.insert(db::FIELD_ACCOUNTS.to_string(), accounts.to_string());
+        update_item_inner(&mut state, item_id, fields).unwrap();
+
+        let mut auth_preview = None;
+        let denied = handle_pipe_query(
+            &state,
+            "https://github.com/login",
+            |hostname, item_title| {
+                auth_preview = Some((hostname, item_title));
+            },
+        );
+        assert!(matches!(
+            denied,
+            pipe_server::BridgeResponse::AuthResult { authorized: false }
+        ));
+        assert_eq!(
+            auth_preview,
+            Some(("github.com".to_string(), "GitHub Personal".to_string()))
+        );
+
+        authorize_extension_domain_inner(&mut state, "github.com", "123456").unwrap();
+        let allowed = handle_pipe_query(&state, "https://github.com/login", |_, _| {
+            panic!("authorized query must not request preview authorization")
+        });
+        match allowed {
+            pipe_server::BridgeResponse::QueryResult { items } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].accounts.len(), 2);
+                assert_eq!(items[0].accounts[0].account_id, db::PRIMARY_ACCOUNT_ID);
+                assert_eq!(items[0].accounts[1].account_id, "acct-1");
+                assert_eq!(items[0].accounts[1].username, "work@example.com");
+            }
+            other => panic!("expected QueryResult after authorization, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipe_authorize_wrong_quick_pin_enforces_backoff_delay() {
+        let (mut state, _item_id) = setup_unlocked_with_login("123456", "https://github.com/login");
+
+        let (first, emitted, first_delay) =
+            handle_pipe_authorize(&mut state, "github.com", "999999");
+        assert!(matches!(
+            first,
+            pipe_server::BridgeResponse::AuthResult { authorized: false }
+        ));
+        assert!(!emitted);
+        assert_eq!(first_delay, Some(250));
+        assert_eq!(state.quick_failure.consecutive_failures, 1);
+        assert!(!state.auth_tokens.contains_key("github.com"));
+
+        let (second, emitted, second_delay) =
+            handle_pipe_authorize(&mut state, "github.com", "999999");
+        assert!(matches!(
+            second,
+            pipe_server::BridgeResponse::AuthResult { authorized: false }
+        ));
+        assert!(!emitted);
+        assert_eq!(second_delay, Some(500));
+        assert_eq!(state.quick_failure.consecutive_failures, 2);
     }
 
     #[test]

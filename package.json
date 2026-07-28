@@ -7,6 +7,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:nm-host:release": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-nm-host-release.ps1",
+    "build:tauri": "npm run build && npm run build:nm-host:release",
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",

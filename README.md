@@ -147,7 +147,20 @@ Para generar instaladores:
 npm run tauri build
 ```
 
-Cuando pruebes una instalación de release, registra el host nativo de release:
+El build de release prepara automáticamente el sidecar del Native Messaging Host:
+
+- Compila `vault-nm-host.exe` en modo release.
+- Copia el binario actual a
+  `src-tauri/binaries/vault-nm-host-x86_64-pc-windows-msvc.exe`, que es la ruta
+  que Tauri empaqueta desde `bundle.externalBin`.
+- Mantiene intacto el build del frontend antes de empaquetar.
+
+La instalación ya instalada solo recibe el host nativo actualizado después de
+instalar el nuevo MSI o NSIS generado. Si solo recompilas el repo pero no
+instalas el nuevo paquete, Chrome/Firefox puede seguir ejecutando el host viejo.
+
+Para pruebas manuales fuera del instalador, puedes registrar explícitamente el
+host nativo de release:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "C:\projectjs\vault\src-tauri\target\release\vault-nm-host.exe"

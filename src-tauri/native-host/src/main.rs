@@ -109,7 +109,7 @@ fn request_to_bridge(req: &protocol::NmRequest) -> Result<BridgeRequest, NmError
                 .clone()
                 .ok_or_else(|| NmError::MissingField("hostname".into()))?;
             Ok(BridgeRequest::Query {
-                hostname: req.url.clone().unwrap_or(hostname),
+                current_url: req.url.clone().unwrap_or(hostname),
             })
         }
         "get_fields" => {
@@ -126,6 +126,7 @@ fn request_to_bridge(req: &protocol::NmRequest) -> Result<BridgeRequest, NmError
                 item_id,
                 fields,
                 current_url,
+                account_id: req.account_id.clone(),
             })
         }
         "authorize" => {
@@ -155,6 +156,15 @@ fn bridge_to_nm_response(response: BridgeResponse, request_id: Option<String>) -
                     id: item.id,
                     title: item.title,
                     match_rules: item.match_rules,
+                    accounts: item
+                        .accounts
+                        .into_iter()
+                        .map(|account| protocol::LoginAccountSummaryDto {
+                            account_id: account.account_id,
+                            username: account.username,
+                            is_primary: account.is_primary,
+                        })
+                        .collect(),
                 })
                 .collect(),
         },
@@ -324,12 +334,13 @@ mod tests {
             url: None,
             id: None,
             fields: None,
+            account_id: None,
             pin: None,
             request_id: None,
         };
         let bridge = request_to_bridge(&req).unwrap();
         match bridge {
-            BridgeRequest::Query { hostname } => assert_eq!(hostname, "github.com"),
+            BridgeRequest::Query { current_url } => assert_eq!(current_url, "github.com"),
             other => panic!("expected Query, got {other:?}"),
         }
     }
@@ -342,13 +353,14 @@ mod tests {
             url: Some("https://github.com/login?next=/settings".into()),
             id: None,
             fields: None,
+            account_id: None,
             pin: None,
             request_id: None,
         };
         let bridge = request_to_bridge(&req).unwrap();
         match bridge {
-            BridgeRequest::Query { hostname } => {
-                assert_eq!(hostname, "https://github.com/login?next=/settings")
+            BridgeRequest::Query { current_url } => {
+                assert_eq!(current_url, "https://github.com/login?next=/settings")
             }
             other => panic!("expected Query, got {other:?}"),
         }
@@ -362,14 +374,15 @@ mod tests {
             url: Some("https://www.hoteltech.cl/apps/sgm/manager/".into()),
             id: None,
             fields: None,
+            account_id: None,
             pin: None,
             request_id: Some("req-hoteltech".into()),
         };
 
         let bridge = request_to_bridge(&req).unwrap();
         match bridge {
-            BridgeRequest::Query { hostname } => {
-                assert_eq!(hostname, "https://www.hoteltech.cl/apps/sgm/manager/")
+            BridgeRequest::Query { current_url } => {
+                assert_eq!(current_url, "https://www.hoteltech.cl/apps/sgm/manager/")
             }
             other => panic!("expected Query, got {other:?}"),
         }
@@ -384,13 +397,14 @@ mod tests {
             url: Some(oauth_url.into()),
             id: None,
             fields: None,
+            account_id: None,
             pin: None,
             request_id: Some("req-ms".into()),
         };
 
         let bridge = request_to_bridge(&req).unwrap();
         match bridge {
-            BridgeRequest::Query { hostname } => assert_eq!(hostname, oauth_url),
+            BridgeRequest::Query { current_url } => assert_eq!(current_url, oauth_url),
             other => panic!("expected Query, got {other:?}"),
         }
     }
@@ -403,6 +417,7 @@ mod tests {
             url: Some("https://github.com/login".into()),
             id: Some("abc-123".into()),
             fields: Some(vec!["username".into(), "password".into()]),
+            account_id: Some("acct-1".into()),
             pin: None,
             request_id: None,
         };
@@ -412,10 +427,12 @@ mod tests {
                 item_id,
                 fields,
                 current_url,
+                account_id,
             } => {
                 assert_eq!(item_id, "abc-123");
                 assert_eq!(fields, vec!["username", "password"]);
                 assert_eq!(current_url, "https://github.com/login");
+                assert_eq!(account_id.as_deref(), Some("acct-1"));
             }
             other => panic!("expected GetFields, got {other:?}"),
         }
@@ -429,6 +446,7 @@ mod tests {
             url: None,
             id: Some("abc-123".into()),
             fields: Some(vec!["username".into()]),
+            account_id: None,
             pin: None,
             request_id: None,
         };
@@ -449,6 +467,7 @@ mod tests {
             url: None,
             id: None,
             fields: None,
+            account_id: None,
             pin: Some("123456".into()),
             request_id: None,
         };
@@ -470,6 +489,7 @@ mod tests {
             url: None,
             id: None,
             fields: None,
+            account_id: None,
             pin: None,
             request_id: None,
         };
@@ -488,6 +508,7 @@ mod tests {
             url: None,
             id: None,
             fields: None,
+            account_id: None,
             pin: None,
             request_id: None,
         };
@@ -507,6 +528,7 @@ mod tests {
             url: None,
             id: None,
             fields: None,
+            account_id: None,
             pin: None,
             request_id: None,
         };
@@ -525,6 +547,11 @@ mod tests {
                 id: "abc".into(),
                 title: "Test".into(),
                 match_rules: None,
+                accounts: vec![super::bridge::LoginAccountSummary {
+                    account_id: "primary".into(),
+                    username: "alice@example.com".into(),
+                    is_primary: true,
+                }],
             }],
         };
         let nm = bridge_to_nm_response(bridge, Some("req-1".into()));
@@ -534,6 +561,8 @@ mod tests {
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].id, "abc");
                 assert_eq!(items[0].title, "Test");
+                assert_eq!(items[0].accounts.len(), 1);
+                assert_eq!(items[0].accounts[0].account_id, "primary");
             }
             other => panic!("expected QueryResult, got {other:?}"),
         }

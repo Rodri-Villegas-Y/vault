@@ -138,6 +138,9 @@ body {
 }
 
 .match-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px 12px;
   background: rgba(22, 27, 34, 0.8);
   border: 1px solid rgba(88, 166, 255, 0.1);
@@ -146,6 +149,26 @@ body {
   color: #c9d1d9;
   cursor: default;
   transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.match-title {
+  font-weight: 600;
+}
+
+.match-accounts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: #8b949e;
+  font-size: 11px;
+}
+
+.match-account-count,
+.match-account-username {
+  padding: 2px 6px;
+  border: 1px solid rgba(88, 166, 255, 0.12);
+  border-radius: 999px;
+  background: rgba(13, 17, 23, 0.65);
 }
 
 .match-item:hover {

@@ -2,6 +2,8 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import { LOGIN_ACCOUNTS_PAYLOAD_VERSION } from "../../types";
+
 vi.mock("../../lib/cardBrand", () => ({
   detectCardBrand: vi.fn(() => "visa"),
   cardBrandIcon: vi.fn(() => "brand-visa.svg"),
@@ -30,13 +32,21 @@ vi.mock("../../lib/tauri", () => ({
   deleteItem: vi.fn(),
   generatePassword: vi.fn(),
   copyField: vi.fn(),
+  copyLoginAccountField: vi.fn(),
   exportVault: vi.fn(),
   importVault: vi.fn(),
   switchToBackup: vi.fn(),
   listBackups: vi.fn(),
 }));
 
-import { createItem, deleteItem, getItem, updateItem } from "../../lib/tauri";
+import {
+  copyField,
+  copyLoginAccountField,
+  createItem,
+  deleteItem,
+  getItem,
+  updateItem,
+} from "../../lib/tauri";
 import { useViewStore } from "../../store/view";
 import { Editor } from "../Editor";
 
@@ -56,6 +66,20 @@ const LOGIN_DETAIL = {
     username: "me",
     password: "secret",
     notes: "old notes",
+    match_rules: '{"username":{"selectors":[{"kind":"id","value":"user"}]}}',
+  },
+};
+
+const LOGIN_WITH_ACCOUNTS_DETAIL = {
+  ...LOGIN_DETAIL,
+  fields: {
+    ...LOGIN_DETAIL.fields,
+    accounts: JSON.stringify({
+      version: LOGIN_ACCOUNTS_PAYLOAD_VERSION,
+      accounts: [
+        { id: "acct-work", username: "work@example.com", password: "secret-work" },
+      ],
+    }),
   },
 };
 
@@ -320,6 +344,8 @@ describe("Editor screen", () => {
     render(<Editor />);
     await waitFor(() => expect(screen.getByLabelText("Título")).toBeInTheDocument());
     await user.type(screen.getByLabelText("Título"), "GitHub");
+    await user.type(screen.getByLabelText("Usuario"), "me");
+    await user.type(screen.getByLabelText("Contraseña"), "secret");
     await user.click(screen.getByText("Guardar"));
     await waitFor(() => expect(createItem).toHaveBeenCalled());
     expect(createItem).toHaveBeenCalledWith(
@@ -327,6 +353,168 @@ describe("Editor screen", () => {
       expect.objectContaining({ title: "GitHub" }),
     );
     expect(useViewStore.getState().current).toBe("List");
+  });
+
+  describe("secondary login accounts", () => {
+    beforeEach(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: vi.fn().mockResolvedValue(undefined) },
+      });
+    });
+
+    it("adds, updates, and saves secondary accounts while preserving primary and global metadata", async () => {
+      resetStores({ id: "abc" });
+      vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+      vi.mocked(updateItem).mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      render(<Editor />);
+
+      await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+      await user.click(screen.getByText("Editar"));
+      await user.click(screen.getByText("Agregar cuenta"));
+
+      const usernameInputs = screen.getAllByLabelText("Usuario");
+      const passwordInputs = screen.getAllByLabelText("Contraseña");
+      await user.type(usernameInputs[1], "work@example.com");
+      await user.type(passwordInputs[1], "secret-work");
+      await user.click(screen.getByText("Guardar"));
+
+      await waitFor(() => expect(updateItem).toHaveBeenCalled());
+      const payload = vi.mocked(updateItem).mock.calls[0][1];
+      expect(payload).toEqual(
+        expect.objectContaining({
+          username: "me",
+          password: "secret",
+          notes: "old notes",
+          url: "https://github.com",
+          match_rules: LOGIN_DETAIL.fields.match_rules,
+        }),
+      );
+      expect(JSON.parse(payload.accounts)).toMatchObject({
+        version: LOGIN_ACCOUNTS_PAYLOAD_VERSION,
+        accounts: [{ username: "work@example.com", password: "secret-work" }],
+      });
+      expect(JSON.parse(payload.accounts).accounts[0].id).toEqual(expect.any(String));
+    });
+
+    it("removes the last secondary account by saving an empty accounts blob", async () => {
+      resetStores({ id: "abc" });
+      vi.mocked(getItem).mockResolvedValue(LOGIN_WITH_ACCOUNTS_DETAIL);
+      vi.mocked(updateItem).mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      render(<Editor />);
+
+      await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+      await user.click(screen.getByText("Editar"));
+      await user.click(screen.getByLabelText("Quitar cuenta"));
+      await user.click(screen.getByText("Guardar"));
+
+      await waitFor(() => expect(updateItem).toHaveBeenCalled());
+      expect(JSON.parse(vi.mocked(updateItem).mock.calls[0][1].accounts)).toEqual({
+        version: LOGIN_ACCOUNTS_PAYLOAD_VERSION,
+        accounts: [],
+      });
+    });
+
+    it("keeps the primary account non-removable", async () => {
+      resetStores({ id: "abc" });
+      vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+      const user = userEvent.setup();
+      render(<Editor />);
+
+      await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+      await user.click(screen.getByText("Editar"));
+
+      expect(screen.getByText("Sin cuentas adicionales.")).toBeInTheDocument();
+      expect(screen.queryByLabelText("Quitar cuenta")).not.toBeInTheDocument();
+    });
+
+    it("shows Spanish validation errors for secondary username and password", async () => {
+      resetStores({ id: "abc" });
+      vi.mocked(getItem).mockResolvedValue(LOGIN_DETAIL);
+      const user = userEvent.setup();
+      render(<Editor />);
+
+      await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+      await user.click(screen.getByText("Editar"));
+      await user.click(screen.getByText("Agregar cuenta"));
+      await user.click(screen.getByText("Guardar"));
+
+      expect(
+        await screen.findByText("El usuario de la cuenta adicional es obligatorio."),
+      ).toBeInTheDocument();
+
+      await user.type(screen.getAllByLabelText("Usuario")[1], "work@example.com");
+      await user.click(screen.getByText("Guardar"));
+
+      expect(
+        await screen.findByText("La contraseña de la cuenta adicional es obligatoria."),
+      ).toBeInTheDocument();
+      expect(updateItem).not.toHaveBeenCalled();
+    });
+
+    it("reveals and copies only the selected secondary account password through backend auto-clear without copying accounts JSON", async () => {
+      resetStores({ id: "abc" });
+      vi.mocked(getItem).mockResolvedValue(LOGIN_WITH_ACCOUNTS_DETAIL);
+      vi.mocked(copyLoginAccountField).mockResolvedValue(undefined);
+      render(<Editor />);
+
+      await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+      expect(screen.getByText("work@example.com")).toBeInTheDocument();
+      expect(screen.queryByText("secret-work")).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByLabelText("Mostrar contraseña de cuenta adicional"));
+      expect(screen.getByText("secret-work")).toBeInTheDocument();
+
+      await userEvent.click(screen.getByLabelText("Copiar contraseña de cuenta adicional"));
+      await waitFor(() =>
+        expect(copyLoginAccountField).toHaveBeenCalledWith("abc", "acct-work", "password"),
+      );
+      expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+      expect(copyField).not.toHaveBeenCalledWith("abc", "accounts");
+    });
+
+    it("uses local-only secondary edit input ids instead of stable account ids", async () => {
+      resetStores({ id: "abc" });
+      vi.mocked(getItem).mockResolvedValue(LOGIN_WITH_ACCOUNTS_DETAIL);
+      const user = userEvent.setup();
+      render(<Editor />);
+
+      await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+      await user.click(screen.getByText("Editar"));
+
+      expect(document.getElementById("secondary-1-username")).toBeInTheDocument();
+      expect(document.getElementById("secondary-1-password")).toBeInTheDocument();
+      expect(document.getElementById("secondary-acct-work-username")).toBeNull();
+      expect(document.getElementById("secondary-acct-work-password")).toBeNull();
+    });
+
+    it("blocks saving duplicate secondary account ids before update_item", async () => {
+      resetStores({ id: "abc" });
+      vi.mocked(getItem).mockResolvedValue({
+        ...LOGIN_DETAIL,
+        fields: {
+          ...LOGIN_DETAIL.fields,
+          accounts: JSON.stringify({
+            version: LOGIN_ACCOUNTS_PAYLOAD_VERSION,
+            accounts: [
+              { id: "acct-dup", username: "one@example.com", password: "secret-1" },
+              { id: "acct-dup", username: "two@example.com", password: "secret-2" },
+            ],
+          }),
+        },
+      });
+      const user = userEvent.setup();
+      render(<Editor />);
+
+      await waitFor(() => expect(screen.getByText("Editar")).toBeInTheDocument());
+      await user.click(screen.getByText("Editar"));
+      await user.click(screen.getByText("Guardar"));
+
+      await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+      expect(updateItem).not.toHaveBeenCalled();
+    });
   });
 
   it("loads an existing item and updates it on save", async () => {

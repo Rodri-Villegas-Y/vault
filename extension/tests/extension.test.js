@@ -13,6 +13,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { JSDOM } from "jsdom";
+import { PRIMARY_ACCOUNT_ID } from "../lib/messages.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -316,6 +317,96 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       expect(globalThis.setTimeout).toHaveBeenCalled();
     });
 
+    it("disconnect completes pending request callbacks with request-scoped errors", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const sendResponse = vi.fn();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 1 } },
+        sendResponse,
+      );
+      const requestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      mockChrome._portListeners.disconnect();
+
+      expect(sendResponse).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "error",
+          request_id: requestId,
+          message: "Native Messaging host disconnected",
+        }),
+      );
+    });
+
+    it("successful reconnect broadcasts unlocked so content scripts can rescan", () => {
+      swModule.connectNmPort?.();
+      mockChrome.tabs.sendMessage = vi.fn(() => Promise.resolve());
+
+      mockChrome._portListeners.disconnect();
+      const reconnectCallback = globalThis.setTimeout.mock.calls.at(-1)?.[0];
+      expect(reconnectCallback).toEqual(expect.any(Function));
+
+      reconnectCallback();
+
+      expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(
+        1,
+        { action: "state_changed", state: "locked" },
+      );
+      expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(
+        1,
+        { action: "state_changed", state: "unlocked" },
+      );
+    });
+
+    it("unavailable native host returns an immediate request-scoped error instead of hanging", async () => {
+      mockChrome.runtime.connectNative = vi.fn(() => {
+        throw new Error("host unavailable");
+      });
+      vi.resetModules();
+      swModule = await import("../background/service-worker.js");
+      const sendResponse = vi.fn();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 1 } },
+        sendResponse,
+      );
+
+      expect(sendResponse).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "error",
+          request_id: expect.stringMatching(/^req-/),
+          message: "Native Messaging host unavailable",
+        }),
+      );
+    });
+
+    it("service worker exposes structured diagnostics for IPC failures without secrets", async () => {
+      mockChrome.runtime.connectNative = vi.fn(() => {
+        throw new Error("host unavailable");
+      });
+      vi.resetModules();
+      swModule = await import("../background/service-worker.js");
+      const sendResponse = vi.fn();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login?token=secret" },
+        { tab: { id: 1 } },
+        sendResponse,
+      );
+      swModule.handleNmPortMessage({ action: "query_result", request_id: "missing", items: [] });
+
+      expect(swModule.getDiagnostics()).toEqual(
+        expect.objectContaining({
+          nmConnectFailures: 1,
+          requestScopedErrors: 1,
+          unknownQueryResults: 1,
+        }),
+      );
+      expect(JSON.stringify(swModule.getDiagnostics())).not.toContain("secret");
+    });
+
     it("service worker handles get_state message", () => {
       const sendResponse = vi.fn();
       const message = { action: "get_state" };
@@ -420,6 +511,217 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       expect(retryPosted.url).toBe("https://github.com/login");
     });
 
+    it("auth_result false responds to the originating query callback while preserving retry", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const sendResponse = vi.fn();
+      mockChrome.tabs.sendMessage = vi.fn(() => Promise.resolve());
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 7 } },
+        sendResponse,
+      );
+      const requestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleNmPortMessage({
+        action: "auth_result",
+        request_id: requestId,
+        authorized: false,
+      });
+
+      expect(sendResponse).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "auth_result",
+          request_id: requestId,
+          authorized: false,
+        }),
+      );
+      expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(7, {
+        action: "state_changed",
+        state: "auth_required",
+      });
+      expect(swModule.getAuthRetryState()).toEqual(
+        expect.objectContaining({ hostname: "github.com", tabId: 7 }),
+      );
+    });
+
+    it("auth retry timeout notifies the originating tab with a user-visible degraded state", () => {
+      const timers = [];
+      globalThis.setTimeout = vi.fn((fn, _ms) => {
+        timers.push(fn);
+        return timers.length;
+      });
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      mockChrome.tabs.sendMessage = vi.fn(() => Promise.resolve());
+
+      swModule.startAuthRetry("github.com", "https://github.com/login", 7, "form-1");
+      for (let i = 0; i < 30; i += 1) {
+        timers.shift()?.();
+      }
+
+      expect(port.postMessage).toHaveBeenCalledTimes(29);
+      expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(7, {
+        action: "state_changed",
+        state: "auth_timeout",
+      });
+      expect(swModule.getAuthRetryState()).toBeNull();
+      expect(swModule.getDiagnostics().authRetryTimeouts).toBe(1);
+    });
+
+    it("post-authorization retry delivers query result to the originating content script picker path", async () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const tabMessages = [];
+      mockChrome.tabs.sendMessage = vi.fn((tabId, msg) => {
+        tabMessages.push({ tabId, msg });
+        return Promise.resolve();
+      });
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 7 } },
+        vi.fn()
+      );
+      const initialRequestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleNmPortMessage({
+        action: "auth_result",
+        request_id: initialRequestId,
+        authorized: false,
+      });
+      swModule.handleNmPortMessage({ action: "auth_result", authorized: true });
+      const retryRequestId = port.postMessage.mock.calls.at(-1)?.[0].request_id;
+
+      const authorizedQueryResult = {
+        action: "query_result",
+        request_id: retryRequestId,
+        items: [
+          {
+            id: "login-1",
+            title: "GitHub",
+            match_rules: null,
+            accounts: [
+              { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+              { account_id: "acct-work", username: "work@example.com", is_primary: false },
+            ],
+          },
+        ],
+      };
+      swModule.handleNmPortMessage(authorizedQueryResult);
+
+      expect(swModule.getAuthRetryState()).toBeNull();
+
+      const delivered = tabMessages.find(
+        (entry) => entry.tabId === 7 && entry.msg.action === "query_result"
+      );
+      expect(delivered?.msg).toEqual(authorizedQueryResult);
+
+      const dom = createDom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      globalThis.window = dom.window;
+      globalThis.document = dom.window.document;
+      const savedChrome = globalThis.chrome;
+      delete globalThis.chrome;
+      await import("../content/field-matcher.js");
+      await import("../content/content-script.js");
+      globalThis.chrome = savedChrome;
+
+      globalThis.VaultContentScript.handleQueryResponse({
+        response: delivered.msg,
+        doc: dom.window.document,
+        runtime: { sendMessage: vi.fn(), lastError: null },
+        location: dom.window.location,
+      });
+
+      expect(dom.window.document.querySelector("[data-vault-account-picker]")).not.toBeNull();
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("successful auth retry query_result stops polling before auth timeout", () => {
+      const timers = [];
+      let nextTimerId = 0;
+      globalThis.setTimeout = vi.fn((fn, _ms) => {
+        timers.push(fn);
+        nextTimerId += 1;
+        return nextTimerId;
+      });
+      globalThis.clearTimeout = vi.fn();
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      mockChrome.tabs.sendMessage = vi.fn(() => Promise.resolve());
+
+      swModule.startAuthRetry("github.com", "https://github.com/login", 7, "form-1");
+      timers.shift()?.();
+      const retryRequestId = port.postMessage.mock.calls.at(-1)?.[0].request_id;
+
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: retryRequestId,
+        items: [{ id: "login-1", title: "GitHub" }],
+      });
+
+      expect(swModule.getAuthRetryState()).toBeNull();
+      expect(globalThis.clearTimeout).toHaveBeenCalledWith(2);
+      for (const timer of timers.splice(0)) {
+        timer();
+      }
+      expect(mockChrome.tabs.sendMessage).not.toHaveBeenCalledWith(7, {
+        action: "state_changed",
+        state: "auth_timeout",
+      });
+      expect(swModule.getDiagnostics().authRetryTimeouts).toBe(0);
+    });
+
+    it("post-authorization retry carries the originating form context on multi-form pages", async () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      let deliveredMessage = null;
+      mockChrome.tabs.sendMessage = vi.fn((_tabId, msg) => {
+        deliveredMessage = msg;
+        return Promise.resolve();
+      });
+
+      swModule.handleMessage?.(
+        {
+          action: "query",
+          hostname: "github.com",
+          url: "https://github.com/login",
+          form_context_id: "form-second",
+        },
+        { tab: { id: 7 } },
+        vi.fn(),
+      );
+      const initialRequestId = port.postMessage.mock.calls[0]?.[0].request_id;
+      swModule.handleNmPortMessage({
+        action: "auth_result",
+        request_id: initialRequestId,
+        authorized: false,
+      });
+      swModule.handleNmPortMessage({ action: "auth_result", authorized: true });
+      const retryRequestId = port.postMessage.mock.calls.at(-1)?.[0].request_id;
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: retryRequestId,
+        items: [
+          {
+            id: "login-1",
+            title: "GitHub",
+            match_rules: null,
+            accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "second@example.com", is_primary: true }],
+          },
+        ],
+      });
+
+      expect(deliveredMessage).toEqual(
+        expect.objectContaining({
+          action: "query_result",
+          form_context_id: "form-second",
+        }),
+      );
+    });
+
     it("get_fields forwards current site context from the originating tab", () => {
       const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
 
@@ -439,6 +741,38 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       expect(posted.id).toBe("item-1");
       expect(posted.hostname).toBe("github.com");
       expect(posted.url).toBe("https://github.com/login?x=1#top");
+    });
+
+    it("get_fields forwards selected account_id from the originating tab context", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "github.com", url: "https://github.com/login" },
+        { tab: { id: 1 } },
+        vi.fn()
+      );
+      swModule.handleMessage?.(
+        {
+          action: "get_fields",
+          id: "item-1",
+          fields: ["username", "password"],
+          account_id: "acct-work",
+        },
+        { tab: { id: 1 } },
+        vi.fn()
+      );
+
+      const posted = port.postMessage.mock.calls.at(-1)?.[0];
+      expect(posted).toEqual(
+        expect.objectContaining({
+          action: "get_fields",
+          id: "item-1",
+          hostname: "github.com",
+          url: "https://github.com/login",
+          account_id: "acct-work",
+        })
+      );
+      expect(posted.request_id).toMatch(/^req-/);
     });
 
     it("query forwards the full current URL so backend matching can ignore dynamic query/hash", () => {
@@ -580,6 +914,39 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       expect(fieldsResponse).toHaveBeenCalledWith(
         expect.objectContaining({ request_id: fieldsRequestId })
       );
+    });
+
+    it("stores username-only account summaries in tab state after authorized query result", () => {
+      const port = swModule.connectNmPort?.() || mockChrome.runtime.connectNative();
+      const sendResponse = vi.fn();
+
+      swModule.handleMessage?.(
+        { action: "query", hostname: "example.com", url: "https://example.com/login" },
+        { tab: { id: 1 } },
+        sendResponse
+      );
+      const requestId = port.postMessage.mock.calls[0]?.[0].request_id;
+
+      swModule.handleNmPortMessage({
+        action: "query_result",
+        request_id: requestId,
+        items: [
+          {
+            id: "login-1",
+            title: "Example",
+            accounts: [
+              { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+              { account_id: "acct-work", username: "work@example.com", is_primary: false },
+            ],
+          },
+        ],
+      });
+
+      const stateResponse = vi.fn();
+      swModule.handleMessage?.({ action: "get_state", tabId: 1 }, {}, stateResponse);
+      const match = stateResponse.mock.calls[0][0].matches[0];
+      expect(match.accounts).toHaveLength(2);
+      expect(JSON.stringify(match)).not.toContain("password");
     });
 
     it("routes request-scoped NM errors to the matching pending callback only", () => {
@@ -771,6 +1138,72 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       });
       expect(container.querySelector("#authorized-indicator").style.display).toBe("none");
     });
+
+    it("popup remains informational for multi-account matches and never triggers account fill", () => {
+      const container = createPopupContainer();
+      const sendMessageSpy = vi.spyOn(globalThis.chrome.runtime, "sendMessage");
+
+      popupModule.renderState?.(container, {
+        state: "unlocked",
+        hostname: "github.com",
+        authorized: true,
+        matches: [
+          {
+            id: "login-1",
+            title: "GitHub",
+            accounts: [
+              { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+              { account_id: "acct-work", username: "work@example.com", is_primary: false },
+            ],
+          },
+        ],
+      });
+
+      expect(container.textContent).toContain("GitHub");
+      expect(container.textContent).toContain("2 cuentas");
+      expect(container.textContent).toContain("main@example.com");
+      expect(container.textContent).toContain("work@example.com");
+      expect(container.querySelectorAll("button")).toHaveLength(0);
+      expect(container.querySelector("[data-vault-account-picker]")).toBeNull();
+
+      container.querySelector(".match-item")?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+
+      expect(sendMessageSpy).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: "get_fields" }),
+        expect.anything()
+      );
+    });
+
+    it("popup renders account summaries without passwords or stable account IDs", () => {
+      const container = createPopupContainer();
+
+      popupModule.renderState?.(container, {
+        state: "unlocked",
+        hostname: "github.com",
+        authorized: true,
+        matches: [
+          {
+            id: "login-1",
+            title: "GitHub",
+            accounts: [
+              {
+                account_id: "acct-secret-token",
+                username: "work@example.com",
+                is_primary: false,
+                password: "never-render-this",
+              },
+            ],
+          },
+        ],
+      });
+
+      const html = container.innerHTML;
+      expect(container.textContent).toContain("1 cuenta");
+      expect(container.textContent).toContain("work@example.com");
+      expect(html).not.toContain("never-render-this");
+      expect(html).not.toContain("acct-secret-token");
+      expect(container.querySelector("[data-vault-account-id]")).toBeNull();
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -782,6 +1215,7 @@ describe("Slice E: Browser Extension Scaffolding", () => {
 
     beforeEach(async () => {
       vi.resetModules();
+      await import("../content/field-matcher.js");
       await import("../content/content-script.js");
       contentModule = globalThis.VaultContentScript;
     });
@@ -994,6 +1428,39 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       expect(msg.action).toBe("get_fields");
       expect(msg.id).toBe("abc-123");
       expect(msg.fields).toEqual(["username", "password"]);
+    });
+
+    it("buildGetFields includes request_id, URL, hostname, and optional account_id", () => {
+      const msg = messagesMod.buildGetFields({
+        id: "abc-123",
+        fields: ["username", "password"],
+        requestId: "req-1",
+        url: "https://github.com/login?x=1#top",
+        hostname: "github.com",
+        accountId: "acct-work",
+      });
+
+      expect(msg).toEqual({
+        action: "get_fields",
+        id: "abc-123",
+        fields: ["username", "password"],
+        request_id: "req-1",
+        url: "https://github.com/login?x=1#top",
+        hostname: "github.com",
+        account_id: "acct-work",
+      });
+    });
+
+    it("buildGetFields omits account_id when no selected account is provided", () => {
+      const msg = messagesMod.buildGetFields({
+        id: "abc-123",
+        fields: ["username"],
+        requestId: "req-1",
+        url: "https://github.com/login",
+        hostname: "github.com",
+      });
+
+      expect(msg.account_id).toBeUndefined();
     });
 
     it("buildMessage creates correct ping message", () => {
@@ -1261,6 +1728,7 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
       }
 
       vi.resetModules();
+      await import("../content/field-matcher.js");
       await import("../content/content-script.js");
       contentModule = globalThis.VaultContentScript;
     });
@@ -1354,6 +1822,44 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
       expect(doc.querySelector("#navbar-login input[type='password']").value).toBe("");
     });
 
+    it("fillCredentials resolves match_rules through the shared field matcher", () => {
+      const { doc } = docFrom(`
+        <form id="decoy">
+          <input name="email" type="text">
+          <input name="password" type="password">
+        </form>
+        <form id="target">
+          <input name="selected-email" type="text">
+          <input name="selected-password" type="password">
+        </form>
+      `);
+      const targetUsername = doc.querySelector('#target input[type="text"]');
+      const targetPassword = doc.querySelector('#target input[type="password"]');
+      const originalFindElement = globalThis.VaultFieldMatcher.findElement;
+      const findElement = vi.fn((selectors) => {
+        if (selectors[0]?.value === "email") return targetUsername;
+        if (selectors[0]?.value === "password") return targetPassword;
+        return null;
+      });
+      globalThis.VaultFieldMatcher.findElement = findElement;
+
+      contentModule.fillCredentials(
+        { username: "shared@example.com", password: "shared-secret" },
+        JSON.stringify({
+          username: { selectors: [{ kind: "name", value: "email" }] },
+          password: { selectors: [{ kind: "name", value: "password" }] },
+        }),
+        doc
+      );
+
+      expect(findElement).toHaveBeenCalledTimes(2);
+      expect(targetUsername.value).toBe("shared@example.com");
+      expect(targetPassword.value).toBe("shared-secret");
+      expect(doc.querySelector('#decoy input[type="text"]').value).toBe("");
+      expect(doc.querySelector('#decoy input[type="password"]').value).toBe("");
+      globalThis.VaultFieldMatcher.findElement = originalFindElement;
+    });
+
     it("test_content_script_multi_match_sends_to_popup — 3 matches triggers picker flow", () => {
       // The content script should export a function that determines whether
       // to show a picker based on the number of results
@@ -1365,6 +1871,885 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
 
       const zeroResult = contentModule.shouldShowPicker(0);
       expect(zeroResult).toBe(false);
+    });
+
+    it("primary-only account result skips picker and requests default credentials", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const sendMessage = vi.fn((_message, callback) => {
+        callback?.({
+          action: "get_fields_result",
+          fields: { username: "main@example.com", password: "main-secret" },
+        });
+      });
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+
+      contentModule.handleQueryResponse({
+        response: {
+          action: "query_result",
+          request_id: "req-query",
+          items: [
+            {
+              id: "login-1",
+              title: "Example",
+              match_rules: null,
+              accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true }],
+            },
+          ],
+        },
+        doc,
+        runtime: { sendMessage, lastError: null },
+        location: dom.window.location,
+      });
+
+      expect(doc.querySelector("[data-vault-account-picker]")).toBeNull();
+      expect(sendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "get_fields",
+          id: "login-1",
+          account_id: PRIMARY_ACCOUNT_ID,
+          url: "https://github.com/login",
+          hostname: "github.com",
+        }),
+        expect.any(Function)
+      );
+      expect(doc.querySelector('input[name="email"]').value).toBe("main@example.com");
+      expect(doc.querySelector('input[name="password"]').value).toBe("main-secret");
+
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("primary-only get_fields runtime failure shows a visible retry path without filling", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const runtime = {
+        lastError: { message: "host disconnected" },
+        sendMessage: vi.fn((_message, callback) => callback?.(undefined)),
+      };
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+
+      contentModule.handleQueryResponse({
+        response: {
+          action: "query_result",
+          request_id: "req-query",
+          items: [
+            {
+              id: "login-1",
+              title: "Example",
+              match_rules: null,
+              accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true }],
+            },
+          ],
+        },
+        doc,
+        runtime,
+        location: dom.window.location,
+      });
+
+      const indicator = doc.querySelector("[data-vault-autofill-recovery-indicator]");
+      expect(indicator).not.toBeNull();
+      expect(indicator.textContent).toContain("Vault no pudo obtener");
+      expect(indicator.textContent).toContain("Reintentar");
+      expect(doc.querySelector('input[name="email"]').value).toBe("");
+      expect(doc.querySelector('input[name="password"]').value).toBe("");
+
+      indicator.querySelector("button").click();
+      expect(runtime.sendMessage).toHaveBeenCalledTimes(2);
+      expect(runtime.sendMessage.mock.calls[1][0]).toEqual(
+        expect.objectContaining({ action: "query", hostname: "github.com" }),
+      );
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("multi-account picker renders in a closed extension-controlled surface without page-readable labels", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const item = {
+        id: "login-1",
+        title: "Example",
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "shared@example.com", is_primary: true },
+          { account_id: "acct-2", username: "shared@example.com", is_primary: false },
+        ],
+      };
+      const form = contentModule.detectLoginForms(doc)[0];
+      const context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage: vi.fn() } });
+
+      const picker = doc.querySelector("[data-vault-account-picker]");
+      expect(picker).not.toBeNull();
+      expect(picker.textContent).not.toContain("Elegí una cuenta");
+      expect(picker.textContent).not.toContain("shared@example.com");
+      expect(picker.textContent).not.toContain("secret");
+      expect(picker.innerHTML).not.toContain("acct-2");
+      expect(picker.querySelector("[data-vault-account-id]")).toBeNull();
+      expect(picker.querySelector("[data-vault-selection-token]")).toBeNull();
+    });
+
+    it("duplicate Login items render a selectable recovery picker without auto-merging accounts", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const sendMessage = vi.fn((_message, callback) => {
+        callback?.({
+          action: "get_fields_result",
+          fields: { username: "work@example.com", password: "work-secret" },
+        });
+      });
+      const runtime = { sendMessage, lastError: null };
+
+      contentModule.handleQueryResponse({
+        response: {
+          action: "query_result",
+          request_id: "req-duplicates",
+          items: [
+            {
+              id: "login-personal",
+              title: "Example Personal",
+              accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "personal@example.com", is_primary: true }],
+            },
+            {
+              id: "login-work",
+              title: "Example Work",
+              accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "work@example.com", is_primary: true }],
+            },
+          ],
+        },
+        doc,
+        runtime,
+        location: dom.window.location,
+      });
+
+      expect(doc.querySelector("[data-vault-account-picker]")).not.toBeNull();
+      expect(doc.querySelector("[data-vault-duplicate-login-picker]")).not.toBeNull();
+      expect(contentModule.getDiagnostics().duplicateLoginPickerShown).toBeGreaterThan(0);
+
+      const context = contentModule.getActiveAccountPickerContext();
+      const workToken = Array.from(context.selectionTokens.entries()).find(
+        ([, selection]) => selection.item.id === "login-work"
+      )?.[0];
+      expect(workToken).toBeDefined();
+
+      contentModule.handleDuplicateLoginSelection({
+        token: workToken,
+        context,
+        doc,
+        runtime,
+        location: dom.window.location,
+      });
+
+      expect(sendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "get_fields",
+          id: "login-work",
+          account_id: PRIMARY_ACCOUNT_ID,
+        }),
+        expect.any(Function),
+      );
+      expect(doc.querySelector('input[name="email"]').value).toBe("work@example.com");
+      expect(doc.querySelector('input[name="password"]').value).toBe("work-secret");
+    });
+
+    it("selecting a picker entry requests and fills only that account", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+      const item = {
+        id: "login-1",
+        match_rules: null,
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "acct-work", username: "work@example.com", is_primary: false },
+        ],
+      };
+      const sendMessage = vi.fn((_message, callback) => {
+        callback?.({
+          action: "get_fields_result",
+          fields: { username: "work@example.com", password: "work-secret" },
+        });
+      });
+      const form = contentModule.detectLoginForms(doc)[0];
+      const context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage, lastError: null } });
+
+      contentModule.handleAccountSelection({
+        accountId: "acct-work",
+        item,
+        context,
+        doc,
+        runtime: { sendMessage, lastError: null },
+        location: dom.window.location,
+      });
+
+      expect(sendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ account_id: "acct-work", id: "login-1" }),
+        expect.any(Function)
+      );
+      expect(doc.querySelector('input[name="email"]').value).toBe("work@example.com");
+      expect(doc.querySelector('input[name="password"]').value).toBe("work-secret");
+      expect(doc.querySelector("[data-vault-account-picker]")).toBeNull();
+
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("page-side synthetic picker host clicks are ignored and cannot request credentials", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const item = {
+        id: "login-1",
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "acct-work", username: "work@example.com", is_primary: false },
+        ],
+      };
+      const sendMessage = vi.fn();
+      const form = contentModule.detectLoginForms(doc)[0];
+      const context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage } });
+
+      doc.querySelector("[data-vault-account-picker]").click();
+
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(doc.querySelector('input[name="email"]').value).toBe("");
+      expect(doc.querySelector('input[name="password"]').value).toBe("");
+      expect(doc.querySelector("[data-vault-account-picker]")).not.toBeNull();
+    });
+
+    it("stale picker selection fails closed without requesting credentials", () => {
+      const { doc, dom } = docFrom(`
+        <form id="login">
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const item = {
+        id: "login-1",
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "acct-work", username: "work@example.com", is_primary: false },
+        ],
+      };
+      const sendMessage = vi.fn();
+      const form = contentModule.detectLoginForms(doc)[0];
+      const context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage } });
+      doc.querySelector("#login").remove();
+
+      const sent = contentModule.handleAccountSelection({
+        accountId: "acct-work",
+        item,
+        context,
+        doc,
+        runtime: { sendMessage },
+        location: dom.window.location,
+      });
+
+      expect(sent).toBe(false);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(doc.querySelector("[data-vault-account-picker]")).toBeNull();
+    });
+
+    it("URL changes and superseded picker contexts fail closed", () => {
+      const { doc, dom } = docFrom(`
+        <form><input type="text" name="email"><input type="password" name="password"></form>
+      `);
+      const item = {
+        id: "login-1",
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "acct-work", username: "work@example.com", is_primary: false },
+        ],
+      };
+      const sendMessage = vi.fn();
+      const form = contentModule.detectLoginForms(doc)[0];
+      const staleContext = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context: staleContext, doc, runtime: { sendMessage } });
+      expect(
+        contentModule.handleAccountSelection({
+          accountId: "acct-work",
+          item,
+          context: staleContext,
+          doc,
+          runtime: { sendMessage },
+          location: {
+            href: "https://github.com/other",
+            hostname: "github.com",
+          },
+        })
+      ).toBe(false);
+
+      const firstContext = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      const secondContext = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context: firstContext, doc, runtime: { sendMessage } });
+      contentModule.renderAccountPicker({ item, context: secondContext, doc, runtime: { sendMessage } });
+      expect(
+        contentModule.handleAccountSelection({
+          accountId: "acct-work",
+          item,
+          context: firstContext,
+          doc,
+          runtime: { sendMessage },
+          location: dom.window.location,
+        })
+      ).toBe(false);
+      expect(sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("newer queries invalidate an older active account picker before response", () => {
+      const { doc, dom } = docFrom(`
+        <form><input type="text" name="email"><input type="password" name="password"></form>
+      `);
+      const item = {
+        id: "login-1",
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "acct-work", username: "work@example.com", is_primary: false },
+        ],
+      };
+      const sendMessage = vi.fn();
+      const form = contentModule.detectLoginForms(doc)[0];
+      const context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage } });
+
+      contentModule.beginAccountPickerQuery();
+
+      expect(
+        contentModule.handleAccountSelection({
+          accountId: "acct-work",
+          item,
+          context,
+          doc,
+          runtime: { sendMessage },
+          location: dom.window.location,
+        })
+      ).toBe(false);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(doc.querySelector("[data-vault-account-picker]")).toBeNull();
+    });
+
+    it("query response fills the originating form instead of the first detected form", () => {
+      const { doc, dom } = docFrom(`
+        <form id="first">
+          <input type="text" name="first-email">
+          <input type="password" name="first-password">
+        </form>
+        <form id="second">
+          <input type="text" name="second-email">
+          <input type="password" name="second-password">
+        </form>
+      `);
+      const forms = contentModule.detectLoginForms(doc);
+      const sendMessage = vi.fn((_message, callback) => {
+        callback?.({
+          action: "get_fields_result",
+          fields: { username: "second@example.com", password: "second-secret" },
+        });
+      });
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+
+      contentModule.handleQueryResponse({
+        response: {
+          action: "query_result",
+          request_id: "req-second",
+          items: [
+            {
+              id: "login-1",
+              match_rules: null,
+              accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "second@example.com", is_primary: true }],
+            },
+          ],
+        },
+        doc,
+        runtime: { sendMessage, lastError: null },
+        location: dom.window.location,
+        originatingForm: forms[1],
+      });
+
+      expect(doc.querySelector('input[name="first-email"]').value).toBe("");
+      expect(doc.querySelector('input[name="first-password"]').value).toBe("");
+      expect(doc.querySelector('input[name="second-email"]').value).toBe("second@example.com");
+      expect(doc.querySelector('input[name="second-password"]').value).toBe("second-secret");
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("scanAndQueryForms routes multiple in-flight form responses without invalidating earlier queries", () => {
+      const { doc, dom } = docFrom(`
+        <form id="first">
+          <input type="text" name="first-email">
+          <input type="password" name="first-password">
+        </form>
+        <form id="second">
+          <input type="text" name="second-email">
+          <input type="password" name="second-password">
+        </form>
+      `);
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+      const queryCallbacks = [];
+      const sendMessage = vi.fn((message, callback) => {
+        if (message.action === "query") {
+          queryCallbacks.push(callback);
+          return;
+        }
+        if (message.action === "get_fields") {
+          callback?.({
+            action: "get_fields_result",
+            fields: {
+              username: `${message.id}@example.com`,
+              password: `${message.id}-secret`,
+            },
+          });
+        }
+      });
+
+      contentModule.scanAndQueryForms(doc, { sendMessage, lastError: null }, dom.window.location);
+      expect(queryCallbacks).toHaveLength(2);
+
+      queryCallbacks[1]({
+        action: "query_result",
+        request_id: "req-second",
+        items: [
+          {
+            id: "second",
+            match_rules: null,
+            accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "second@example.com", is_primary: true }],
+          },
+        ],
+      });
+      queryCallbacks[0]({
+        action: "query_result",
+        request_id: "req-first",
+        items: [
+          {
+            id: "first",
+            match_rules: null,
+            accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "first@example.com", is_primary: true }],
+          },
+        ],
+      });
+
+      expect(doc.querySelector('input[name="first-email"]').value).toBe("first@example.com");
+      expect(doc.querySelector('input[name="first-password"]').value).toBe("first-secret");
+      expect(doc.querySelector('input[name="second-email"]').value).toBe("second@example.com");
+      expect(doc.querySelector('input[name="second-password"]').value).toBe("second-secret");
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("auth retry query_result fills the originating form on multi-form pages", async () => {
+      vi.resetModules();
+      const { doc, dom } = docFrom(`
+        <form id="first">
+          <input type="text" name="first-email">
+          <input type="password" name="first-password">
+        </form>
+        <form id="second">
+          <input type="text" name="second-email">
+          <input type="password" name="second-password">
+        </form>
+      `);
+      const runtimeListeners = [];
+      const queryCallbacks = [];
+      const sendMessage = vi.fn((message, callback) => {
+        if (message.action === "query") {
+          queryCallbacks.push({ message, callback });
+          return;
+        }
+        if (message.action === "get_fields") {
+          callback?.({
+            action: "get_fields_result",
+            fields: { username: "second@example.com", password: "second-secret" },
+          });
+        }
+      });
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+      globalThis.chrome = {
+        runtime: {
+          lastError: null,
+          sendMessage,
+          onMessage: { addListener: vi.fn((fn) => runtimeListeners.push(fn)) },
+        },
+      };
+
+      await import("../content/field-matcher.js");
+      await import("../content/content-script.js");
+
+      expect(queryCallbacks).toHaveLength(2);
+      queryCallbacks[1].callback({ action: "auth_result", authorized: false });
+      const secondFormContextId = queryCallbacks[1].message.form_context_id;
+      runtimeListeners[0](
+        {
+          action: "query_result",
+          form_context_id: secondFormContextId,
+          items: [
+            {
+              id: "login-1",
+              match_rules: null,
+              accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "second@example.com", is_primary: true }],
+            },
+          ],
+        },
+        {},
+        vi.fn(),
+      );
+
+      expect(doc.querySelector('input[name="first-email"]').value).toBe("");
+      expect(doc.querySelector('input[name="first-password"]').value).toBe("");
+      expect(doc.querySelector('input[name="second-email"]').value).toBe("second@example.com");
+      expect(doc.querySelector('input[name="second-password"]').value).toBe("second-secret");
+
+      await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
+      dom.window.close();
+      delete globalThis.chrome;
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("stale form_context_id query_result is ignored instead of falling back to the first form", async () => {
+      vi.resetModules();
+      const { doc, dom } = docFrom(`
+        <form id="first">
+          <input type="text" name="first-email">
+          <input type="password" name="first-password">
+        </form>
+      `);
+      const runtimeListeners = [];
+      const sendMessage = vi.fn();
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+      globalThis.chrome = {
+        runtime: {
+          lastError: null,
+          sendMessage,
+          onMessage: { addListener: vi.fn((fn) => runtimeListeners.push(fn)) },
+        },
+      };
+
+      await import("../content/field-matcher.js");
+      await import("../content/content-script.js");
+      const sendResponse = vi.fn();
+
+      runtimeListeners[0](
+        {
+          action: "query_result",
+          form_context_id: "stale-form-context",
+          items: [
+            {
+              id: "login-1",
+              match_rules: null,
+              accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "stale@example.com", is_primary: true }],
+            },
+          ],
+        },
+        {},
+        sendResponse,
+      );
+
+      expect(sendMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: "get_fields" }),
+        expect.any(Function),
+      );
+      expect(doc.querySelector('input[name="first-email"]').value).toBe("");
+      expect(doc.querySelector('input[name="first-password"]').value).toBe("");
+      expect(globalThis.VaultContentScript.getDiagnostics().staleScopedQueryResults).toBeGreaterThan(0);
+      expect(sendResponse).toHaveBeenCalledWith(
+        expect.objectContaining({ ignored: true, reason: "stale_form_context" }),
+      );
+
+      dom.window.close();
+      delete globalThis.chrome;
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("removed SPA form_context_id query_result is ignored instead of using a replacement form", async () => {
+      vi.resetModules();
+      const { doc, dom } = docFrom(`
+        <form id="old">
+          <input type="text" name="old-email">
+          <input type="password" name="old-password">
+        </form>
+      `);
+      const runtimeListeners = [];
+      const queryCallbacks = [];
+      const sendMessage = vi.fn((message, callback) => {
+        if (message.action === "query") queryCallbacks.push({ message, callback });
+      });
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+      globalThis.chrome = {
+        runtime: {
+          lastError: null,
+          sendMessage,
+          onMessage: { addListener: vi.fn((fn) => runtimeListeners.push(fn)) },
+        },
+      };
+
+      await import("../content/field-matcher.js");
+      await import("../content/content-script.js");
+      const staleFormContextId = queryCallbacks[0].message.form_context_id;
+      doc.querySelector("#old").remove();
+      doc.body.insertAdjacentHTML("beforeend", `
+        <form id="new">
+          <input type="text" name="new-email">
+          <input type="password" name="new-password">
+        </form>
+      `);
+
+      runtimeListeners[0](
+        {
+          action: "query_result",
+          form_context_id: staleFormContextId,
+          items: [
+            {
+              id: "login-1",
+              match_rules: null,
+              accounts: [{ account_id: PRIMARY_ACCOUNT_ID, username: "stale@example.com", is_primary: true }],
+            },
+          ],
+        },
+        {},
+        vi.fn(),
+      );
+
+      expect(doc.querySelector('input[name="new-email"]').value).toBe("");
+      expect(doc.querySelector('input[name="new-password"]').value).toBe("");
+      expect(sendMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: "get_fields" }),
+        expect.any(Function),
+      );
+
+      dom.window.close();
+      delete globalThis.chrome;
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("unlock clears processed-form state so existing forms are queried again", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const sendMessage = vi.fn();
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+
+      contentModule.scanAndQueryForms(doc, { sendMessage, lastError: null }, dom.window.location);
+      contentModule.scanAndQueryForms(doc, { sendMessage, lastError: null }, dom.window.location);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+
+      contentModule.setVaultLockedState(true);
+      contentModule.setVaultLockedState(false);
+      contentModule.scanAndQueryForms(doc, { sendMessage, lastError: null }, dom.window.location);
+
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("unknown selected account errors dismiss without filling fallback credentials", () => {
+      const { doc, dom } = docFrom(`
+        <form><input type="text" name="email"><input type="password" name="password"></form>
+      `);
+      const item = {
+        id: "login-1",
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "removed", username: "removed@example.com", is_primary: false },
+        ],
+      };
+      const sendMessage = vi.fn((_message, callback) => {
+        callback?.({ action: "error", message: "Unknown account" });
+      });
+      const form = contentModule.detectLoginForms(doc)[0];
+      const context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage, lastError: null } });
+
+      contentModule.handleAccountSelection({
+        accountId: "removed",
+        item,
+        context,
+        doc,
+        runtime: { sendMessage, lastError: null },
+        location: dom.window.location,
+      });
+
+      expect(doc.querySelector('input[name="email"]').value).toBe("");
+      expect(doc.querySelector('input[name="password"]').value).toBe("");
+      expect(doc.querySelector("[data-vault-account-picker]")).toBeNull();
+      const indicator = doc.querySelector("[data-vault-autofill-recovery-indicator]");
+      expect(indicator).not.toBeNull();
+      expect(indicator.textContent).toContain("Reintentá el escaneo");
+    });
+
+    it("selected-account get_fields Retry re-queries the affected processed form", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const item = {
+        id: "login-1",
+        match_rules: null,
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "acct-work", username: "work@example.com", is_primary: false },
+        ],
+      };
+      const queryCallbacks = [];
+      const sendMessage = vi.fn((message, callback) => {
+        if (message.action === "query") {
+          queryCallbacks.push(callback);
+          return;
+        }
+        if (message.action === "get_fields") {
+          callback?.({ action: "error", message: "temporary failure" });
+        }
+      });
+      const runtime = { sendMessage, lastError: null };
+      globalThis.window = dom.window;
+      globalThis.document = doc;
+
+      contentModule.scanAndQueryForms(doc, runtime, dom.window.location);
+      expect(queryCallbacks).toHaveLength(1);
+      queryCallbacks[0]({
+        action: "query_result",
+        request_id: "req-query",
+        items: [item],
+      });
+      const context = contentModule.getActiveAccountPickerContext();
+      contentModule.handleAccountSelection({
+        accountId: "acct-work",
+        item,
+        context,
+        doc,
+        runtime,
+        location: dom.window.location,
+      });
+
+      const indicator = doc.querySelector("[data-vault-autofill-recovery-indicator]");
+      expect(indicator).not.toBeNull();
+      indicator.querySelector("button").click();
+
+      expect(queryCallbacks).toHaveLength(2);
+      queryCallbacks[1]({
+        action: "query_result",
+        request_id: "req-retry",
+        items: [item],
+      });
+      expect(doc.querySelector("[data-vault-account-picker]")).not.toBeNull();
+      expect(doc.querySelector('input[name="email"]').value).toBe("");
+      expect(doc.querySelector('input[name="password"]').value).toBe("");
+      delete globalThis.window;
+      delete globalThis.document;
+    });
+
+    it("Escape and outside click dismiss the account picker without requesting credentials", () => {
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const item = {
+        id: "login-1",
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "acct-work", username: "work@example.com", is_primary: false },
+        ],
+      };
+      const sendMessage = vi.fn();
+      let form = contentModule.detectLoginForms(doc)[0];
+      let context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage } });
+      doc.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape" }));
+      expect(doc.querySelector("[data-vault-account-picker]")).toBeNull();
+
+      form = contentModule.detectLoginForms(doc)[0];
+      context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage } });
+      doc.body.dispatchEvent(new dom.window.MouseEvent("pointerdown", { bubbles: true }));
+      expect(doc.querySelector("[data-vault-account-picker]")).toBeNull();
+      expect(sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("selected account credentials still auto-clear from content-script memory after 30 seconds", () => {
+      vi.useFakeTimers();
+      const { doc, dom } = docFrom(`
+        <form>
+          <input type="text" name="email">
+          <input type="password" name="password">
+        </form>
+      `);
+      const item = {
+        id: "login-1",
+        accounts: [
+          { account_id: PRIMARY_ACCOUNT_ID, username: "main@example.com", is_primary: true },
+          { account_id: "acct-work", username: "work@example.com", is_primary: false },
+        ],
+      };
+      const sendMessage = vi.fn((_message, callback) => {
+        callback?.({
+          action: "get_fields_result",
+          fields: { username: "work@example.com", password: "work-secret" },
+        });
+      });
+      const form = contentModule.detectLoginForms(doc)[0];
+      const context = contentModule.createAccountPickerContext(item, form, dom.window.location);
+      contentModule.renderAccountPicker({ item, context, doc, runtime: { sendMessage, lastError: null } });
+
+      contentModule.handleAccountSelection({
+        accountId: "acct-work",
+        item,
+        context,
+        doc,
+        runtime: { sendMessage, lastError: null },
+        location: dom.window.location,
+      });
+
+      expect(contentModule.getStoredUsername()).toBe("work@example.com");
+      expect(contentModule.getStoredPassword()).toBe("work-secret");
+      vi.advanceTimersByTime(30000);
+      expect(contentModule.getStoredUsername()).toBeNull();
+      expect(contentModule.getStoredPassword()).toBeNull();
+      vi.useRealTimers();
     });
 
     it("test_content_script_zero_match_no_op — query returns 0 matches → no fill, no error", () => {
@@ -1709,6 +3094,43 @@ describe("Slice F: Field Matching Engine + Auto-Fill Executor", () => {
       expect(removed).toBeNull();
 
       // Cleanup
+      delete globalThis.document;
+      delete globalThis.window;
+    });
+
+    it("content script shows auth timeout recovery and rescans on retry", async () => {
+      const { JSDOM } = await import("jsdom");
+      const dom = new JSDOM(
+        `<!DOCTYPE html><html><body>
+          <form><input type="text" name="loginUser" /><input type="password" name="loginPass" /></form>
+        </body></html>`,
+        { url: "https://github.com/login" }
+      );
+      const sendMessage = vi.fn();
+      globalThis.document = dom.window.document;
+      globalThis.window = dom.window;
+
+      await import("../content/content-script.js");
+      const csModule = globalThis.VaultContentScript;
+
+      csModule.showAuthTimeoutIndicator({
+        doc: dom.window.document,
+        location: dom.window.location,
+        runtime: { sendMessage, lastError: null },
+      });
+
+      const indicator = dom.window.document.querySelector("[data-vault-auth-timeout-indicator]");
+      expect(indicator).not.toBeNull();
+      expect(indicator.textContent).toContain("Vault no pudo confirmar la autorización");
+      expect(indicator.textContent).toContain("Reintentar");
+
+      indicator.querySelector("button").click();
+      expect(sendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "query", hostname: "github.com" }),
+        expect.any(Function),
+      );
+      expect(dom.window.document.querySelector("[data-vault-auth-timeout-indicator]")).toBeNull();
+
       delete globalThis.document;
       delete globalThis.window;
     });

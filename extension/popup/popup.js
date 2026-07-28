@@ -19,7 +19,7 @@
  * @param {object} state - State object from background SW.
  * @param {string} state.state - "locked" | "unlocked" | "authorized" | "filling".
  * @param {string} [state.hostname] - The active tab's hostname.
- * @param {Array<{id: string, title: string}>} [state.matches] - Matching login items.
+ * @param {Array<{id: string, title: string, accounts?: Array<{username: string}>}>} [state.matches] - Matching login items.
  */
 export function renderState(container, state) {
   if (!container) return;
@@ -78,12 +78,46 @@ export function renderState(container, state) {
         for (const item of matches) {
           const li = document.createElement("li");
           li.className = "match-item";
-          li.textContent = item.title;
+          li.appendChild(renderMatchTitle(item));
+          const accountSummary = renderAccountSummary(item);
+          if (accountSummary) {
+            li.appendChild(accountSummary);
+          }
           matchesList.appendChild(li);
         }
       }
     }
   }
+}
+
+function renderMatchTitle(item) {
+  const title = document.createElement("span");
+  title.className = "match-title";
+  title.textContent = item.title || "Login";
+  return title;
+}
+
+function renderAccountSummary(item) {
+  const accounts = Array.isArray(item?.accounts) ? item.accounts : [];
+  if (accounts.length === 0) return null;
+
+  const wrapper = document.createElement("div");
+  wrapper.className = "match-accounts";
+  wrapper.setAttribute("aria-label", "Cuentas disponibles");
+
+  const count = document.createElement("span");
+  count.className = "match-account-count";
+  count.textContent = accounts.length === 1 ? "1 cuenta" : `${accounts.length} cuentas`;
+  wrapper.appendChild(count);
+
+  for (const account of accounts) {
+    const username = document.createElement("span");
+    username.className = "match-account-username";
+    username.textContent = account?.username || "Cuenta sin usuario";
+    wrapper.appendChild(username);
+  }
+
+  return wrapper;
 }
 
 // ---------------------------------------------------------------------------

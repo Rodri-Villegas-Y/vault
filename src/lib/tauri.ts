@@ -6,12 +6,10 @@ import type {
   AuthRequestPayload,
   BackupInfo,
   Category,
-  FieldValues,
   GlobalShortcutPayload,
   IdlingPayload,
   ItemDetailDto,
   ItemSummary,
-  LoginSuggestion,
   NoteShortcutBinding,
   PasswordGenOptions,
   SessionStatus,
@@ -252,6 +250,19 @@ export function copyField(itemId: string, fieldName: string): Promise<void> {
 }
 
 /**
+ * `copy_login_account_field(item_id, account_id, field_name)` → `()`.
+ * Resolves one Login account username/password field and copies it through the
+ * same backend-owned guarded auto-clear path as primary `copy_field`.
+ */
+export function copyLoginAccountField(
+  itemId: string,
+  accountId: string,
+  fieldName: "username" | "password",
+): Promise<void> {
+  return invoke<void>("copy_login_account_field", { itemId, accountId, fieldName });
+}
+
+/**
  * `export_vault(path, master_password)` → `()`. Writes a versioned `.vault`
  * file; the master password re-derives the envelope KEK (data-portability spec).
  */
@@ -277,29 +288,6 @@ export function switchToBackup(): Promise<void> {
 /** `list_backups()` → `BackupInfo[]`. At most one backup slot per invariant. */
 export function listBackups(): Promise<BackupInfo[]> {
   return invoke<BackupInfo[]>("list_backups");
-}
-
-// ---------------------------------------------------------------------------
-// Extension commands (Slice D)
-// ---------------------------------------------------------------------------
-
-/**
- * `search_logins_by_hostname(hostname)` → `LoginSuggestion[]`.
- * Scans all login items, decrypts the `url` field, extracts the hostname,
- * and returns matching items with decrypted titles and match_rules.
- * Requires an unlocked session.
- */
-export function searchLoginsByHostname(hostname: string): Promise<LoginSuggestion[]> {
-  return invoke<LoginSuggestion[]>("search_logins_by_hostname", { hostname });
-}
-
-/**
- * `get_login_fields_by_id(item_id, fields)` → `FieldValues`.
- * Decrypts only the requested fields for a single login item.
- * Requires an unlocked session.
- */
-export function getLoginFields(id: string, fields: string[]): Promise<FieldValues> {
-  return invoke<FieldValues>("get_login_fields_by_id", { itemId: id, fields });
 }
 
 // ---------------------------------------------------------------------------

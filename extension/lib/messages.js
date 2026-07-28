@@ -19,6 +19,10 @@ export const ACTION_GET_STATE = "get_state";
 export const ACTION_LIST_AUTHORIZED_SITES = "list_authorized_sites";
 export const ACTION_REVOKE_AUTHORIZED_SITE = "revoke_authorized_site";
 
+// Login account protocol constants. Keep these names aligned with the
+// frontend/Rust constants even though extension JS cannot share TS/Rust code.
+export const PRIMARY_ACCOUNT_ID = "primary";
+
 // ---------------------------------------------------------------------------
 // Known actions (for validation)
 // ---------------------------------------------------------------------------
@@ -81,13 +85,21 @@ export function buildQuery(hostname, url = null, requestId = null) {
  * @param {string[]} fields - The field names to decrypt.
  * @returns {object}
  */
-export function buildGetFields(id, fields, requestId = null, url = null, hostname = null) {
+export function buildGetFields({
+  id,
+  fields,
+  requestId = null,
+  url = null,
+  hostname = null,
+  accountId = null,
+}) {
   return buildMessage(ACTION_GET_FIELDS, {
     id,
     fields,
     ...(url ? { url } : {}),
     ...(hostname ? { hostname } : {}),
     ...(requestId ? { request_id: requestId } : {}),
+    ...(accountId ? { account_id: accountId } : {}),
   });
 }
 

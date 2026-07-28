@@ -27,6 +27,8 @@ pub struct NmRequest {
     #[serde(default)]
     pub fields: Option<Vec<String>>,
     #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
     pub pin: Option<String>,
     #[serde(default)]
     pub request_id: Option<String>,
@@ -74,6 +76,14 @@ pub struct LoginSuggestionDto {
     pub id: String,
     pub title: String,
     pub match_rules: Option<String>,
+    pub accounts: Vec<LoginAccountSummaryDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LoginAccountSummaryDto {
+    pub account_id: String,
+    pub username: String,
+    pub is_primary: bool,
 }
 
 /// Read a 4-byte LE length-prefixed JSON message from a reader.
@@ -294,6 +304,11 @@ mod tests {
                 id: "abc".into(),
                 title: "Test".into(),
                 match_rules: None,
+                accounts: vec![LoginAccountSummaryDto {
+                    account_id: "primary".into(),
+                    username: "alice@example.com".into(),
+                    is_primary: true,
+                }],
             }],
         };
 
@@ -308,5 +323,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(json_bytes).unwrap();
         assert_eq!(parsed["action"], "query_result");
         assert_eq!(parsed["items"][0]["id"], "abc");
+        assert_eq!(parsed["items"][0]["accounts"][0]["account_id"], "primary");
+        assert!(parsed["items"][0]["accounts"][0].get("password").is_none());
     }
 }

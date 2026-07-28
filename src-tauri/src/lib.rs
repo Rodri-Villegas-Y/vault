@@ -35,8 +35,7 @@ pub mod session;
 
 use clipboard::ArboardClipboard;
 use commands::{
-    BackupInfo, CopyOutcome, FieldValues, IdlingPayload, ItemDetailDto, ItemSummary,
-    LoginSuggestion, SessionStatus, SetupResult,
+    BackupInfo, CopyOutcome, IdlingPayload, ItemDetailDto, ItemSummary, SessionStatus, SetupResult,
 };
 use crypto::PasswordGenOptions;
 use session::{IdleActionResult, LockSessionKind, VaultError, VaultState, IDLE_TICK_SECS};
@@ -282,6 +281,33 @@ fn to_err(e: VaultError) -> String {
     e.to_string()
 }
 
+fn start_extension_services<F>(mut start_pipe_server: F) -> Result<(), String>
+where
+    F: FnMut() -> Result<(), VaultError>,
+{
+    start_pipe_server().map_err(|e| format!("extension service startup failed: {e}"))
+}
+
+fn start_extension_services_for_setup<F>(start_pipe_server: F)
+where
+    F: FnMut() -> Result<(), VaultError>,
+{
+    if let Err(error) = start_extension_services(start_pipe_server) {
+        eprintln!("warning: {error}; continuing setup without browser extension services");
+    }
+}
+
+fn start_extension_services_for_unlocked_status<F>(status: &mut SessionStatus, start_pipe_server: F)
+where
+    F: FnMut() -> Result<(), VaultError>,
+{
+    if let Err(error) = start_extension_services(start_pipe_server) {
+        let warning = format!("{error}; continuing unlock without browser extension services");
+        eprintln!("warning: {warning}");
+        status.warning = Some(warning);
+    }
+}
+
 /// Lock a managed [`Mutex<VaultState>`](Arc<Mutex<VaultState>>) tolerating
 /// poison (use the inner value anyway so a panicking timer task never wedges
 /// the whole app).
@@ -298,10 +324,16 @@ fn lock_state<'a>(
 #[tauri::command]
 fn setup_vault(
     master_password: String,
+    app: AppHandle,
     state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<SetupResult, String> {
+    let vault_arc = state.inner().clone();
     let mut s = lock_state(&state);
-    commands::setup_vault_inner(&mut s, &master_password).map_err(to_err)
+    let setup = commands::setup_vault_inner(&mut s, &master_password).map_err(to_err)?;
+    start_extension_services_for_setup(|| {
+        commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone())
+    });
+    Ok(setup)
 }
 
 #[tauri::command]
@@ -314,9 +346,11 @@ fn unlock_vault(
     let delay_ms = {
         let mut s = lock_state(&state);
         match commands::unlock_vault_inner(&mut s, &master_password) {
-            Ok(st) => {
+            Ok(mut st) => {
                 // Start extension services (pipe server) on unlock
-                let _ = commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone());
+                start_extension_services_for_unlocked_status(&mut st, || {
+                    commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone())
+                });
                 return Ok(st);
             }
             Err(VaultError::RateLimited { delay_ms }) => delay_ms,
@@ -341,9 +375,11 @@ fn unlock_quick(
     let delay_ms = {
         let mut s = lock_state(&state);
         match commands::unlock_quick_inner(&mut s, &pin) {
-            Ok(st) => {
+            Ok(mut st) => {
                 // Re-start extension services (pipe server) on quick-PIN resume
-                let _ = commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone());
+                start_extension_services_for_unlocked_status(&mut st, || {
+                    commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone())
+                });
                 return Ok(st);
             }
             Err(VaultError::RateLimited { delay_ms }) => delay_ms,
@@ -572,6 +608,35 @@ fn copy_field(
     Ok(())
 }
 
+#[tauri::command]
+fn copy_login_account_field(
+    item_id: String,
+    account_id: String,
+    field_name: String,
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<VaultState>>>,
+) -> Result<(), String> {
+    let (owner, clear_after_secs, backend) = {
+        let mut s = lock_state(&state);
+        let outcome: CopyOutcome =
+            commands::copy_login_account_field_inner(&mut s, item_id, account_id, field_name)
+                .map_err(to_err)?;
+        let backend = s.clipboard.clone();
+        (outcome.owner, outcome.clear_after_secs, backend)
+    };
+    // Spawn the auto-clear timer off the VaultState lock so the session mutex
+    // is never held across the delay.
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(clear_after_secs as u64));
+        let cleared = crate::clipboard::guarded_clear(backend.as_ref(), &owner).unwrap_or(false);
+        if cleared {
+            let _ = app2.emit(EVENT_CLIPBOARD_CLEARED, ());
+        }
+    });
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Extension commands (Slice D)
 // ---------------------------------------------------------------------------
@@ -583,29 +648,30 @@ fn authorize_extension_domain(
     app: AppHandle,
     state: State<'_, Arc<Mutex<VaultState>>>,
 ) -> Result<bool, String> {
-    let delay_ms = {
+    let authorized = {
         let mut s = lock_state(&state);
         match commands::authorize_extension_domain_inner(&mut s, &hostname, &credential) {
-            Ok(authorized) => {
-                if authorized {
-                    let _ = app.emit(
-                        EVENT_EXTERNAL_AUTHORIZED,
-                        ExternalAuthRequestPayload {
-                            hostname: hostname.clone(),
-                            item_title: String::new(),
-                        },
-                    );
+            Ok(authorized) => authorized,
+            Err(VaultError::RateLimited { delay_ms }) => {
+                drop(s);
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
                 }
-                return Ok(authorized);
+                return Err(to_err(VaultError::RateLimited { delay_ms }));
             }
-            Err(VaultError::RateLimited { delay_ms }) => delay_ms,
             Err(e) => return Err(to_err(e)),
         }
     };
-    if delay_ms > 0 {
-        std::thread::sleep(Duration::from_millis(delay_ms));
+    if authorized {
+        let _ = app.emit(
+            EVENT_EXTERNAL_AUTHORIZED,
+            ExternalAuthRequestPayload {
+                hostname: hostname.clone(),
+                item_title: String::new(),
+            },
+        );
     }
-    Err(to_err(VaultError::RateLimited { delay_ms }))
+    Ok(authorized)
 }
 
 #[tauri::command]
@@ -623,25 +689,6 @@ fn revoke_extension_site(
 ) -> Result<bool, String> {
     let mut s = lock_state(&state);
     commands::revoke_extension_site_inner(&mut s, &hostname).map_err(to_err)
-}
-
-#[tauri::command]
-fn search_logins_by_hostname(
-    hostname: String,
-    state: State<'_, Arc<Mutex<VaultState>>>,
-) -> Result<Vec<LoginSuggestion>, String> {
-    let mut s = lock_state(&state);
-    commands::search_logins_by_hostname_inner(&mut s, &hostname).map_err(to_err)
-}
-
-#[tauri::command]
-fn get_login_fields_by_id(
-    item_id: String,
-    fields: Vec<String>,
-    state: State<'_, Arc<Mutex<VaultState>>>,
-) -> Result<FieldValues, String> {
-    let mut s = lock_state(&state);
-    commands::get_login_fields_inner(&mut s, &item_id, fields).map_err(to_err)
 }
 
 /// Register the browser extension NM host with the OS (Slash H.5).
@@ -679,7 +726,9 @@ fn import_vault(
     let vault_arc = state.inner().clone();
     let mut s = lock_state(&state);
     let status = commands::import_vault_inner(&mut s, path, master_password).map_err(to_err)?;
-    let _ = commands::start_pipe_server(&mut s, vault_arc, app);
+    start_extension_services(|| {
+        commands::start_pipe_server(&mut s, vault_arc.clone(), app.clone())
+    })?;
     Ok(status)
 }
 
@@ -816,6 +865,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn extension_service_startup_errors_are_returned_to_command_callers() {
+        let err = start_extension_services(|| Err(VaultError::Io("pipe unavailable".into())))
+            .expect_err("startup failure must be surfaced");
+
+        assert!(
+            err.contains("extension service startup failed: io error: pipe unavailable"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn extension_service_startup_success_returns_ok() {
+        start_extension_services(|| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn setup_extension_service_startup_failure_is_degraded_success() {
+        start_extension_services_for_setup(|| Err(VaultError::Io("pipe unavailable".into())));
+    }
+
+    #[test]
+    fn unlocked_extension_service_startup_failure_is_degraded_status() {
+        let mut status = SessionStatus {
+            locked: false,
+            lock_kind: LockKind::Unlocked,
+            setup: true,
+            quick_pin_configured: false,
+            timeout_secs: 300,
+            clipboard_clear_secs: 20,
+            idle_lock_enabled: true,
+            warning: None,
+        };
+
+        start_extension_services_for_unlocked_status(&mut status, || {
+            Err(VaultError::Io("pipe unavailable".into()))
+        });
+
+        let warning = status.warning.expect("warning must be observable");
+        assert!(
+            warning.contains("extension service startup failed: io error: pipe unavailable"),
+            "unexpected warning: {warning}"
+        );
+        assert!(
+            warning.contains("continuing unlock without browser extension services"),
+            "unexpected warning: {warning}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Slice B: Auth token map tests
     // -----------------------------------------------------------------------
@@ -908,7 +1006,10 @@ mod tests {
     fn idling_event_payload_emits_when_session_active_and_idle_lock_enabled() {
         let state = harness_state_with_session(true);
         let payload = idling_event_payload(&state, crate::session::now_unix_secs());
-        assert!(payload.is_some(), "expected a payload when idle-lock is enabled");
+        assert!(
+            payload.is_some(),
+            "expected a payload when idle-lock is enabled"
+        );
         let p = payload.unwrap();
         assert_eq!(p.timeout_secs, state.config.timeout_sec);
     }
@@ -1332,8 +1433,8 @@ mod tests {
 
         // Dispatch that simulates a real DB query result
         let dispatch: pipe_server::DispatchFn = Arc::new(|req| match req {
-            pipe_server::BridgeRequest::Query { hostname } => {
-                assert_eq!(hostname, "github.com");
+            pipe_server::BridgeRequest::Query { current_url } => {
+                assert_eq!(current_url, "https://github.com/login");
                 pipe_server::BridgeResponse::QueryResult {
                     items: vec![
                         pipe_server::LoginSuggestion {
@@ -1343,11 +1444,21 @@ mod tests {
                                 r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#
                                     .into(),
                             ),
+                            accounts: vec![pipe_server::LoginAccountSummary {
+                                account_id: "primary".into(),
+                                username: "alice@example.com".into(),
+                                is_primary: true,
+                            }],
                         },
                         pipe_server::LoginSuggestion {
                             id: "item-2".into(),
                             title: "GitHub Work".into(),
                             match_rules: None,
+                            accounts: vec![pipe_server::LoginAccountSummary {
+                                account_id: "primary".into(),
+                                username: "work@example.com".into(),
+                                is_primary: true,
+                            }],
                         },
                     ],
                 }
@@ -1366,7 +1477,7 @@ mod tests {
 
         // Query request
         let query = pipe_server::BridgeRequest::Query {
-            hostname: "github.com".into(),
+            current_url: "https://github.com/login".into(),
         };
         let qbytes = borsh::to_vec(&query).unwrap();
         let len = qbytes.len() as u32;
@@ -1424,6 +1535,11 @@ mod tests {
                     match_rules: Some(
                         r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#.into(),
                     ),
+                    accounts: vec![pipe_server::LoginAccountSummary {
+                        account_id: "primary".into(),
+                        username: "alice@example.com".into(),
+                        is_primary: true,
+                    }],
                 }],
             },
             pipe_server::BridgeResponse::FieldValues {
@@ -1656,8 +1772,7 @@ pub fn run() {
             clear_note_shortcut,
             generate_password,
             copy_field,
-            search_logins_by_hostname,
-            get_login_fields_by_id,
+            copy_login_account_field,
             authorize_extension_domain,
             list_authorized_extension_sites,
             revoke_extension_site,

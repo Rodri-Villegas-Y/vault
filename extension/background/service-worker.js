@@ -41,9 +41,6 @@ let nmPort;
 /** Active-tab scoped state shown by the popup and used for auth retry context. */
 const tabContexts = new Map();
 
-/** Pending messages queued while NM port is disconnected. */
-let pendingMessages = [];
-
 /** Reconnect timer ID. */
 let reconnectTimer = null;
 
@@ -53,7 +50,21 @@ let nmFatalError = null;
 /** Auth retry state — tracks pending auth per tab/request context. */
 let authRetryState = null; // { hostname, url, tabId, attempts, timerId }
 
+/** True after a recoverable NM disconnect until the next successful reconnect. */
+let recoveringFromDisconnect = false;
+
 let nextRequestId = 1;
+
+const diagnostics = {
+  nmConnectFailures: 0,
+  nmSendFailures: 0,
+  nmDisconnects: 0,
+  requestScopedErrors: 0,
+  unknownQueryResults: 0,
+  unknownGetFieldsResults: 0,
+  unknownAuthResults: 0,
+  authRetryTimeouts: 0,
+};
 
 // ---------------------------------------------------------------------------
 // Public API (exported for testing)
@@ -89,14 +100,24 @@ export function connectNmPort() {
     init();
     extState.transition("nm_connected");
 
-    // Flush any pending messages
-    flushPendingMessages();
+    if (recoveringFromDisconnect) {
+      recoveringFromDisconnect = false;
+      broadcastToContentScripts({
+        action: "state_changed",
+        state: "unlocked",
+      });
+    }
 
     return nmPort;
   } catch (error) {
     console.error("[Vault SW] Failed to connect NM port:", error);
+    diagnostics.nmConnectFailures += 1;
     return null;
   }
+}
+
+export function getDiagnostics() {
+  return { ...diagnostics };
 }
 
 /**
@@ -125,16 +146,18 @@ export function handleMessage(message, sender, sendResponse) {
         tabContexts.set(tabId, {
           hostname,
           url,
+          requestId: null,
           authorized: false,
           matches: [],
         });
       }
       const requestId = createRequestId();
+      const formContextId = message.form_context_id || null;
       forwardToNmHost(
         buildQuery(hostname, url, requestId),
         tabId,
         sendResponse,
-        { requestId, kind: "query", hostname, url }
+        { requestId, kind: "query", hostname, url, formContextId }
       );
       break;
     }
@@ -152,11 +175,19 @@ export function handleMessage(message, sender, sendResponse) {
         break;
       }
       const requestId = createRequestId();
+      const accountId = message.account_id || null;
       forwardToNmHost(
-        buildGetFields(message.id, message.fields, requestId, url, hostname),
+        buildGetFields({
+          id: message.id,
+          fields: message.fields,
+          requestId,
+          url,
+          hostname,
+          accountId,
+        }),
         tabId,
         sendResponse,
-        { requestId, kind: "get_fields", hostname, url }
+        { requestId, kind: "get_fields", hostname, url, accountId }
       );
       break;
     }
@@ -203,6 +234,11 @@ export function handleMessage(message, sender, sendResponse) {
  * @param {object} requestContext - Context used to route the NM response safely.
  */
 export function forwardToNmHost(message, tabId, sendResponse, requestContext = {}) {
+  if (nmFatalError) {
+    sendRequestScopedError(sendResponse, requestContext, "Native Messaging host unavailable", nmFatalError);
+    return;
+  }
+
   // Connect NM port if not already connected
   if (!nmPort) {
     connectNmPort();
@@ -221,6 +257,7 @@ export function forwardToNmHost(message, tabId, sendResponse, requestContext = {
       }
     } catch (error) {
       console.error("[Vault SW] Failed to send message to NM host:", error);
+      diagnostics.nmSendFailures += 1;
       if (sendResponse) {
         sendResponse({
           action: "error",
@@ -229,8 +266,12 @@ export function forwardToNmHost(message, tabId, sendResponse, requestContext = {
       }
     }
   } else {
-    // Queue the message for when NM port reconnects
-    pendingMessages.push({ message, tabId, sendResponse, requestContext });
+    sendRequestScopedError(
+      sendResponse,
+      requestContext,
+      "Native Messaging host unavailable",
+      "Unable to connect to the native host"
+    );
   }
 }
 
@@ -251,6 +292,7 @@ export function handleNmPortMessage(response) {
       const pending = takePendingResponse(response, "query");
       const items = Array.isArray(response.items) ? response.items : [];
       if (response.request_id && !pending) {
+        diagnostics.unknownQueryResults += 1;
         console.warn("[Vault SW] Ignoring query_result for unknown request_id", {
           count: items.length,
         });
@@ -267,7 +309,11 @@ export function handleNmPortMessage(response) {
           url: pending.url || null,
           authorized: items.length > 0,
           matches: items,
+          requestId: response.request_id || pending.requestId,
         });
+      }
+      if (items.length > 0 || response.authorized === true) {
+        stopAuthRetry();
       }
       routeResponseToOriginatingTab(response, pending);
       break;
@@ -277,6 +323,7 @@ export function handleNmPortMessage(response) {
       // Route field values to the requesting content script
       const pending = takePendingResponse(response, "get_fields");
       if (response.request_id && !pending) {
+        diagnostics.unknownGetFieldsResults += 1;
         console.warn("[Vault SW] Ignoring get_fields_result for unknown request_id");
         break;
       }
@@ -294,6 +341,7 @@ export function handleNmPortMessage(response) {
     case "auth_result": {
       const pending = takePendingResponse(response, "query");
       if (response.request_id && !pending) {
+        diagnostics.unknownAuthResults += 1;
         console.warn("[Vault SW] Ignoring auth_result for unknown request_id");
         break;
       }
@@ -305,6 +353,8 @@ export function handleNmPortMessage(response) {
         });
       }
       if (!response.authorized) {
+        routeResponseToOriginatingTab(response, pending);
+
         // Emit auth_required state to content scripts
         routeMessageToTab(pending?.tabId, {
           action: "state_changed",
@@ -313,7 +363,12 @@ export function handleNmPortMessage(response) {
 
         // Start auth retry polling if we have a pending hostname
         if (pending?.hostname && !authRetryState) {
-          startAuthRetry(pending.hostname, pending.url || null, pending.tabId);
+          startAuthRetry(
+            pending.hostname,
+            pending.url || null,
+            pending.tabId,
+            pending.formContextId || null
+          );
         }
       } else {
         // Auth succeeded — stop retry and process queued requests
@@ -324,9 +379,14 @@ export function handleNmPortMessage(response) {
         const context = pending?.hostname ? pending : retryContext;
         if (context?.hostname) {
           handleMessage(
-            { action: "query", hostname: context.hostname, url: context.url || null },
+            {
+              action: "query",
+              hostname: context.hostname,
+              url: context.url || null,
+              form_context_id: context.formContextId || null,
+            },
             { tab: { id: context.tabId } },
-            () => {}
+            undefined
           );
         }
       }
@@ -361,6 +421,7 @@ export function handleNmPortMessage(response) {
 export function handleNmPortDisconnect() {
   const lastError = chrome.runtime?.lastError?.message || "";
   console.warn("[Vault SW] NM port disconnected", lastError);
+  diagnostics.nmDisconnects += 1;
 
   if (lastError.toLowerCase().includes("forbidden")) {
     nmFatalError = lastError;
@@ -385,6 +446,12 @@ export function handleNmPortDisconnect() {
     state: "locked",
   });
 
+  // Complete pending response callbacks with request-scoped errors.
+  failPendingResponses(
+    nmFatalError ? "Native Messaging host fatal error" : "Native Messaging host disconnected",
+    nmFatalError || lastError || "Native host disconnected before the request completed"
+  );
+
   // Clear pending response callbacks
   _pendingResponses.clear();
 
@@ -392,6 +459,7 @@ export function handleNmPortDisconnect() {
   // native host manifest does not allow this extension ID, so reconnect loops
   // will never recover until the registry/manifest is fixed.
   if (!nmFatalError) {
+    recoveringFromDisconnect = true;
     scheduleReconnect();
   }
 }
@@ -407,13 +475,14 @@ export function handleNmPortDisconnect() {
  *
  * @param {string} hostname - The domain awaiting authorization.
  */
-export function startAuthRetry(hostname, url = null, tabId = undefined) {
+export function startAuthRetry(hostname, url = null, tabId = undefined, formContextId = null) {
   stopAuthRetry();
 
   authRetryState = {
     hostname,
     url,
     tabId,
+    formContextId,
     attempts: 0,
     timerId: null,
   };
@@ -433,14 +502,27 @@ function scheduleAuthRetry() {
 
     authRetryState.attempts += 1;
 
-    if (authRetryState.attempts > AUTH_RETRY_MAX_ATTEMPTS) {
-      console.warn("[Vault SW] Auth retry max attempts reached for", authRetryState.hostname);
+    if (authRetryState.attempts >= AUTH_RETRY_MAX_ATTEMPTS) {
+      const timeoutContext = authRetryState;
+      console.warn("[Vault SW] Auth retry max attempts reached for", timeoutContext.hostname);
+      diagnostics.authRetryTimeouts += 1;
+      if (timeoutContext.tabId !== undefined) {
+        updateTabContext(timeoutContext.tabId, {
+          hostname: timeoutContext.hostname,
+          url: timeoutContext.url || null,
+          authorized: false,
+        });
+      }
+      routeMessageToTab(timeoutContext.tabId, {
+        action: "state_changed",
+        state: "auth_timeout",
+      });
       stopAuthRetry();
       return;
     }
 
     // Re-send query to check if auth was granted
-    const { hostname, url, tabId } = authRetryState;
+    const { hostname, url, tabId, formContextId } = authRetryState;
     if (!nmPort) {
       connectNmPort();
     }
@@ -453,6 +535,7 @@ function scheduleAuthRetry() {
           kind: "query",
           hostname,
           url,
+          formContextId,
         });
         nmPort.postMessage(buildQuery(hostname, url || null, requestId));
         // Schedule next attempt (even if this one might succeed,
@@ -536,12 +619,41 @@ function takePendingResponse(response, expectedKind) {
   return null;
 }
 
+function buildRequestScopedError(requestContext = {}, message, detail) {
+  return {
+    action: "error",
+    request_id: requestContext.requestId,
+    message,
+    detail,
+  };
+}
+
+function sendRequestScopedError(sendResponse, requestContext, message, detail) {
+  diagnostics.requestScopedErrors += 1;
+  if (sendResponse) {
+    sendResponse(buildRequestScopedError(requestContext, message, detail));
+  }
+}
+
+function failPendingResponses(message, detail) {
+  for (const [requestId, pending] of _pendingResponses.entries()) {
+    diagnostics.requestScopedErrors += 1;
+    pending.sendResponse?.(
+      buildRequestScopedError({ ...pending, requestId }, message, detail)
+    );
+  }
+  _pendingResponses.clear();
+}
+
 function routeResponseToOriginatingTab(response, pending) {
+  const routedResponse = pending?.formContextId
+    ? { ...response, form_context_id: pending.formContextId }
+    : response;
   if (pending?.sendResponse) {
-    pending.sendResponse(response);
+    pending.sendResponse(routedResponse);
     return;
   }
-  routeMessageToTab(pending?.tabId, response);
+  routeMessageToTab(pending?.tabId, routedResponse);
 }
 
 function routeMessageToTab(tabId, message) {
@@ -566,20 +678,6 @@ function scheduleReconnect() {
     console.log("[Vault SW] Attempting NM port reconnection...");
     connectNmPort();
   }, RECONNECT_DELAY_MS);
-}
-
-/**
- * Flush messages queued while NM port was disconnected.
- */
-function flushPendingMessages() {
-  if (pendingMessages.length === 0) return;
-
-  const messages = [...pendingMessages];
-  pendingMessages = [];
-
-  for (const { message, tabId, sendResponse, requestContext } of messages) {
-    forwardToNmHost(message, tabId, sendResponse, requestContext);
-  }
 }
 
 /**

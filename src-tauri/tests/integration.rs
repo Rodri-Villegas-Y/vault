@@ -251,10 +251,14 @@ fn set_favorite_command_updates_summary_and_resorts() {
 
     let mut alpha = HashMap::new();
     alpha.insert("title".to_string(), "Alpha".to_string());
+    alpha.insert("username".to_string(), "alpha@example.com".to_string());
+    alpha.insert("password".to_string(), "alpha-secret".to_string());
     let alpha_id = create_item_inner(&mut state, "login".to_string(), alpha).unwrap();
 
     let mut beta = HashMap::new();
     beta.insert("title".to_string(), "Beta".to_string());
+    beta.insert("username".to_string(), "beta@example.com".to_string());
+    beta.insert("password".to_string(), "beta-secret".to_string());
     let beta_id = create_item_inner(&mut state, "login".to_string(), beta).unwrap();
 
     set_favorite_inner(&mut state, &alpha_id, true).unwrap();
@@ -563,6 +567,7 @@ fn manual_lock_clears_clipboard_vault_copied_to() {
 
     let mut fields = HashMap::new();
     fields.insert("title".to_string(), "Bank".to_string());
+    fields.insert("username".to_string(), "bank@example.com".to_string());
     fields.insert("password".to_string(), "tr0ub4dor&3".to_string());
     let id = create_item_inner(&mut state, "login".to_string(), fields).unwrap();
 
@@ -585,6 +590,7 @@ fn manual_lock_leaves_clipboard_alone_if_other_app_overwrote() {
 
     let mut fields = HashMap::new();
     fields.insert("title".to_string(), "Bank".to_string());
+    fields.insert("username".to_string(), "bank@example.com".to_string());
     fields.insert("password".to_string(), "tr0ub4dor&3".to_string());
     let id = create_item_inner(&mut state, "login".to_string(), fields).unwrap();
 
@@ -643,6 +649,10 @@ fn update_delete_search_work() {
         let mut f = HashMap::new();
         f.insert("title".to_string(), title.to_string());
         f.insert("notes".to_string(), extra.to_string());
+        if cat == "login" {
+            f.insert("username".to_string(), format!("{title}@example.com"));
+            f.insert("password".to_string(), format!("secret-{title}"));
+        }
         create_item_inner(&mut state, cat.to_string(), f).unwrap()
     };
     let a = mk("GitHub", "login", "personal");
@@ -727,8 +737,14 @@ fn session_status_returns_config_refreshed_from_persisted_metadata() {
 
     let st = session_status_inner(&mut state).unwrap();
     assert_eq!(st.timeout_secs, 120, "snapshot must use persisted timeout");
-    assert_eq!(st.clipboard_clear_secs, 15, "snapshot must use persisted clipboard");
-    assert!(!st.idle_lock_enabled, "snapshot must use persisted idle_lock_enabled");
+    assert_eq!(
+        st.clipboard_clear_secs, 15,
+        "snapshot must use persisted clipboard"
+    );
+    assert!(
+        !st.idle_lock_enabled,
+        "snapshot must use persisted idle_lock_enabled"
+    );
 }
 
 #[test]
@@ -756,8 +772,7 @@ fn set_session_config_does_not_apply_in_memory_when_persistence_fails() {
     state.conn = None;
 
     // The new values must NOT be applied because the persistence failed.
-    let err =
-        set_session_config_inner(&mut state, Some(120), Some(15), Some(false)).unwrap_err();
+    let err = set_session_config_inner(&mut state, Some(120), Some(15), Some(false)).unwrap_err();
     assert_eq!(state.config.timeout_sec, prev_timeout);
     assert_eq!(state.config.clipboard_clear_sec, prev_clipboard);
     assert_eq!(state.config.idle_lock_enabled, prev_idle);
@@ -832,6 +847,7 @@ fn import_into_empty_dir_loads_imported_vault_as_active() {
     setup_vault_with_params(&mut src, MASTER, &fast_params()).unwrap();
     let mut f = HashMap::new();
     f.insert("title".to_string(), "ImportedLogin".to_string());
+    f.insert("username".to_string(), "imported@example.com".to_string());
     f.insert("password".to_string(), "p@ssw0rd".to_string());
     let id = create_item_inner(&mut src, "login".to_string(), f).unwrap();
 
@@ -874,6 +890,7 @@ fn import_into_existing_dir_demotes_current_active_to_backup() {
     setup_vault_with_params(&mut a, MASTER, &fast_params()).unwrap();
     let mut f = HashMap::new();
     f.insert("title".to_string(), "Original".to_string());
+    f.insert("username".to_string(), "original@example.com".to_string());
     f.insert("password".to_string(), "orig12345".to_string());
     let orig_id = create_item_inner(&mut a, "login".to_string(), f).unwrap();
 
@@ -883,6 +900,7 @@ fn import_into_existing_dir_demotes_current_active_to_backup() {
     setup_vault_with_params(&mut src, MASTER, &fast_params()).unwrap();
     let mut f2 = HashMap::new();
     f2.insert("title".to_string(), "ImportedFromElsewhere".to_string());
+    f2.insert("username".to_string(), "imported@example.com".to_string());
     f2.insert("password".to_string(), "imp98765".to_string());
     let imp_id = create_item_inner(&mut src, "login".to_string(), f2).unwrap();
     let export_path = dir_src.path().join("v.vault");
@@ -936,6 +954,7 @@ fn import_discards_old_backup_when_one_already_exists() {
         setup_vault_with_params(&mut s, setup_pw, &fast_params()).unwrap();
         let mut f = HashMap::new();
         f.insert("title".to_string(), title.to_string());
+        f.insert("username".to_string(), format!("{title}@example.com"));
         f.insert("password".to_string(), format!("pw-{title}"));
         let id = create_item_inner(&mut s, "login".to_string(), f).unwrap();
         let p = d.path().join("v.vault");

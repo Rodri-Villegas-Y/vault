@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Eye, EyeOff, RefreshCw } from "lucide-react";
+import { Eye, EyeOff, RefreshCw, Trash2 } from "lucide-react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
@@ -10,16 +10,24 @@ import { IconButton } from "../components/IconButton";
 import { NeonButton } from "../components/NeonButton";
 import { NoteViewer } from "../components/NoteViewer";
 import { strings } from "../strings";
+import {
+  createSecondaryAccount,
+  type LoginAccountValidationCode,
+  parseLoginAccountsField,
+  serializeLoginAccountsField,
+  validateLoginAccounts,
+} from "../lib/loginAccounts";
 import { useViewStore } from "../store/view";
 import {
   copyField,
+  copyLoginAccountField,
   createItem,
   deleteItem,
   getItem,
   updateItem,
 } from "../lib/tauri";
 import { cardBrandIcon, detectCardBrand } from "../lib/cardBrand";
-import type { Category, ItemDetailDto } from "../types";
+import type { Category, ItemDetailDto, LoginSecondaryAccount } from "../types";
 
 // Editor screen — create / edit / delete a vault item (item-management spec).
 //
@@ -107,6 +115,8 @@ export function Editor() {
   const [category, setCategory] = useState<Category>(ctx?.category ?? "login");
   const [values, setValues] = useState<Record<string, string>>({});
   const [savedValues, setSavedValues] = useState<Record<string, string>>({});
+  const [secondaryAccounts, setSecondaryAccounts] = useState<LoginSecondaryAccount[]>([]);
+  const [savedSecondaryAccounts, setSavedSecondaryAccounts] = useState<LoginSecondaryAccount[]>([]);
   const [readMode, setReadMode] = useState<boolean>(!isNew);
   const [loading, setLoading] = useState<boolean>(!!editingId);
   const [saving, setSaving] = useState(false);
@@ -131,6 +141,12 @@ export function Editor() {
         setCategory(detail.category as Category);
         setValues(detail.fields);
         setSavedValues(detail.fields);
+        const accounts =
+          detail.category === "login"
+            ? parseLoginAccountsField(detail.fields.accounts)
+            : [];
+        setSecondaryAccounts(accounts);
+        setSavedSecondaryAccounts(accounts);
         setReadMode(true); // ALL existing items open in VIEW
         setLoading(false);
       })
@@ -162,6 +178,7 @@ export function Editor() {
       if (!isNew && !readMode) {
         // Existing item in EDIT → revert to VIEW (no navigate)
         setValues(savedValues);
+        setSecondaryAccounts(savedSecondaryAccounts);
         setReadMode(true);
         return;
       }
@@ -170,10 +187,53 @@ export function Editor() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [readMode, confirmingDelete, isNew, savedValues, navigate]);
+  }, [readMode, confirmingDelete, isNew, savedValues, savedSecondaryAccounts, navigate]);
 
   function setValue(name: string, value: string) {
     setValues((prev) => ({ ...prev, [name]: value }));
+  }
+
+  function updateSecondaryAccount(
+    id: string,
+    field: "username" | "password",
+    value: string,
+  ) {
+    setSecondaryAccounts((prev) =>
+      prev.map((account) =>
+        account.id === id ? { ...account, [field]: value } : account,
+      ),
+    );
+  }
+
+  function removeSecondaryAccount(id: string) {
+    setSecondaryAccounts((prev) => prev.filter((account) => account.id !== id));
+  }
+
+  function buildSaveValues(): Record<string, string> | null {
+    if (category !== "login") {
+      const { accounts: _accounts, ...withoutAccounts } = values;
+      return withoutAccounts;
+    }
+
+    const validation = validateLoginAccounts(
+      {
+        username: values.username ?? "",
+        password: values.password ?? "",
+      },
+      secondaryAccounts,
+    );
+    if (!validation.ok) {
+      setError(loginValidationMessage(validation.code));
+      return null;
+    }
+
+    const next = { ...values };
+    if (secondaryAccounts.length > 0 || values.accounts !== undefined) {
+      next.accounts = serializeLoginAccountsField(secondaryAccounts);
+    } else {
+      delete next.accounts;
+    }
+    return next;
   }
 
   async function handleSave() {
@@ -182,16 +242,19 @@ export function Editor() {
       setError(strings.editor.errorTitleRequired);
       return;
     }
+    const saveValues = buildSaveValues();
+    if (!saveValues) return;
     setSaving(true);
     setError(null);
     try {
       if (isNew) {
-        await createItem(category, values);
+        await createItem(category, saveValues);
       } else {
-        await updateItem(editingId!, values);
+        await updateItem(editingId!, saveValues);
       }
       if (existingNote) {
-        setSavedValues(values);
+        setSavedValues(saveValues);
+        setSavedSecondaryAccounts(secondaryAccounts);
         setReadMode(true);
         return;
       }
@@ -283,11 +346,35 @@ export function Editor() {
             />
           </div>
         ) : showReadMode && category === "login" ? (
-          <ReadFieldList category="login" values={values} editingId={editingId} />
+              <ReadFieldList
+                category="login"
+                values={values}
+                editingId={editingId}
+                secondaryAccounts={secondaryAccounts}
+              />
         ) : showReadMode && category === "card" ? (
           <ReadFieldList category="card" values={values} editingId={editingId} />
         ) : (
-          defs.map((def) => (
+          category === "login" ? (
+            <LoginEditFields
+              values={values}
+              secondaryAccounts={secondaryAccounts}
+              editingId={editingId}
+              error={error}
+              showGenerator={showGenerator}
+              onSetValue={setValue}
+              onToggleGenerator={() => setShowGenerator((s) => !s)}
+              onUseGeneratedPassword={(pw) => {
+                setValue("password", pw);
+                setShowGenerator(false);
+              }}
+              onUpdateSecondary={updateSecondaryAccount}
+              onRemoveSecondary={removeSecondaryAccount}
+              onAddSecondary={() =>
+                setSecondaryAccounts((prev) => [...prev, createSecondaryAccount()])
+              }
+            />
+          ) : defs.map((def) => (
             <div key={def.name}>
               <FieldRow
                 label={def.label}
@@ -352,6 +439,7 @@ export function Editor() {
             onClick={() => {
               if (!isNew && !readMode) {
                 setValues(savedValues);
+                setSecondaryAccounts(savedSecondaryAccounts);
                 setReadMode(true);
                 return;
               }
@@ -410,6 +498,182 @@ export function Editor() {
 // ReadFieldList — VIEW-mode read-only renderer for Login and Card.
 // ----------------------------------------------------------------
 
+const LOGIN_VALIDATION_MESSAGES: Record<LoginAccountValidationCode, string> = {
+  primary_username_required: strings.editor.errorPrimaryUsernameRequired,
+  primary_password_required: strings.editor.errorPrimaryPasswordRequired,
+  secondary_id_required: strings.editor.errorSave,
+  secondary_id_reserved: strings.editor.errorSave,
+  secondary_id_duplicate: strings.editor.errorSave,
+  secondary_username_required: strings.editor.accounts.usernameRequired,
+  secondary_password_required: strings.editor.accounts.passwordRequired,
+};
+
+function loginValidationMessage(code: LoginAccountValidationCode): string {
+  return LOGIN_VALIDATION_MESSAGES[code];
+}
+
+function secondaryAccountRowKey(
+  scope: "edit" | "read",
+  account: LoginSecondaryAccount,
+  index: number,
+  accounts: LoginSecondaryAccount[],
+): string {
+  const duplicateId = accounts.some(
+    (other, otherIndex) => otherIndex !== index && other.id === account.id,
+  );
+  return duplicateId
+    ? `secondary-${scope}-${account.id}-${index}`
+    : `secondary-${scope}-${account.id}`;
+}
+
+function LoginEditFields({
+  values,
+  secondaryAccounts,
+  editingId,
+  error,
+  showGenerator,
+  onSetValue,
+  onToggleGenerator,
+  onUseGeneratedPassword,
+  onUpdateSecondary,
+  onRemoveSecondary,
+  onAddSecondary,
+}: {
+  values: Record<string, string>;
+  secondaryAccounts: LoginSecondaryAccount[];
+  editingId?: string;
+  error: string | null;
+  showGenerator: boolean;
+  onSetValue: (name: string, value: string) => void;
+  onToggleGenerator: () => void;
+  onUseGeneratedPassword: (password: string) => void;
+  onUpdateSecondary: (
+    id: string,
+    field: "username" | "password",
+    value: string,
+  ) => void;
+  onRemoveSecondary: (id: string) => void;
+  onAddSecondary: () => void;
+}) {
+  return (
+    <>
+      {FIELDS.login.map((def) => {
+        if (def.name === "notes") return null;
+        return (
+          <div key={def.name}>
+            <FieldRow
+              label={def.label}
+              fieldName={def.name}
+              value={values[def.name] ?? ""}
+              onChange={(v) => onSetValue(def.name, v)}
+              sensitive={def.sensitive}
+              required={def.name === "title" || def.name === "username" || def.name === "password"}
+              invalid={
+                (def.name === "title" || def.name === "username" || def.name === "password") &&
+                !(values[def.name] ?? "").trim() &&
+                !!error
+              }
+              placeholder={def.label}
+              onCopy={editingId ? () => copyField(editingId, def.name) : undefined}
+              trailing={
+                def.generator ? (
+                  <IconButton
+                    icon={<RefreshCw className="h-4 w-4" />}
+                    aria-label={strings.editor.generate}
+                    title={strings.editor.generate}
+                    variant="ghost"
+                    size="sm"
+                    onClick={onToggleGenerator}
+                  />
+                ) : undefined
+              }
+            />
+            {def.generator && showGenerator && (
+              <GeneratorPanel
+                onUse={onUseGeneratedPassword}
+                onCopy={(pw) => navigator.clipboard.writeText(pw)}
+              />
+            )}
+          </div>
+        );
+      })}
+
+      <section className="flex flex-col gap-3 border border-cyber-neon/20 bg-cyber-panel/40 p-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-col gap-1">
+            <h2 className="text-sm uppercase tracking-widest text-cyber-neon">
+              {strings.editor.accounts.title}
+            </h2>
+            <p className="text-xs text-cyber-neon/60">
+              {strings.editor.accounts.hint}
+            </p>
+          </div>
+          <NeonButton variant="ghost" onClick={onAddSecondary}>
+            {strings.editor.accounts.add}
+          </NeonButton>
+        </div>
+
+        {secondaryAccounts.length === 0 ? (
+          <p className="text-xs text-cyber-neon/60">
+            {strings.editor.accounts.noSecondary}
+          </p>
+        ) : (
+          secondaryAccounts.map((account, index) => (
+            <div
+              key={secondaryAccountRowKey("edit", account, index, secondaryAccounts)}
+              data-testid="secondary-account-row"
+              className="flex flex-col gap-3 border border-cyber-neon/20 p-3"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <h3 className="text-xs uppercase tracking-widest text-cyber-neon/80">
+                  {strings.editor.accounts.secondaryTitle(index + 1)}
+                </h3>
+                <IconButton
+                  icon={<Trash2 className="h-4 w-4" />}
+                  aria-label={strings.editor.accounts.remove}
+                  title={strings.editor.accounts.remove}
+                  variant="danger"
+                  size="sm"
+                  onClick={() => onRemoveSecondary(account.id)}
+                />
+              </div>
+              <FieldRow
+                label={strings.editor.fields.username}
+                fieldName={`secondary-${index + 1}-username`}
+                value={account.username}
+                onChange={(value) => onUpdateSecondary(account.id, "username", value)}
+                required
+                invalid={!account.username.trim() && !!error}
+                placeholder={strings.editor.fields.username}
+              />
+              <FieldRow
+                label={strings.editor.fields.password}
+                fieldName={`secondary-${index + 1}-password`}
+                value={account.password}
+                onChange={(value) => onUpdateSecondary(account.id, "password", value)}
+                sensitive
+                required
+                invalid={!account.password.trim() && !!error}
+                placeholder={strings.editor.fields.password}
+              />
+            </div>
+          ))
+        )}
+      </section>
+
+      <FieldRow
+        label={strings.editor.fields.notes}
+        fieldName="notes"
+        value={values.notes ?? ""}
+        onChange={(v) => onSetValue("notes", v)}
+        multiline
+        placeholder={strings.editor.fields.notes}
+        onCopy={editingId ? () => copyField(editingId, "notes") : undefined}
+      />
+    </>
+  );
+}
+
 const READ_FIELDS: Record<
   Category,
   Array<{ name: string; label: string; sensitive?: boolean; brand?: boolean }>
@@ -434,14 +698,21 @@ function ReadFieldList({
   category,
   values,
   editingId,
+  secondaryAccounts = [],
 }: {
   category: "login" | "card";
   values: Record<string, string>;
   editingId?: string;
+  secondaryAccounts?: LoginSecondaryAccount[];
 }) {
   const defs = READ_FIELDS[category];
   return (
     <div className="flex flex-col gap-4">
+      {category === "login" && (
+        <span className="text-xs uppercase tracking-widest text-cyber-neon/70">
+          {strings.editor.accounts.primaryTitle}
+        </span>
+      )}
       {defs.map((def) => (
         <ReadField
           key={def.name}
@@ -453,7 +724,62 @@ function ReadFieldList({
           editingId={editingId}
         />
       ))}
+      {category === "login" && (
+        <SecondaryAccountsReadList accounts={secondaryAccounts} editingId={editingId} />
+      )}
     </div>
+  );
+}
+
+function SecondaryAccountsReadList({
+  accounts,
+  editingId,
+}: {
+  accounts: LoginSecondaryAccount[];
+  editingId?: string;
+}) {
+  if (accounts.length === 0) return null;
+
+  return (
+    <section className="flex flex-col gap-3 border border-cyber-neon/20 bg-cyber-panel/40 p-4">
+      <h2 className="text-sm uppercase tracking-widest text-cyber-neon">
+        {strings.editor.accounts.title}
+      </h2>
+      {accounts.map((account, index) => (
+        <div key={secondaryAccountRowKey("read", account, index, accounts)} className="flex flex-col gap-3 border border-cyber-neon/20 p-3">
+          <h3 className="text-xs uppercase tracking-widest text-cyber-neon/80">
+            {strings.editor.accounts.secondaryTitle(index + 1)}
+          </h3>
+          <ReadField
+            label={strings.editor.fields.username}
+            value={account.username}
+            fieldName={`account-${index + 1}-username`}
+            onCopyOverride={
+              editingId
+                ? () => copyLoginAccountField(editingId, account.id, "username")
+                : undefined
+            }
+            copyAriaLabel={strings.editor.accounts.copyUsername}
+          />
+          <ReadField
+            label={strings.editor.fields.password}
+            value={account.password}
+            sensitive
+            fieldName={`account-${index + 1}-password`}
+            onCopyOverride={
+              editingId
+                ? () => copyLoginAccountField(editingId, account.id, "password")
+                : undefined
+            }
+            copyAriaLabel={strings.editor.accounts.copyPassword}
+            revealLabels={{
+              show: strings.editor.accounts.reveal,
+              hide: strings.editor.accounts.hide,
+            }}
+          />
+        </div>
+      ))}
+    </section>
   );
 }
 
@@ -464,6 +790,9 @@ function ReadField({
   brand = false,
   fieldName,
   editingId,
+  onCopyOverride,
+  copyAriaLabel,
+  revealLabels,
 }: {
   label: string;
   value: string;
@@ -471,9 +800,15 @@ function ReadField({
   brand?: boolean;
   fieldName: string;
   editingId?: string;
+  onCopyOverride?: () => Promise<void> | void;
+  copyAriaLabel?: string;
+  revealLabels?: { show: string; hide: string };
 }) {
   const [revealed, setRevealed] = useState(false);
   const displayValue = sensitive && !revealed ? "••••••••" : value;
+  const revealLabel = revealed
+    ? revealLabels?.hide ?? "Ocultar"
+    : revealLabels?.show ?? "Mostrar";
 
   return (
     <div className="flex flex-col gap-1">
@@ -498,17 +833,17 @@ function ReadField({
         {sensitive && (
           <IconButton
             icon={revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-            aria-label={revealed ? "Ocultar" : "Mostrar"}
-            title={revealed ? "Ocultar" : "Mostrar"}
+            aria-label={revealLabel}
+            title={revealLabel}
             variant="ghost"
             size="sm"
             onClick={() => setRevealed((r) => !r)}
           />
         )}
-        {editingId && (
+        {(editingId || onCopyOverride) && (
           <CopyButton
-            onCopy={() => copyField(editingId, fieldName)}
-            ariaLabel={strings.copy.aria}
+            onCopy={onCopyOverride ?? (() => copyField(editingId!, fieldName))}
+            ariaLabel={copyAriaLabel ?? strings.copy.aria}
           />
         )}
       </div>

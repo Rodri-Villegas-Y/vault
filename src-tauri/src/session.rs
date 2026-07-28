@@ -453,7 +453,6 @@ pub struct VaultState {
     // -----------------------------------------------------------------------
     // Browser extension state (Slice B)
     // -----------------------------------------------------------------------
-
     /// Handle to the named pipe server thread (started on unlock, killed on lock).
     pub pipe_server: Option<crate::pipe_server::PipeServerHandle>,
 

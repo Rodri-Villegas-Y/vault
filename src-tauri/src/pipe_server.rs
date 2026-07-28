@@ -102,12 +102,13 @@ impl From<std::io::Error> for PipeError {
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub enum BridgeRequest {
     Query {
-        hostname: String,
+        current_url: String,
     },
     GetFields {
         item_id: String,
         fields: Vec<String>,
         current_url: String,
+        account_id: Option<String>,
     },
     Authorize {
         hostname: String,
@@ -132,6 +133,14 @@ pub struct LoginSuggestion {
     pub id: String,
     pub title: String,
     pub match_rules: Option<String>,
+    pub accounts: Vec<LoginAccountSummary>,
+}
+
+#[derive(Debug, BorshSerialize, BorshDeserialize)]
+pub struct LoginAccountSummary {
+    pub account_id: String,
+    pub username: String,
+    pub is_primary: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -545,12 +554,13 @@ mod tests {
     fn test_bridge_request_all_variants_borsh_roundtrip() {
         let variants: Vec<BridgeRequest> = vec![
             BridgeRequest::Query {
-                hostname: "example.com".into(),
+                current_url: "https://example.com/login".into(),
             },
             BridgeRequest::GetFields {
                 item_id: "abc-123".into(),
                 fields: vec!["username".into(), "password".into()],
                 current_url: "https://example.com/login".into(),
+                account_id: Some("acct-1".into()),
             },
             BridgeRequest::Authorize {
                 hostname: "github.com".into(),
@@ -563,7 +573,10 @@ mod tests {
             let bytes = borsh::to_vec(variant).unwrap();
             let deserialized: BridgeRequest = borsh::from_slice(&bytes).unwrap();
             match (variant, &deserialized) {
-                (BridgeRequest::Query { hostname: a }, BridgeRequest::Query { hostname: b }) => {
+                (
+                    BridgeRequest::Query { current_url: a },
+                    BridgeRequest::Query { current_url: b },
+                ) => {
                     assert_eq!(a, b)
                 }
                 (
@@ -571,16 +584,19 @@ mod tests {
                         item_id: a,
                         fields: af,
                         current_url: au,
+                        account_id: aa,
                     },
                     BridgeRequest::GetFields {
                         item_id: b,
                         fields: bf,
                         current_url: bu,
+                        account_id: ba,
                     },
                 ) => {
                     assert_eq!(a, b);
                     assert_eq!(af, bf);
                     assert_eq!(au, bu);
+                    assert_eq!(aa, ba);
                 }
                 (
                     BridgeRequest::Authorize {
@@ -616,6 +632,11 @@ mod tests {
                         "{\"username\":{\"selectors\":[{\"kind\":\"name\",\"value\":\"email\"}]}}"
                             .into(),
                     ),
+                    accounts: vec![LoginAccountSummary {
+                        account_id: "primary".into(),
+                        username: "alice@example.com".into(),
+                        is_primary: true,
+                    }],
                 }],
             },
             BridgeResponse::FieldValues {
@@ -743,11 +764,16 @@ mod tests {
         let token = [0x42u8; TOKEN_SIZE];
         let shutdown = Arc::new(AtomicBool::new(false));
         let dispatch: DispatchFn = Arc::new(|req| match req {
-            BridgeRequest::Query { hostname } => BridgeResponse::QueryResult {
+            BridgeRequest::Query { current_url } => BridgeResponse::QueryResult {
                 items: vec![LoginSuggestion {
                     id: "item-1".into(),
-                    title: format!("result for {hostname}"),
+                    title: format!("result for {current_url}"),
                     match_rules: None,
+                    accounts: vec![LoginAccountSummary {
+                        account_id: "primary".into(),
+                        username: "alice@example.com".into(),
+                        is_primary: true,
+                    }],
                 }],
             },
             _ => BridgeResponse::Error {
@@ -763,7 +789,7 @@ mod tests {
 
         // Query request
         let query = BridgeRequest::Query {
-            hostname: "github.com".into(),
+            current_url: "https://github.com/login".into(),
         };
         let query_bytes = borsh::to_vec(&query).unwrap();
         let len = query_bytes.len() as u32;
@@ -785,7 +811,8 @@ mod tests {
                 match response {
                     BridgeResponse::QueryResult { items } => {
                         assert_eq!(items.len(), 1);
-                        assert_eq!(items[0].title, "result for github.com");
+                        assert_eq!(items[0].title, "result for https://github.com/login");
+                        assert_eq!(items[0].accounts.len(), 1);
                     }
                     other => panic!("expected QueryResult, got {other:?}"),
                 }
@@ -804,8 +831,8 @@ mod tests {
 
         // Simulate a real dispatch: Query with hostname returns results
         let dispatch: DispatchFn = Arc::new(|req| match req {
-            BridgeRequest::Query { hostname } => {
-                if hostname == "example.com" {
+            BridgeRequest::Query { current_url } => {
+                if current_url == "https://example.com/login" {
                     BridgeResponse::QueryResult {
                         items: vec![LoginSuggestion {
                             id: "abc-123".into(),
@@ -814,6 +841,18 @@ mod tests {
                                 r#"{"username":{"selectors":[{"kind":"name","value":"email"}]}}"#
                                     .into(),
                             ),
+                            accounts: vec![
+                                LoginAccountSummary {
+                                    account_id: "primary".into(),
+                                    username: "alice@example.com".into(),
+                                    is_primary: true,
+                                },
+                                LoginAccountSummary {
+                                    account_id: "acct-1".into(),
+                                    username: "work@example.com".into(),
+                                    is_primary: false,
+                                },
+                            ],
                         }],
                     }
                 } else {
@@ -831,7 +870,7 @@ mod tests {
         stream.feed(&token);
 
         let query = BridgeRequest::Query {
-            hostname: "example.com".into(),
+            current_url: "https://example.com/login".into(),
         };
         let qbytes = borsh::to_vec(&query).unwrap();
         let len = qbytes.len() as u32;
@@ -853,6 +892,8 @@ mod tests {
                 assert_eq!(items[0].id, "abc-123");
                 assert_eq!(items[0].title, "Example Account");
                 assert!(items[0].match_rules.is_some());
+                assert_eq!(items[0].accounts.len(), 2);
+                assert_eq!(items[0].accounts[1].account_id, "acct-1");
             }
             other => panic!("expected QueryResult, got {other:?}"),
         }
@@ -868,7 +909,13 @@ mod tests {
                 item_id: _,
                 fields: requested,
                 current_url: _,
+                account_id,
             } => {
+                if account_id.as_deref() != Some("acct-1") {
+                    return BridgeResponse::Error {
+                        message: "missing account selection".into(),
+                    };
+                }
                 let mut map = HashMap::new();
                 for f in &requested {
                     if f == "username" {
@@ -893,6 +940,7 @@ mod tests {
             item_id: "abc-123".into(),
             fields: vec!["username".into(), "password".into()],
             current_url: "https://example.com/login".into(),
+            account_id: Some("acct-1".into()),
         };
         let rbytes = borsh::to_vec(&req).unwrap();
         let len = rbytes.len() as u32;
@@ -919,5 +967,27 @@ mod tests {
             }
             other => panic!("expected FieldValues, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stale_getfields_payload_without_account_id_fails_closed() {
+        fn push_string(out: &mut Vec<u8>, value: &str) {
+            out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        }
+
+        let mut stale = Vec::new();
+        stale.push(1); // BridgeRequest::GetFields variant index
+        push_string(&mut stale, "abc-123");
+        stale.extend_from_slice(&2u32.to_le_bytes());
+        push_string(&mut stale, "username");
+        push_string(&mut stale, "password");
+        push_string(&mut stale, "https://example.com/login");
+
+        let decoded = borsh::from_slice::<BridgeRequest>(&stale);
+        assert!(
+            decoded.is_err(),
+            "stale host/app Borsh payload must be rejected"
+        );
     }
 }

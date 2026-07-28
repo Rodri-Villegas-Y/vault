@@ -24,6 +24,8 @@ const VAULT_CONTENT_TEXT_INPUT_TYPES = new Set([
   "",
 ]);
 
+const PRIMARY_ACCOUNT_ID = "primary";
+
 // ---------------------------------------------------------------------------
 // Public API (exported for testing)
 // ---------------------------------------------------------------------------
@@ -56,6 +58,20 @@ globalThis.VaultContentScript = {
   fillInputValue,
   fillCredentials,
   shouldShowPicker,
+  shouldShowAccountPicker,
+  createAccountPickerContext,
+  isAccountPickerContextCurrent,
+  beginAccountPickerQuery,
+  renderAccountPicker,
+  renderDuplicateLoginPicker,
+  dismissAccountPicker,
+  handleAccountSelection,
+  handleDuplicateLoginSelection,
+  handleAccountSelectionToken,
+  getActiveAccountPickerContext,
+  handleQueryResponse,
+  notifyBackground,
+  scanAndQueryForms,
   storeFilledCredentials,
   clearCredentials,
   getStoredUsername,
@@ -67,6 +83,11 @@ globalThis.VaultContentScript = {
   removeAuthRequiredIndicator,
   showAuthorizedIndicator,
   removeAuthorizedIndicator,
+  showAuthTimeoutIndicator,
+  removeAuthTimeoutIndicator,
+  showAutofillRecoveryIndicator,
+  removeAutofillRecoveryIndicator,
+  getDiagnostics,
 };
 
 /**
@@ -76,6 +97,7 @@ globalThis.VaultContentScript = {
  * @returns {HTMLInputElement[]} Array of password input elements.
  */
 function findPasswordInputs(doc) {
+  if (!doc?.querySelectorAll) return [];
   const inputs = doc.querySelectorAll('input[type="password"]');
   return Array.from(inputs).filter((el) => !isHidden(el));
 }
@@ -295,6 +317,38 @@ let _authIndicatorTimer = null;
 
 let _authorizedIndicator = null;
 let _authorizedIndicatorTimer = null;
+let _authTimeoutIndicator = null;
+let _autofillRecoveryIndicator = null;
+let _activeAccountPickerContext = null;
+let _activeAccountPickerElement = null;
+let _nextAccountPickerId = 1;
+let _accountPickerGeneration = 0;
+let _processedForms = new WeakSet();
+const _inFlightFormQueries = new Map();
+
+const OVERLAY_HOST_STYLE = "position: fixed; bottom: 16px; right: 16px; z-index: 2147483647;";
+const OVERLAY_PANEL_BASE_STYLE = "background: #0d1117; border-radius: 8px; font-family: monospace; font-size: 13px; color: #58a6ff; box-shadow: 0 0 16px rgba(88,166,255,0.2);";
+const ACCOUNT_PICKER_PANEL_STYLE = "background: #0d1117; border: 1px solid #3fb950; border-radius: 10px; padding: 12px; min-width: 240px; max-width: 320px; font-family: monospace; color: #f0f6fc; box-shadow: 0 0 20px rgba(63,185,80,0.25);";
+const ACCOUNT_PICKER_BUTTON_STYLE = "display: block; width: 100%; margin: 4px 0; padding: 8px 12px; border: 1px solid #30363d; border-radius: 6px; background: #161b22; color: #f0f6fc; text-align: left; cursor: pointer; font-family: monospace; font-size: 12px;";
+const ACCOUNT_PICKER_INTERACTION_CSS = `
+.vault-picker-btn:hover{background:#1c2333!important;border-color:#3fb950!important;box-shadow:0 0 8px rgba(63,185,80,0.3)!important}
+.vault-picker-btn:focus-visible{outline:2px solid #4ade80!important;outline-offset:2px!important}
+`;
+
+const _diagnostics = {
+  autofillNoForm: 0,
+  autofillVerificationFailures: 0,
+  staleScopedQueryResults: 0,
+  duplicateLoginPickerShown: 0,
+  stalePickerSelections: 0,
+  selectedAccountErrors: 0,
+  authRetryTimeouts: 0,
+  getFieldsFailures: 0,
+};
+
+function getDiagnostics() {
+  return { ..._diagnostics };
+}
 
 // ---------------------------------------------------------------------------
 // Public API — field filling (exported for testing)
@@ -359,7 +413,7 @@ function fillInputValue(input, value) {
  * @param {string|null} matchRulesJson - JSON-encoded match_rules or null.
  * @param {Document} doc - The document to fill into.
  */
-function fillCredentials(fields, matchRulesJson, doc) {
+function fillCredentials(fields, matchRulesJson, doc, targetForm = null) {
   const loginForms = detectLoginForms(doc);
   const diagnostic = {
     formCount: loginForms.length,
@@ -368,7 +422,9 @@ function fillCredentials(fields, matchRulesJson, doc) {
     frameUrl: safeCurrentUrlForLog(doc?.location ?? globalThis.window?.location),
   };
 
-  if (loginForms.length === 0) {
+  const resolvedTargetForm = resolveFillTargetForm(targetForm);
+  if (loginForms.length === 0 && !resolvedTargetForm) {
+    _diagnostics.autofillNoForm += 1;
     console.warn("[Vault CS] Autofill not applied: no detectable login form", diagnostic);
     return {
       attempted: false,
@@ -405,7 +461,7 @@ function fillCredentials(fields, matchRulesJson, doc) {
     );
   }
   if (!usernameInput) {
-    usernameInput = loginForms[0].textInput;
+    usernameInput = resolvedTargetForm?.textInput || loginForms[0]?.textInput || null;
   }
 
   // --- Password ---
@@ -417,7 +473,7 @@ function fillCredentials(fields, matchRulesJson, doc) {
     );
   }
   if (!passwordInput) {
-    passwordInput = loginForms[0].passwordInput;
+    passwordInput = resolvedTargetForm?.passwordInput || loginForms[0]?.passwordInput || null;
   }
 
   const elementInfo = (element) => element ? {
@@ -464,7 +520,8 @@ function fillCredentials(fields, matchRulesJson, doc) {
   if (verified) {
     console.info("[Vault CS] Autofill verified in DOM", result);
   } else {
-    console.warn("[Vault CS] Autofill attempted but DOM verification failed", result);
+    _diagnostics.autofillVerificationFailures += 1;
+    console.debug("[Vault CS] Autofill attempted; DOM verification inconclusive", result);
   }
 
   // Store and start auto-clear timer
@@ -484,6 +541,316 @@ function fillCredentials(fields, matchRulesJson, doc) {
  */
 function shouldShowPicker(count) {
   return count >= 2;
+}
+
+function shouldShowAccountPicker(item) {
+  return Array.isArray(item?.accounts) && item.accounts.length > 1;
+}
+
+function beginAccountPickerQuery() {
+  _accountPickerGeneration += 1;
+  dismissAccountPicker();
+  return _accountPickerGeneration;
+}
+
+function createWeakElementRef(element) {
+  if (typeof WeakRef === "function" && element) {
+    return new WeakRef(element);
+  }
+  return { deref: () => element || null };
+}
+
+function createAccountPickerContext(item, form, location = globalThis.window?.location) {
+  return {
+    picker_id: `acct-${Date.now()}-${_nextAccountPickerId++}`,
+    request_id: item?.request_id || null,
+    item_id: item?.id,
+    match_rules: item?.match_rules ?? null,
+    url: location?.href || "",
+    hostname: location?.hostname || "",
+    passwordInput: createWeakElementRef(form?.passwordInput),
+    usernameInput: createWeakElementRef(form?.textInput),
+    generation: _accountPickerGeneration,
+    selectionTokens: new Map(),
+    createdAt: Date.now(),
+  };
+}
+
+function resolveFillTargetForm(formLike) {
+  if (!formLike) return null;
+  const textInput = formLike.textInput || formLike.usernameInput?.deref?.() || null;
+  const passwordInput = formLike.passwordInput || formLike.passwordInputRef?.deref?.() || null;
+  if (!textInput?.isConnected || !passwordInput?.isConnected) return null;
+  return { textInput, passwordInput };
+}
+
+function getActiveAccountPickerContext() {
+  return _activeAccountPickerContext;
+}
+
+function isAccountPickerContextCurrent(context, location = globalThis.window?.location) {
+  if (!context || context !== _activeAccountPickerContext) return false;
+  if (context.picker_id !== _activeAccountPickerContext?.picker_id) return false;
+  if (context.generation !== _accountPickerGeneration) return false;
+  if ((location?.href || "") !== context.url) return false;
+  const usernameInput = context.usernameInput?.deref?.();
+  const passwordInput = context.passwordInput?.deref?.();
+  return Boolean(usernameInput?.isConnected && passwordInput?.isConnected);
+}
+
+function dismissAccountPicker() {
+  if (_activeAccountPickerElement) {
+    _activeAccountPickerElement.remove();
+    _activeAccountPickerElement = null;
+  }
+  _activeAccountPickerContext = null;
+}
+
+function createPickerShell({ doc, duplicate = false }) {
+  if (!doc?.body) return null;
+
+  removeAuthorizedIndicator();
+
+  const pickerHost = doc.createElement("div");
+  pickerHost.setAttribute("data-vault-account-picker", "true");
+  if (duplicate) {
+    pickerHost.setAttribute("data-vault-duplicate-login-picker", "true");
+  }
+  pickerHost.style.cssText = OVERLAY_HOST_STYLE;
+
+  const shadowRoot = pickerHost.attachShadow({ mode: "closed" });
+  const styleEl = doc.createElement("style");
+  styleEl.textContent = ACCOUNT_PICKER_INTERACTION_CSS;
+  shadowRoot.appendChild(styleEl);
+  const picker = doc.createElement("div");
+  picker.style.cssText = ACCOUNT_PICKER_PANEL_STYLE;
+
+  const onKeyDown = (event) => {
+    if (event.key === "Escape") dismissAccountPicker();
+  };
+  const onPointerDown = (event) => {
+    if (!pickerHost.contains(event.target)) dismissAccountPicker();
+  };
+  pickerHost._vaultCleanup = () => {
+    doc.removeEventListener("keydown", onKeyDown);
+    doc.removeEventListener("pointerdown", onPointerDown);
+  };
+  doc.addEventListener("keydown", onKeyDown);
+  doc.addEventListener("pointerdown", onPointerDown);
+
+  const originalRemove = pickerHost.remove.bind(pickerHost);
+  pickerHost.remove = () => {
+    pickerHost._vaultCleanup?.();
+    originalRemove();
+  };
+
+  return {
+    host: pickerHost,
+    panel: picker,
+    append() {
+      shadowRoot.appendChild(picker);
+      doc.body.appendChild(pickerHost);
+      _activeAccountPickerElement = pickerHost;
+      return pickerHost;
+    },
+  };
+}
+
+function renderAccountPicker({ item, context, doc = globalThis.document, runtime = globalThis.chrome?.runtime }) {
+  if (!doc?.body || !shouldShowAccountPicker(item)) return null;
+  dismissAccountPicker();
+
+  _activeAccountPickerContext = context;
+  context.selectionTokens = new Map();
+  const shell = createPickerShell({ doc });
+  if (!shell) return null;
+  const picker = shell.panel;
+
+  const title = doc.createElement("div");
+  title.textContent = "▸ Elegí una cuenta";
+  title.style.cssText = "font-weight: 700; margin-bottom: 10px; color: #3fb950; font-size: 13px; letter-spacing: 0.3px;";
+  picker.appendChild(title);
+
+  for (const account of item.accounts) {
+    const token = createAccountSelectionToken();
+    context.selectionTokens.set(token, account.account_id);
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.className = "vault-picker-btn";
+    button.textContent = account.username || "Cuenta sin usuario";
+    button.setAttribute("data-vault-selection-token", token);
+    button.style.cssText = ACCOUNT_PICKER_BUTTON_STYLE;
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!event.isTrusted) {
+        return;
+      }
+      handleAccountSelectionToken({ token, item, context, doc, runtime });
+    });
+    picker.appendChild(button);
+  }
+
+  return shell.append();
+}
+
+function renderDuplicateLoginPicker({ items, form, doc = globalThis.document, runtime = globalThis.chrome?.runtime, location = globalThis.window?.location }) {
+  if (!doc?.body || !Array.isArray(items) || items.length < 2 || !form) return null;
+  dismissAccountPicker();
+  _diagnostics.duplicateLoginPickerShown += 1;
+
+  const context = createAccountPickerContext({ id: "duplicate-login-picker" }, form, location);
+  _activeAccountPickerContext = context;
+  context.selectionTokens = new Map();
+
+  const shell = createPickerShell({ doc, duplicate: true });
+  if (!shell) return null;
+  const picker = shell.panel;
+
+  const title = doc.createElement("div");
+  title.textContent = "▸ Elegí un login";
+  title.style.cssText = "font-weight: 700; margin-bottom: 10px; color: #3fb950; font-size: 13px; letter-spacing: 0.3px;";
+  picker.appendChild(title);
+
+  for (const item of items) {
+    const accounts = Array.isArray(item.accounts) && item.accounts.length > 0
+      ? item.accounts
+      : [{ account_id: PRIMARY_ACCOUNT_ID, username: item.title || "Cuenta", is_primary: true }];
+    for (const account of accounts) {
+      const token = createAccountSelectionToken();
+      context.selectionTokens.set(token, { item, accountId: account.account_id || PRIMARY_ACCOUNT_ID });
+      const button = doc.createElement("button");
+      button.type = "button";
+      button.className = "vault-picker-btn";
+      button.textContent = `${item.title || "Login"} — ${account.username || "Cuenta sin usuario"}`;
+      button.setAttribute("data-vault-selection-token", token);
+      button.style.cssText = ACCOUNT_PICKER_BUTTON_STYLE;
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (!event.isTrusted) return;
+        handleDuplicateLoginSelection({ token, context, doc, runtime, location });
+      });
+      picker.appendChild(button);
+    }
+  }
+
+  return shell.append();
+}
+
+function handleDuplicateLoginSelection({ token, context, doc = globalThis.document, runtime = globalThis.chrome?.runtime, location = globalThis.window?.location }) {
+  const selection = context?.selectionTokens?.get(token);
+  if (!selection || !isAccountPickerContextCurrent(context, location)) {
+    _diagnostics.stalePickerSelections += 1;
+    dismissAccountPicker();
+    return false;
+  }
+  const request = {
+    action: "get_fields",
+    id: selection.item.id,
+    fields: ["username", "password"],
+    hostname: context.hostname,
+    url: context.url,
+    account_id: selection.accountId,
+  };
+  runtime?.sendMessage?.(
+    request,
+    (fieldsResponse) => {
+      if (isGetFieldsSuccess(fieldsResponse) && !runtime?.lastError) {
+        if (!isAccountPickerContextCurrent(context, location)) {
+          _diagnostics.stalePickerSelections += 1;
+          dismissAccountPicker();
+          return;
+        }
+        fillCredentials(fieldsResponse.fields, selection.item.match_rules ?? null, doc, {
+          textInput: context.usernameInput?.deref?.(),
+          passwordInput: context.passwordInput?.deref?.(),
+        });
+      } else {
+        _diagnostics.selectedAccountErrors += 1;
+        showAutofillRecoveryIndicator({
+          doc,
+          message: "Vault no pudo obtener ese login. Reintentá el escaneo si el formulario sigue visible.",
+          onRetry: () => retryQueryForVisibleForm({ context, doc, runtime, location }),
+        });
+      }
+      dismissAccountPicker();
+    }
+  );
+  return true;
+}
+
+function createAccountSelectionToken() {
+  if (globalThis.crypto?.randomUUID) {
+    return globalThis.crypto.randomUUID();
+  }
+  const random = Math.random().toString(36).slice(2);
+  return `sel-${Date.now()}-${random}`;
+}
+
+function handleAccountSelectionToken(selectionOptions) {
+  const {
+    token,
+    item,
+    context,
+    doc = globalThis.document,
+    runtime = globalThis.chrome?.runtime,
+    location = globalThis.window?.location,
+  } = selectionOptions;
+  const accountId = context?.selectionTokens?.get(token);
+  if (!accountId) {
+    dismissAccountPicker();
+    return false;
+  }
+  return handleAccountSelection({ accountId, item, context, doc, runtime, location });
+}
+
+function handleAccountSelection(selectionOptions) {
+  const {
+    accountId,
+    item,
+    context,
+    doc = globalThis.document,
+    runtime = globalThis.chrome?.runtime,
+    location = globalThis.window?.location,
+  } = selectionOptions;
+  if (!isAccountPickerContextCurrent(context, location)) {
+    _diagnostics.stalePickerSelections += 1;
+    dismissAccountPicker();
+    return false;
+  }
+  const request = {
+    action: "get_fields",
+    id: item.id,
+    fields: ["username", "password"],
+    hostname: context.hostname,
+    url: context.url,
+    account_id: accountId,
+  };
+  runtime?.sendMessage?.(
+    request,
+    (fieldsResponse) => {
+      if (isGetFieldsSuccess(fieldsResponse) && !runtime?.lastError) {
+        if (!isAccountPickerContextCurrent(context, location)) {
+          _diagnostics.stalePickerSelections += 1;
+          dismissAccountPicker();
+          return;
+        }
+        const targetForm = {
+          textInput: context.usernameInput?.deref?.(),
+          passwordInput: context.passwordInput?.deref?.(),
+        };
+        fillCredentials(fieldsResponse.fields, context.match_rules, doc, targetForm);
+      } else {
+        _diagnostics.selectedAccountErrors += 1;
+        showAutofillRecoveryIndicator({
+          doc,
+          message: "Vault no pudo obtener esa cuenta. Reintentá el escaneo si el formulario sigue visible.",
+          onRetry: () => retryQueryForVisibleForm({ context, doc, runtime, location }),
+        });
+      }
+      dismissAccountPicker();
+    }
+  );
+  return true;
 }
 
 /**
@@ -558,6 +925,8 @@ function setVaultLockedState(locked) {
 
   if (locked) {
     clearCredentials();
+  } else {
+    _processedForms = new WeakSet();
   }
 }
 
@@ -618,93 +987,15 @@ function findFieldWithPassword(
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers (re-export of selector resolution for self-contained use)
+// Internal helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Apply selectors within a document, returning the first visible match.
- *
- * Mirrors field-matcher.js#findElement but is self-contained so the
- * content script doesn't require a dynamic import for the matcher.
- *
- * @param {Array<{kind: string, value: string}>} selectors
- * @param {Document} doc
- * @returns {Element|null}
- */
 function _findElementInDoc(selectors, doc) {
-  for (const sel of selectors) {
-    const css = _selectorToCss(sel.kind, sel.value);
-    if (!css) continue;
-
-    try {
-      const el = doc.querySelector(css);
-      if (el && !isHidden(el)) return el;
-    } catch (_) {
-      continue;
-    }
+  const matcher = globalThis.VaultFieldMatcher;
+  if (matcher?.findElement) {
+    return matcher.findElement(selectors, doc);
   }
-  return null;
-}
-
-/**
- * Convert a selector rule to a CSS selector string (same logic as field-matcher.js).
- *
- * @param {string} kind
- * @param {string} value
- * @returns {string|null}
- */
-function _selectorToCss(kind, value) {
-  const escaped = CSS.escape(value);
-  switch (kind) {
-    case "name":
-      return `input[name="${escaped}"],select[name="${escaped}"],textarea[name="${escaped}"]`;
-    case "id":
-      return `input[id="${escaped}"],select[id="${escaped}"],textarea[id="${escaped}"]`;
-    case "class":
-      return `input.${escaped},select.${escaped},textarea.${escaped}`;
-    case "autocomplete":
-      return `input[autocomplete="${escaped}"]`;
-    case "placeholder":
-      return `input[placeholder*="${escaped}" i]`;
-    case "type":
-      return `input[type="${escaped}"]`;
-    default:
-      return null;
-  }
-}
-
-/**
- * Find the first visible text-like input in the document.
- *
- * @param {Document} doc
- * @returns {Element|null}
- */
-function _findFirstVisibleTextInput(doc) {
-  const inputs = doc.querySelectorAll('input:not([type="password"])');
-  for (const input of inputs) {
-    const type = (input.type || "").toLowerCase();
-    if (
-      (type === "text" || type === "email" || type === "tel" ||
-       type === "url" || type === "") &&
-      isPlausibleUsernameInput(input)
-    ) {
-      return input;
-    }
-  }
-  return null;
-}
-
-/**
- * Find the first visible password input in the document.
- *
- * @param {Document} doc
- * @returns {Element|null}
- */
-function _findFirstVisiblePasswordInput(doc) {
-  const inputs = doc.querySelectorAll('input[type="password"]');
-  for (const input of inputs) {
-    if (!isHidden(input)) return input;
-  }
+  console.warn("[Vault CS] Field matcher unavailable; match_rules selectors skipped");
   return null;
 }
 
@@ -725,13 +1016,7 @@ function showAuthRequiredIndicator() {
 
   _authIndicator = document.createElement("div");
   _authIndicator.setAttribute("data-vault-auth-indicator", "true");
-  _authIndicator.style.cssText = `
-    position: fixed; bottom: 16px; right: 16px; z-index: 2147483647;
-    background: #0d1117; border: 1px solid #58a6ff; border-radius: 8px;
-    padding: 12px 16px; max-width: 320px; font-family: monospace;
-    font-size: 13px; color: #58a6ff; box-shadow: 0 0 16px rgba(88,166,255,0.2);
-    line-height: 1.4;
-  `;
+  _authIndicator.style.cssText = `${OVERLAY_HOST_STYLE} ${OVERLAY_PANEL_BASE_STYLE} border: 1px solid #58a6ff; padding: 12px 16px; max-width: 320px; line-height: 1.4;`;
   _authIndicator.textContent = `Autorización requerida — autoriza el acceso en la app de Vault para ${hostname}`;
 
   document.body.appendChild(_authIndicator);
@@ -761,12 +1046,7 @@ function showAuthorizedIndicator() {
   const hostname = window.location.hostname || "this site";
   _authorizedIndicator = document.createElement("div");
   _authorizedIndicator.setAttribute("data-vault-authorized-indicator", "true");
-  _authorizedIndicator.style.cssText = `
-    position: fixed; bottom: 16px; right: 16px; z-index: 2147483647;
-    background: #0d1117; border: 1px solid #3fb950; border-radius: 8px;
-    padding: 10px 14px; max-width: 280px; font-family: monospace;
-    font-size: 13px; color: #3fb950; box-shadow: 0 0 16px rgba(63,185,80,0.2);
-  `;
+  _authorizedIndicator.style.cssText = `${OVERLAY_HOST_STYLE} ${OVERLAY_PANEL_BASE_STYLE} border: 1px solid #3fb950; padding: 10px 14px; max-width: 280px; color: #3fb950; box-shadow: 0 0 16px rgba(63,185,80,0.2);`;
   _authorizedIndicator.textContent = `Vault authorized for ${hostname}`;
   document.body.appendChild(_authorizedIndicator);
   _authorizedIndicatorTimer = _safeSetTimeout(removeAuthorizedIndicator, 5000);
@@ -783,144 +1063,296 @@ function removeAuthorizedIndicator() {
   }
 }
 
+function createVisibleActionIndicator({
+  doc = globalThis.document,
+  attribute,
+  text,
+  buttonText,
+  onButtonClick,
+}) {
+  if (!doc?.body) return null;
+  const indicator = doc.createElement("div");
+  indicator.setAttribute(attribute, "true");
+  indicator.style.cssText = `${OVERLAY_HOST_STYLE} ${OVERLAY_PANEL_BASE_STYLE} border: 1px solid #f0883e; padding: 12px 16px; max-width: 340px; line-height: 1.4; color: #f0f6fc;`;
+
+  const message = doc.createElement("div");
+  message.textContent = text;
+  indicator.appendChild(message);
+
+  if (buttonText && typeof onButtonClick === "function") {
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.textContent = buttonText;
+    button.style.cssText = "margin-top: 8px; padding: 6px 10px; border-radius: 6px; border: 1px solid #f0883e; background: #161b22; color: #f0f6fc; cursor: pointer;";
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onButtonClick();
+    });
+    indicator.appendChild(button);
+  }
+
+  doc.body.appendChild(indicator);
+  return indicator;
+}
+
+function showAuthTimeoutIndicator({
+  doc = globalThis.document,
+  location = globalThis.window?.location,
+  runtime = globalThis.chrome?.runtime,
+} = {}) {
+  removeAuthTimeoutIndicator();
+  _diagnostics.authRetryTimeouts += 1;
+  const hostname = location?.hostname || "este sitio";
+  _authTimeoutIndicator = createVisibleActionIndicator({
+    doc,
+    attribute: "data-vault-auth-timeout-indicator",
+    text: `Vault no pudo confirmar la autorización para ${hostname}. Revisá la app y reintentá el escaneo.`,
+    buttonText: "Reintentar",
+    onButtonClick: () => {
+      removeAuthTimeoutIndicator();
+      setVaultLockedState(false);
+      scanAndQueryForms(doc, runtime, location);
+    },
+  });
+  return _authTimeoutIndicator;
+}
+
+function removeAuthTimeoutIndicator() {
+  if (_authTimeoutIndicator) {
+    _authTimeoutIndicator.remove();
+    _authTimeoutIndicator = null;
+  }
+}
+
+function showAutofillRecoveryIndicator({
+  doc = globalThis.document,
+  message = "Vault no pudo obtener las credenciales. Podés reintentar sin exponer datos.",
+  onRetry,
+} = {}) {
+  removeAutofillRecoveryIndicator();
+  _diagnostics.getFieldsFailures += 1;
+  _autofillRecoveryIndicator = createVisibleActionIndicator({
+    doc,
+    attribute: "data-vault-autofill-recovery-indicator",
+    text: message,
+    buttonText: typeof onRetry === "function" ? "Reintentar" : null,
+    onButtonClick: () => {
+      removeAutofillRecoveryIndicator();
+      onRetry?.();
+    },
+  });
+  return _autofillRecoveryIndicator;
+}
+
+function removeAutofillRecoveryIndicator() {
+  if (_autofillRecoveryIndicator) {
+    _autofillRecoveryIndicator.remove();
+    _autofillRecoveryIndicator = null;
+  }
+}
+
+function retryQueryForVisibleForm({ form, context, doc = globalThis.document, runtime = globalThis.chrome?.runtime, location = globalThis.window?.location }) {
+  const targetForm = form || {
+    textInput: context?.usernameInput?.deref?.(),
+    passwordInput: context?.passwordInput?.deref?.(),
+  };
+  if (targetForm?.textInput?.isConnected && targetForm?.passwordInput?.isConnected) {
+    notifyBackground(targetForm, runtime, doc, location);
+    return;
+  }
+  scanAndQueryForms(doc, runtime, location);
+}
+
+function isGetFieldsSuccess(response) {
+  return response?.action === "get_fields_result" && response.fields;
+}
+
+function isGetFieldsFailure(runtime, response) {
+  return Boolean(runtime?.lastError) || !isGetFieldsSuccess(response);
+}
+
+function requestFieldsWithRecovery({ request, runtime, doc, onSuccess, onFailure }) {
+  const send = () => {
+    runtime?.sendMessage?.(request, (fieldsResponse) => {
+      if (isGetFieldsFailure(runtime, fieldsResponse)) {
+        const handled = onFailure?.(fieldsResponse) === true;
+        if (!handled) {
+          showAutofillRecoveryIndicator({
+            doc,
+            onRetry: send,
+          });
+        }
+        return;
+      }
+      removeAutofillRecoveryIndicator();
+      onSuccess(fieldsResponse);
+    });
+  };
+  send();
+}
+
+function handleQueryResponse({
+  response,
+  doc = globalThis.document,
+  runtime = globalThis.chrome?.runtime,
+  location = globalThis.window?.location,
+  originatingForm = null,
+}) {
+  if (response.action !== "query_result") return;
+
+  const items = response.items;
+  if (!items || !Array.isArray(items)) return;
+
+  const count = items.length;
+  if (count === 0) {
+    console.log("[Vault CS] No matching logins", {
+      hostname: location?.hostname,
+      currentPath: location?.pathname || "/",
+      currentUrl: safeCurrentUrlForLog(location),
+      count,
+      reason: "No saved login URL matched the current host/path after ignoring query/hash",
+    });
+    return;
+  }
+
+  console.log("[Vault CS] Matching logins found", {
+    hostname: location?.hostname,
+    currentPath: location?.pathname || "/",
+    count,
+  });
+
+  if (count === 1) {
+    const item = items[0];
+    showAuthorizedIndicator();
+    const form = originatingForm || detectLoginForms(doc)[0];
+
+    if (shouldShowAccountPicker(item)) {
+      if (!form) return;
+      const context = createAccountPickerContext(
+        { ...item, request_id: response.request_id || null },
+        form,
+        location
+      );
+      renderAccountPicker({ item, context, doc, runtime });
+      return;
+    }
+
+    requestFieldsWithRecovery({
+      request: {
+        action: "get_fields",
+        id: item.id,
+        fields: ["username", "password"],
+        hostname: location?.hostname,
+        url: location?.href,
+        account_id: item.accounts?.[0]?.account_id,
+      },
+      runtime,
+      doc,
+      onSuccess: (fieldsResponse) => {
+        const fillResult = fillCredentials(fieldsResponse.fields, item.match_rules, doc, form);
+        console.info("[Vault CS] Autofill result for", item.title || item.id, fillResult);
+      },
+      onFailure: () => {
+        if (!form) return false;
+        showAutofillRecoveryIndicator({
+          doc,
+          onRetry: () => retryQueryForVisibleForm({ form, doc, runtime, location }),
+        });
+        return true;
+      },
+    });
+    return;
+  }
+
+  console.log("[Vault CS] Multiple matches (", count, ") — picker required");
+  const form = originatingForm || detectLoginForms(doc)[0];
+  if (!form) return;
+  renderDuplicateLoginPicker({ items, form, doc, runtime, location });
+}
+
+function createFormQueryId() {
+  const random = Math.random().toString(36).slice(2);
+  return `form-query-${Date.now()}-${random}`;
+}
+
+function isFormQueryCurrent(queryId, form, location = globalThis.window?.location) {
+  const context = _inFlightFormQueries.get(queryId);
+  if (!context || context.form !== form) return false;
+  if ((location?.href || "") !== context.url) return false;
+  return Boolean(form?.textInput?.isConnected && form?.passwordInput?.isConnected);
+}
+
+/**
+ * Send a request-scoped query for the originating form without invalidating
+ * other in-flight form queries on pages with multiple login forms.
+ */
+function notifyBackground(
+  form,
+  runtime = globalThis.chrome?.runtime,
+  doc = globalThis.document,
+  location = globalThis.window?.location
+) {
+  if (_vaultLocked) return;
+
+  const hostname = extractHostname(location);
+  if (!hostname) return;
+
+  const queryId = createFormQueryId();
+  _inFlightFormQueries.set(queryId, {
+    form,
+    url: location?.href || "",
+  });
+
+  runtime?.sendMessage?.(
+    {
+      action: "query",
+      hostname,
+      url: location?.href,
+      form_context_id: queryId,
+    },
+    (response) => {
+      let keepQueryContext = false;
+      try {
+        if (runtime?.lastError) return;
+        if (!response || !isFormQueryCurrent(queryId, form, location)) return;
+        if (response.action === "auth_result" && !response.authorized) {
+          showAuthRequiredIndicator();
+          keepQueryContext = true;
+          return;
+        }
+        handleQueryResponse({ response, doc, runtime, location, originatingForm: form });
+      } finally {
+        if (!keepQueryContext) {
+          _inFlightFormQueries.delete(queryId);
+        }
+      }
+    }
+  );
+}
+
+/** Scan the DOM for newly detected login forms and query each form safely. */
+function scanAndQueryForms(
+  doc = globalThis.document,
+  runtime = globalThis.chrome?.runtime,
+  location = globalThis.window?.location
+) {
+  if (!doc?.querySelectorAll) return;
+  if (_vaultLocked) return;
+
+  const forms = detectLoginForms(doc);
+  for (const form of forms) {
+    if (_processedForms.has(form.passwordInput)) continue;
+    _processedForms.add(form.passwordInput);
+
+    notifyBackground(form, runtime, doc, location);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Runtime: when injected as a content script
 // ---------------------------------------------------------------------------
 
 if (typeof chrome !== "undefined" && chrome.runtime) {
-  // Track processed forms to avoid duplicate queries (WeakSet for GC safety)
-  const _processedForms = new WeakSet();
-
-  /**
-   * Send the current hostname to the background service worker
-   * to query for matching login items.
-   */
-  function notifyBackground() {
-    // Skip queries when vault is locked
-    if (_vaultLocked) return;
-
-    const hostname = extractHostname(window.location);
-    if (!hostname) return;
-
-    chrome.runtime.sendMessage(
-      { action: "query", hostname, url: window.location.href },
-      (response) => {
-        if (chrome.runtime.lastError) {
-          // Background SW may not be ready
-          return;
-        }
-        if (response) {
-          // Check for auth_required before processing
-          if (response.action === "auth_result" && !response.authorized) {
-            showAuthRequiredIndicator();
-            return;
-          }
-          handleQueryResponse(response);
-        }
-      }
-    );
-  }
-
-  /**
-   * Handle query_result responses from the background service worker.
-   *
-   * - 0 items → no-op
-   * - 1 item  → auto-fill (request fields, apply match_rules, fill DOM)
-   * - 2+ items → send message to popup for picker selection
-   *
-   * @param {object} response
-   */
-  function handleQueryResponse(response) {
-    if (response.action !== "query_result") return;
-
-    const items = response.items;
-    if (!items || !Array.isArray(items)) return;
-
-    const count = items.length;
-
-    if (count === 0) {
-      // No-op: zero matches, no visible action
-      console.log(
-        "[Vault CS] No matching logins",
-        {
-          hostname: window.location.hostname,
-          currentPath: window.location.pathname || "/",
-          currentUrl: safeCurrentUrlForLog(window.location),
-          count,
-          reason: "No saved login URL matched the current host/path after ignoring query/hash",
-        }
-      );
-      return;
-    }
-
-    console.log("[Vault CS] Matching logins found", {
-      hostname: window.location.hostname,
-      currentPath: window.location.pathname || "/",
-      count,
-    });
-
-    if (count === 1) {
-      // Single match → auto-fill immediately
-      const item = items[0];
-      showAuthorizedIndicator();
-
-      chrome.runtime.sendMessage(
-        {
-          action: "get_fields",
-          id: item.id,
-          fields: ["username", "password"],
-          hostname: window.location.hostname,
-          url: window.location.href,
-        },
-        (fieldsResponse) => {
-          if (chrome.runtime.lastError) return;
-
-          if (fieldsResponse?.action === "get_fields_result" && fieldsResponse.fields) {
-            const fillResult = fillCredentials(
-              fieldsResponse.fields,
-              item.match_rules,
-              document
-            );
-            console.info(
-              "[Vault CS] Autofill result for",
-              item.title || item.id,
-              fillResult
-            );
-          }
-        }
-      );
-    } else {
-      // Multiple matches → notify popup to show picker
-      console.log(
-        "[Vault CS] Multiple matches (",
-        count,
-        ") — picker required"
-      );
-
-      chrome.runtime.sendMessage({
-        action: "show_picker",
-        hostname: window.location.hostname,
-        items,
-      });
-    }
-  }
-
-  /**
-   * Scan the DOM for login forms and send queries for newly detected ones.
-   * Uses a WeakSet to deduplicate forms that have already been queried.
-   */
-  function scanAndQueryForms() {
-    if (_vaultLocked) return;
-
-    const forms = detectLoginForms(document);
-    for (const form of forms) {
-      // Deduplicate: only query each form (via its password input) once
-      if (_processedForms.has(form.passwordInput)) continue;
-      _processedForms.add(form.passwordInput);
-
-      notifyBackground();
-    }
-  }
 
   // --- DOMContentLoaded: scan initial page ---
   if (document.readyState === "loading") {
@@ -960,6 +1392,10 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         // Auth required for current domain — show visual indicator
         console.log("[Vault CS] Auth required for", window.location.hostname);
         showAuthRequiredIndicator();
+      } else if (message.state === "auth_timeout") {
+        console.log("[Vault CS] Auth retry timed out for", window.location.hostname);
+        removeAuthRequiredIndicator();
+        showAuthTimeoutIndicator({ doc: document, location: window.location, runtime: chrome.runtime });
       }
     }
 
@@ -984,7 +1420,27 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 
     // Handle query_result — process matching items for auto-fill
     if (message.action === "query_result") {
-      handleQueryResponse(message);
+      const formContextId = message.form_context_id || null;
+      const context = formContextId ? _inFlightFormQueries.get(formContextId) : null;
+      const originatingForm = context && isFormQueryCurrent(formContextId, context.form)
+        ? context.form
+        : null;
+      if (formContextId && !originatingForm) {
+        _diagnostics.staleScopedQueryResults += 1;
+        _inFlightFormQueries.delete(formContextId);
+        sendResponse?.({ received: true, ignored: true, reason: "stale_form_context" });
+        return;
+      }
+      handleQueryResponse({
+        response: message,
+        doc: document,
+        runtime: chrome.runtime,
+        location: window.location,
+        originatingForm,
+      });
+      if (formContextId) {
+        _inFlightFormQueries.delete(formContextId);
+      }
       removeAuthRequiredIndicator();
     }
 
