@@ -2,18 +2,50 @@
 @tailwind components;
 @tailwind utilities;
 
-/* ===== Cyberpunk design tokens (design.md) ===== */
+/* ===== Theme tokens =====
+ * Colours are RGB triplets so Tailwind opacity modifiers work (see
+ * tailwind.config.ts). The theme is chosen in Settings → Apariencia and set
+ * as `data-theme` on <html> (src/store/appearance.ts). */
+
+/* Cyberpunk (default, design.md) */
 :root {
-  --bg: #05060f;
-  --panel: #0a0f1c;
-  --neon-cyan: #00f0ff;
-  --neon-magenta: #ff00aa;
-  --neon-purple: #a855f7;
-  --glow-cyan: 0 0 5px var(--neon-cyan), 0 0 20px rgba(0, 240, 255, 0.35);
-  --glow-magenta: 0 0 5px var(--neon-magenta), 0 0 20px rgba(255, 0, 170, 0.35);
-  --glow-purple: 0 0 5px var(--neon-purple), 0 0 20px rgba(168, 85, 247, 0.35);
-  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo,
-    monospace;
+  --c-bg: 5 6 15;
+  --c-panel: 10 15 28;
+  --c-neon: 0 240 255;
+  --c-magenta: 255 0 170;
+  --c-purple: 168 85 247;
+  --c-text: 200 211 230;
+  --glow-strength: 0.35;
+  --glow-core: 1;
+  --scanline-alpha: 0.04;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Tokyo Night (https://github.com/enkia/tokyo-night-vscode-theme) */
+[data-theme="tokyo-night"] {
+  --c-bg: 26 27 38; /* #1a1b26 */
+  --c-panel: 31 35 53; /* #1f2335 */
+  --c-neon: 125 207 255; /* #7dcfff */
+  --c-magenta: 247 118 142; /* #f7768e */
+  --c-purple: 187 154 247; /* #bb9af7 */
+  --c-text: 192 202 245; /* #c0caf5 */
+  --glow-strength: 0.12;
+  --glow-core: 0.3;
+  --scanline-alpha: 0;
+}
+
+:root {
+  --bg: rgb(var(--c-bg));
+  --panel: rgb(var(--c-panel));
+  --neon-cyan: rgb(var(--c-neon));
+  --neon-magenta: rgb(var(--c-magenta));
+  --neon-purple: rgb(var(--c-purple));
+  --glow-cyan: 0 0 5px rgb(var(--c-neon) / var(--glow-core)),
+    0 0 20px rgb(var(--c-neon) / var(--glow-strength));
+  --glow-magenta: 0 0 5px rgb(var(--c-magenta) / var(--glow-core)),
+    0 0 20px rgb(var(--c-magenta) / var(--glow-strength));
+  --glow-purple: 0 0 5px rgb(var(--c-purple) / var(--glow-core)),
+    0 0 20px rgb(var(--c-purple) / var(--glow-strength));
 }
 
 /* ===== Keyframes (top-level so utilities always resolve) ===== */
@@ -37,7 +69,7 @@
   body {
     margin: 0;
     background-color: var(--bg);
-    color: #c8d3e6;
+    color: rgb(var(--c-text));
     font-family: var(--font-mono);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
@@ -59,11 +91,11 @@
     background: var(--bg);
   }
   ::-webkit-scrollbar-thumb {
-    background: rgba(0, 240, 255, 0.25);
+    background: rgb(var(--c-neon) / 0.25);
     border-radius: 0;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(0, 240, 255, 0.45);
+    background: rgb(var(--c-neon) / 0.45);
   }
 }
 
@@ -79,8 +111,8 @@
     pointer-events: none;
     background: repeating-linear-gradient(
       to bottom,
-      rgba(0, 240, 255, 0.04) 0px,
-      rgba(0, 240, 255, 0.04) 1px,
+      rgb(var(--c-neon) / var(--scanline-alpha)) 0px,
+      rgb(var(--c-neon) / var(--scanline-alpha)) 1px,
       transparent 1px,
       transparent 3px
     );
@@ -105,8 +137,8 @@
   /* Neon panel surface */
   .panel {
     background-color: var(--panel);
-    border: 1px solid rgba(0, 240, 255, 0.2);
-    box-shadow: 0 0 20px rgba(0, 240, 255, 0.1);
+    border: 1px solid rgb(var(--c-neon) / 0.2);
+    box-shadow: 0 0 20px rgb(var(--c-neon) / calc(var(--glow-strength) * 0.2857));
   }
 
   /* Subtle flicker animation helper */

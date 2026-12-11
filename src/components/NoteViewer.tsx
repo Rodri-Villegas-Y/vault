@@ -151,7 +151,7 @@ function lineClassName(kind: NoteLineKind): string {
   const base = "flex min-h-6 items-center gap-2 rounded-sm px-2 py-0.5 text-sm";
   if (kind === "blank") return `${base} text-cyber-neon/30`;
   if (kind === "comment") return `${base} text-cyber-purple/60`;
-  return `${base} text-cyber-neon/90 hover:bg-cyber-panel/60 hover:shadow-[0_0_8px_rgba(0,255,_255,0.15)]`;
+  return `${base} text-cyber-neon/90 hover:bg-cyber-panel/60 hover:shadow-[0_0_8px_rgb(var(--c-neon)/0.15)]`;
 }
 
 export default NoteViewer;

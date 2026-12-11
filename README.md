@@ -12,7 +12,21 @@ hay cuenta de terceros. Tú eres el único dueño de tus secretos.
   (DEK) generada aleatoriamente.
 - La DEK se envuelve dos veces: con la **contraseña maestra** (uso diario) y
   con la **frase de recuperación BIP39** (respaldo).
-- La interfaz es de escritorio: ventana única, tema cyberpunk, idioma español.
+- La interfaz es de escritorio: ventana única, idioma español. Temas
+  **Cyberpunk** (default) y **Tokyo Night**, y fuente monoespaciada a elección
+  (JetBrains Mono, Fira Code, Cascadia Code, Maple Mono, Source Code Pro, IBM
+  Plex Mono; empaquetadas, sin red) en *Configuración → Apariencia*. La
+  preferencia se guarda localmente en la app (no es un dato sensible).
+- En las notas, cada línea ejecutable tiene su botón de copiar. Para copiar
+  varios comandos de una vez, encerralos entre una línea `<!` y otra `!>`: se
+  muestran como un bloque con un solo botón que copia todas sus líneas.
+
+  ```text
+  <!
+  docker compose build web
+  docker rm -f {container_name}
+  !>
+  ```
 
 ## Stack
 
@@ -21,7 +35,7 @@ hay cuenta de terceros. Tú eres el único dueño de tus secretos.
 | Shell de escritorio | Tauri v2 (Rust) |
 | Lógica criptográfica | Rust: Argon2id, ChaCha20-Poly1305, BIP39 |
 | Interfaz | React + Vite + TypeScript |
-| Estilos | Tailwind CSS (tema cyberpunk) |
+| Estilos | Tailwind CSS (temas por variables CSS) + fuentes @fontsource |
 | Persistencia | SQLite (campos sensibles cifrados) |
 
 Parámetros de Argon2id: `m = 64 MiB`, `t = 3`, `p = 4`, sal de 32 bytes.

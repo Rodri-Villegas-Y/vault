@@ -71,6 +71,26 @@ describe("Settings screen", () => {
     vi.mocked(listAuthorizedExtensionSites).mockResolvedValue([]);
   });
 
+  it("appearance section switches theme and font (ui-polish-themes S7)", async () => {
+    localStorage.clear();
+    vi.mocked(listBackups).mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<Settings />);
+
+    expect(screen.getByRole("heading", { name: "Apariencia" })).toBeInTheDocument();
+    const theme = screen.getByLabelText("Tema");
+    const font = screen.getByLabelText("Fuente");
+    expect(theme).toHaveValue("cyberpunk");
+
+    await user.selectOptions(theme, "tokyo-night");
+    await user.selectOptions(font, "fira-code");
+
+    expect(document.documentElement).toHaveAttribute("data-theme", "tokyo-night");
+    expect(document.documentElement.style.getPropertyValue("--font-mono")).toContain("'Fira Code'");
+    expect(screen.getByLabelText("Tema")).toHaveValue("tokyo-night");
+    expect(screen.getByLabelText("Fuente")).toHaveValue("fira-code");
+  });
+
   it("lists backups and offers a switch button", async () => {
     vi.mocked(listBackups).mockResolvedValue([
       { id: "backup-1", path: "C:\\temp\\backup.db" },

@@ -15,6 +15,13 @@ import {
 } from "../lib/tauri";
 import { parseRateLimitDelay } from "../lib/tauri";
 import { strings } from "../strings";
+import {
+  FONTS,
+  THEMES,
+  useAppearanceStore,
+  type FontId,
+  type ThemeId,
+} from "../store/appearance";
 import { useSessionStore } from "../store/session";
 import { useViewStore } from "../store/view";
 import type { BackupInfo, ItemSummary } from "../types";
@@ -281,6 +288,7 @@ export function Settings() {
         </h1>
 
         <section className="mt-6 flex flex-col gap-6">
+          <AppearanceSection />
           <div className="flex flex-col gap-4 border border-cyber-neon/20 bg-cyber-panel/60 p-4">
             <div className="flex flex-col gap-1">
               <label
@@ -611,6 +619,55 @@ export function Settings() {
         />
       )}
     </main>
+  );
+}
+
+const SELECT_CLASS =
+  "border border-cyber-neon/40 bg-cyber-panel px-2 py-1 font-mono text-sm text-cyber-neon focus:border-cyber-neon";
+
+/** Theme + bundled font pickers; persisted locally (store/appearance.ts). */
+function AppearanceSection() {
+  const theme = useAppearanceStore((s) => s.theme);
+  const font = useAppearanceStore((s) => s.font);
+  const setTheme = useAppearanceStore((s) => s.setTheme);
+  const setFont = useAppearanceStore((s) => s.setFont);
+
+  return (
+    <div className="flex flex-col gap-4 border border-cyber-neon/20 bg-cyber-panel/60 p-4">
+      <h2 className="text-sm uppercase tracking-widest text-cyber-neon">
+        {strings.settings.appearanceTitle}
+      </h2>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <label className="flex flex-col gap-1 text-xs uppercase tracking-widest text-cyber-neon/70">
+          {strings.settings.themeLabel}
+          <select
+            value={theme}
+            onChange={(e) => setTheme(e.target.value as ThemeId)}
+            className={SELECT_CLASS}
+          >
+            {THEMES.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1 text-xs uppercase tracking-widest text-cyber-neon/70">
+          {strings.settings.fontLabel}
+          <select
+            value={font}
+            onChange={(e) => setFont(e.target.value as FontId)}
+            className={SELECT_CLASS}
+          >
+            {FONTS.map((f) => (
+              <option key={f.id} value={f.id} style={{ fontFamily: f.family }}>
+                {f.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+    </div>
   );
 }
 

@@ -1,35 +1,32 @@
 import type { Config } from "tailwindcss";
 
-// Cyberpunk theme for Vault — palette from design.md.
-// Glow variables and keyframes live in src/index.css (single source of truth
-// for the CSS custom properties consumed by the utility classes below).
+// Theme-aware palette for Vault. Every colour resolves to an RGB triplet CSS
+// variable defined per theme in src/index.css (`:root` = Cyberpunk default,
+// `[data-theme="tokyo-night"]` = Tokyo Night), so opacity modifiers such as
+// `border-cyber-neon/40` keep working while the theme swaps at runtime.
+const rgb = (name: string) => `rgb(var(${name}) / <alpha-value>)`;
+
 const config: Config = {
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
     extend: {
       colors: {
         cyber: {
-          bg: "#05060f", // deep black / dark purple base
-          panel: "#0a0f1c", // panel surface
-          neon: "#00f0ff", // cyan neon
-          magenta: "#ff00aa", // magenta neon
-          purple: "#a855f7", // electric purple
+          bg: rgb("--c-bg"), // app background
+          panel: rgb("--c-panel"), // panel surface
+          neon: rgb("--c-neon"), // primary accent (cyan)
+          magenta: rgb("--c-magenta"), // secondary accent
+          purple: rgb("--c-purple"), // tertiary accent
         },
       },
       fontFamily: {
-        mono: [
-          "'JetBrains Mono'",
-          "'Fira Code'",
-          "ui-monospace",
-          "SFMono-Regular",
-          "Menlo",
-          "monospace",
-        ],
+        // Selected in Settings → Apariencia (src/store/appearance.ts).
+        mono: ["var(--font-mono)"],
       },
       boxShadow: {
-        neon: "0 0 5px var(--neon-cyan), 0 0 20px rgba(0, 240, 255, 0.35)",
-        magenta: "0 0 5px var(--neon-magenta), 0 0 20px rgba(255, 0, 170, 0.35)",
-        purple: "0 0 5px var(--neon-purple), 0 0 20px rgba(168, 85, 247, 0.35)",
+        neon: "var(--glow-cyan)",
+        magenta: "var(--glow-magenta)",
+        purple: "var(--glow-purple)",
       },
     },
   },
