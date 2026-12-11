@@ -51,6 +51,59 @@ describe("NoteViewer", () => {
     expect(within(screen.getByTestId("note-line-3")).queryByRole("button")).not.toBeInTheDocument();
   });
 
+  // --- ui-polish-themes T4 (S6) ---
+
+  const blockNote = [
+    "<!",
+    'docker compose build --build-arg NODE_OPTIONS="--max-old-space-size=8192" web',
+    "docker rm -f {container_name}",
+    "!>",
+    "npm test",
+  ].join("\n");
+
+  it("renders lines between <! and !> as one textarea-like block without the markers (S6)", () => {
+    render(<NoteViewer content={blockNote} onCopyLine={vi.fn()} />);
+
+    const block = screen.getByRole("textbox", { name: "Bloque de líneas 2-3" });
+    expect(block).toHaveAttribute("readonly");
+    expect(block).toHaveValue(
+      'docker compose build --build-arg NODE_OPTIONS="--max-old-space-size=8192" web\ndocker rm -f {container_name}',
+    );
+    expect(screen.queryByText("<!")).not.toBeInTheDocument();
+    expect(screen.queryByText("!>")).not.toBeInTheDocument();
+    // Lines inside the block get no per-line copy button.
+    expect(screen.queryByRole("button", { name: "Copiar línea 2" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copiar línea 3" })).not.toBeInTheDocument();
+    // Lines after the block keep their original line number.
+    expect(screen.getByRole("button", { name: "Copiar línea 5" })).toBeInTheDocument();
+  });
+
+  it("copies every line of the block at once with a single button (S6)", async () => {
+    const user = userEvent.setup();
+    const onCopyLine = vi.fn().mockResolvedValue(undefined);
+    render(<NoteViewer content={blockNote} onCopyLine={onCopyLine} />);
+
+    await user.click(screen.getByRole("button", { name: "Copiar bloque de líneas 2-3" }));
+
+    expect(onCopyLine).toHaveBeenCalledTimes(1);
+    expect(onCopyLine).toHaveBeenCalledWith(
+      'docker compose build --build-arg NODE_OPTIONS="--max-old-space-size=8192" web\ndocker rm -f {container_name}',
+      2,
+    );
+  });
+
+  it("treats an unclosed <! as ordinary lines", () => {
+    render(<NoteViewer content={"<!\nls -la"} onCopyLine={vi.fn()} />);
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.getByText("<!")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copiar línea 2" })).toBeInTheDocument();
+  });
+
+  it("accepts markers surrounded by whitespace", () => {
+    render(<NoteViewer content={"  <!  \necho a\n  !>"} onCopyLine={vi.fn()} />);
+    expect(screen.getByRole("textbox", { name: "Bloque de líneas 2-2" })).toHaveValue("echo a");
+  });
+
   it("uses compact classes suitable for note read mode (tighter spacing)", () => {
     render(<NoteViewer content={"npm test"} onCopyLine={vi.fn()} />);
 
