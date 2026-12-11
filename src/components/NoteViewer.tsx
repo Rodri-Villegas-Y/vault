@@ -126,15 +126,14 @@ function NoteBlock({
       data-testid={`note-block-${segment.index}`}
       className="my-1 flex items-start gap-2 rounded-sm px-2 py-0.5 text-sm"
     >
-      <textarea
-        readOnly
+      {/* Display-only box styled like a textarea: no focus, caret or text
+          selection, so it never looks editable. Copy goes through the button. */}
+      <pre
         aria-label={`Bloque de líneas ${range}`}
-        value={text}
-        rows={Math.max(segment.lines.length, 1)}
-        wrap="off"
-        spellCheck={false}
-        className="min-w-0 flex-1 resize-none overflow-x-auto border border-cyber-neon/30 bg-cyber-bg/80 px-2 py-1 font-mono text-sm text-cyber-neon/90 focus:border-cyber-neon"
-      />
+        className="m-0 min-h-[1.75rem] min-w-0 flex-1 cursor-default select-none overflow-x-auto whitespace-pre border border-cyber-neon/30 bg-cyber-bg/80 px-2 py-1 font-mono text-sm text-cyber-neon/90"
+      >
+        {text}
+      </pre>
       <CopyButton
         ariaLabel={`Copiar bloque de líneas ${range}`}
         onCopy={() => onCopyLine(text, firstLine)}

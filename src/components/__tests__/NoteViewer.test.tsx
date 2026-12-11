@@ -64,9 +64,8 @@ describe("NoteViewer", () => {
   it("renders lines between <! and !> as one textarea-like block without the markers (S6)", () => {
     render(<NoteViewer content={blockNote} onCopyLine={vi.fn()} />);
 
-    const block = screen.getByRole("textbox", { name: "Bloque de líneas 2-3" });
-    expect(block).toHaveAttribute("readonly");
-    expect(block).toHaveValue(
+    const block = screen.getByLabelText("Bloque de líneas 2-3");
+    expect(block.textContent).toBe(
       'docker compose build --build-arg NODE_OPTIONS="--max-old-space-size=8192" web\ndocker rm -f {container_name}',
     );
     expect(screen.queryByText("<!")).not.toBeInTheDocument();
@@ -76,6 +75,17 @@ describe("NoteViewer", () => {
     expect(screen.queryByRole("button", { name: "Copiar línea 3" })).not.toBeInTheDocument();
     // Lines after the block keep their original line number.
     expect(screen.getByRole("button", { name: "Copiar línea 5" })).toBeInTheDocument();
+  });
+
+  it("block is read-only display: not editable, focusable or selectable (S6, L7)", () => {
+    render(<NoteViewer content={blockNote} onCopyLine={vi.fn()} />);
+
+    const block = screen.getByLabelText("Bloque de líneas 2-3");
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(block.tagName).toBe("PRE");
+    expect(block).not.toHaveAttribute("tabindex");
+    expect(block).not.toHaveAttribute("contenteditable");
+    expect(block).toHaveClass("select-none", "cursor-default");
   });
 
   it("copies every line of the block at once with a single button (S6)", async () => {
@@ -94,14 +104,14 @@ describe("NoteViewer", () => {
 
   it("treats an unclosed <! as ordinary lines", () => {
     render(<NoteViewer content={"<!\nls -la"} onCopyLine={vi.fn()} />);
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Bloque de líneas/)).not.toBeInTheDocument();
     expect(screen.getByText("<!")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copiar línea 2" })).toBeInTheDocument();
   });
 
   it("accepts markers surrounded by whitespace", () => {
     render(<NoteViewer content={"  <!  \necho a\n  !>"} onCopyLine={vi.fn()} />);
-    expect(screen.getByRole("textbox", { name: "Bloque de líneas 2-2" })).toHaveValue("echo a");
+    expect(screen.getByLabelText("Bloque de líneas 2-2").textContent).toBe("echo a");
   });
 
   it("uses compact classes suitable for note read mode (tighter spacing)", () => {
