@@ -52,8 +52,14 @@ Parámetros de Argon2id: `m = 64 MiB`, `t = 3`, `p = 4`, sal de 32 bytes.
 
 ```bash
 npm install
+npm run build:nm-host:release   # solo la primera vez en un clone nuevo
 npm run tauri dev
 ```
+
+El sidecar `src-tauri/binaries/vault-nm-host-x86_64-pc-windows-msvc.exe` no
+se versiona (está en `src-tauri/.gitignore`), pero Tauri exige que exista para
+compilar. `npm run build:nm-host:release` lo genera; `npm run tauri build` lo
+regenera automáticamente.
 
 Esto levanta Vite en modo desarrollo, compila el backend Rust y abre la ventana
 de la aplicación. Los cambios en frontend se recargan en caliente; los cambios
