@@ -154,19 +154,60 @@ describe("ItemCard", () => {
     expect(urlSvg).toHaveClass("lucide-link");
   });
 
-  it("note card in grid mode shows a large title that fills the card body (S4)", () => {
-    render(
+  it.each(["login", "card", "note"])(
+    "%s card in grid mode shows a large title that fills the card body (S4)",
+    (category) => {
+      render(
+        <ItemCard
+          item={{ ...item, category, title: "Certificado SII" }}
+          viewMode="grid"
+          onSelect={vi.fn()}
+          onToggleFavorite={vi.fn()}
+        />,
+      );
+      const title = screen.getByTestId("item-card-grid-title");
+      expect(title).toHaveTextContent("Certificado SII");
+      expect(title).toHaveClass("flex-1");
+      expect(screen.getAllByText("Certificado SII")).toHaveLength(1);
+    },
+  );
+
+  it("grid login and card tiles keep their copy actions, brand and last 4 digits", () => {
+    const { unmount } = render(
       <ItemCard
-        item={{ ...item, category: "note", title: "Certificado SII" }}
+        item={item}
         viewMode="grid"
         onSelect={vi.fn()}
         onToggleFavorite={vi.fn()}
+        onCopyField={vi.fn()}
       />,
     );
-    const title = screen.getByTestId("item-card-grid-title");
-    expect(title).toHaveTextContent("Certificado SII");
-    expect(title).toHaveClass("flex-1");
-    expect(screen.getAllByText("Certificado SII")).toHaveLength(1);
+    expect(screen.getByLabelText("Copiar contraseña de GitHub")).toBeInTheDocument();
+    expect(screen.getByLabelText("Copiar URL de GitHub")).toBeInTheDocument();
+    unmount();
+
+    render(
+      <ItemCard
+        item={{ ...item, category: "card", title: "Scotia" }}
+        cardNumberForBrand="411122"
+        cardLast4="0838"
+        viewMode="grid"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onCopyField={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("•••• 0838")).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Visa" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Copiar número de Scotia")).toBeInTheDocument();
+  });
+
+  it("login card in list mode keeps the inline title", () => {
+    render(
+      <ItemCard item={item} viewMode="list" onSelect={vi.fn()} onToggleFavorite={vi.fn()} />,
+    );
+    expect(screen.queryByTestId("item-card-grid-title")).not.toBeInTheDocument();
+    expect(screen.getByText("GitHub")).toBeInTheDocument();
   });
 
   it("note card in list mode keeps the inline title", () => {

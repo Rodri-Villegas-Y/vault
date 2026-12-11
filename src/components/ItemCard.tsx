@@ -59,9 +59,10 @@ export function ItemCard({
 }: ItemCardProps) {
   const badge = CATEGORY_BADGE[item.category] ?? CATEGORY_BADGE.login;
   const isGrid = viewMode === "grid";
-  // Note tiles in grid mode carry no secondary data, so the title moves out
-  // of the header row and grows to fill the tile instead of leaving it empty.
-  const gridTitle = isGrid && item.category === "note";
+  // In grid mode the header row keeps the category icon, card digits, copy
+  // actions and star, while the title moves below it and grows to fill the
+  // tile instead of leaving it empty.
+  const gridTitle = isGrid;
   const rootClass = isGrid
     ? "group flex min-h-32 w-full flex-col items-start gap-3 border border-cyber-neon/20 bg-cyber-panel/60 px-4 py-4 text-left font-mono transition-all hover:border-cyber-neon hover:shadow-neon"
     : "group flex w-full items-center gap-4 border border-cyber-neon/20 bg-cyber-panel/60 px-4 py-3 text-left font-mono transition-all hover:border-cyber-neon hover:shadow-neon";
