@@ -18,11 +18,11 @@ selectable themes/fonts in Settings. Branch: `feature/ui-polish-themes` from `de
 - S7: "tene en setting un themes actualmente es el default cyberpunk poder tenerm otro ejemplo tokyo night y poder cambiar la fuente ( [Image#6] me gusta este texto de electerm)". Decisions: "Solo Cyberpunk + Tokyo Night"; fonts "Empaquetar fuentes (@fontsource)".
 
 ## Tasks
-- [ ] T1 S1,S2,S5 — inline — ItemCard field icons + category icon + CopyButton "Copiado" tooltip — commit: —
-- [ ] T2 S3 — inline — backend `card_last4` in ItemSummary, card row shows real last 4 — commit: —
-- [ ] T3 S4 — inline — note grid card: large title filling the card — commit: —
-- [ ] T4 S6 — inline — NoteViewer `<!` … `!>` multi-line copy block — commit: —
-- [ ] T5 S7 — inline — Settings theme (Cyberpunk/Tokyo Night) + bundled font selector, persisted locally — commit: —
+- [x] T1 S1,S2,S5 — inline — ItemCard field icons + category icon + CopyButton "Copiado" tooltip — commit: d24fc48
+- [x] T2 S3 — inline — backend `card_last4` in ItemSummary, card row shows real last 4 — commit: 1f7dd76
+- [x] T3 S4 — inline — note grid card: large title filling the card — commit: 1f7dd76
+- [x] T4 S6 — inline — NoteViewer `<!` … `!>` multi-line copy block — commit: 7dac50a
+- [x] T5 S7 — inline — Settings theme (Cyberpunk/Tokyo Night) + bundled font selector, persisted locally — commit: 6e337b5
 
 ## Log
 - L1 (user, verbatim): "quiero que me crees una rama nueva y ODD para realizar las siguientes mejoras:
@@ -35,3 +35,4 @@ selectable themes/fonts in Settings. Branch: `feature/ui-polish-themes` from `de
 7- tene en setting un themes actualmente es el default cyberpunk poder tenerm otro ejemplo tokyo night y poder cambiar la fuente ( [Image#6] me gusta este texto de electerm)"
 - L2 (decisions): grid notas = "Título grande que llene el card"; multilínea = "Marcadores <! ... !> en el contenido"; fuentes = "Empaquetar fuentes (@fontsource)"; temas = "Solo Cyberpunk + Tokyo Night".
 - L3 (evidence): card_first6 is decrypted at list time (src-tauri/src/db.rs decrypt_card_first6), no plaintext column → last4 needs no migration. ItemCard currently does slice(-4) over the 6-digit BIN (bug behind S3). Note copy uses navigator.clipboard.writeText in Editor. No UI-preference persistence exists → use localStorage.
+- L4 (evidence): vitest 356/356, cargo test 208 unit + 39 integration green, `npm run build` (tsc + vite) OK. Fonts offered: JetBrains Mono, Fira Code, Cascadia Code, Maple Mono, Source Code Pro, IBM Plex Mono.
