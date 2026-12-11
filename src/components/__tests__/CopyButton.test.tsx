@@ -97,6 +97,43 @@ describe("CopyButton", () => {
     );
   });
 
+  // --- ui-polish-themes T1 (S5) ---
+
+  it("shows a visible 'Copiado' tooltip for a few seconds after copying (S5)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const onCopy = vi.fn().mockResolvedValue(undefined);
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      render(<CopyButton onCopy={onCopy} />);
+
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      await user.click(screen.getByLabelText("Copiar al portapapeles"));
+
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Copiado"));
+
+      act(() => {
+        vi.advanceTimersByTime(2100);
+      });
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not show the tooltip when the copy fails", async () => {
+    const onCopy = vi.fn().mockRejectedValue(new Error("boom"));
+    const user = userEvent.setup();
+    render(<CopyButton onCopy={onCopy} />);
+    await user.click(screen.getByLabelText("Copiar al portapapeles"));
+    await waitFor(() => expect(screen.getByLabelText("Error")).toBeInTheDocument());
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("renders a custom icon when provided", () => {
+    render(<CopyButton onCopy={vi.fn()} icon={<svg data-testid="custom-icon" />} />);
+    expect(screen.getByTestId("custom-icon")).toBeInTheDocument();
+  });
+
   it("uses the provided aria-label", async () => {
     render(<CopyButton onCopy={vi.fn()} ariaLabel="Copiar usuario" />);
     expect(screen.getByLabelText("Copiar usuario")).toBeInTheDocument();

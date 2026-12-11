@@ -136,6 +136,58 @@ describe("ItemCard", () => {
     expect(copyBtn).not.toHaveAttribute("title");
   });
 
+  // --- ui-polish-themes T1 (S1, S2) ---
+
+  it("login copy buttons use a password icon and a URL icon (S1)", () => {
+    render(
+      <ItemCard
+        item={item}
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onCopyField={vi.fn()}
+      />,
+    );
+    const passwordSvg = screen.getByLabelText("Copiar contraseña de GitHub").querySelector("svg");
+    const urlSvg = screen.getByLabelText("Copiar URL de GitHub").querySelector("svg");
+    expect(passwordSvg).toHaveClass("lucide-key-round");
+    expect(urlSvg).toHaveClass("lucide-link");
+  });
+
+  it("card copy button uses a number icon (S3)", () => {
+    render(
+      <ItemCard
+        item={{ ...item, category: "card", title: "Personal Visa" }}
+        cardNumberForBrand="411111"
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onCopyField={vi.fn()}
+      />,
+    );
+    const svg = screen.getByLabelText("Copiar número de Personal Visa").querySelector("svg");
+    expect(svg).toHaveClass("lucide-hash");
+  });
+
+  it.each([
+    ["login", "Login", "lucide-user-round"],
+    ["card", "Tarjeta", "lucide-credit-card"],
+    ["note", "Nota", "lucide-sticky-note"],
+  ])("%s row shows a category icon instead of a text badge (S2)", (category, label, iconClass) => {
+    render(
+      <ItemCard
+        item={{ ...item, category }}
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />,
+    );
+    const icon = screen.getByRole("img", { name: label });
+    expect(icon).toHaveAttribute("title", label);
+    expect(icon.querySelector("svg")).toHaveClass(iconClass);
+    expect(screen.queryByText(label)).not.toBeInTheDocument();
+  });
+
   it("login row copies password and url; card row offers grouped + raw copy", async () => {
     const user = userEvent.setup();
     const onCopyField = vi.fn().mockResolvedValue(undefined);

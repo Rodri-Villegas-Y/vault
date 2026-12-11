@@ -1,3 +1,6 @@
+import type { ReactNode } from "react";
+import { CreditCard, Hash, KeyRound, Link, StickyNote, UserRound } from "lucide-react";
+
 import type { ItemSummary } from "../types";
 import { strings } from "../strings";
 import type { ViewMode } from "../store/view";
@@ -28,6 +31,13 @@ const CATEGORY_BADGE: Record<string, string> = {
   card: "text-cyber-magenta border-cyber-magenta/40",
   note: "text-cyber-purple border-cyber-purple/40",
 };
+
+function categoryIcon(c: string): ReactNode {
+  const cls = "h-4 w-4";
+  if (c === "card") return <CreditCard className={cls} aria-hidden />;
+  if (c === "note") return <StickyNote className={cls} aria-hidden />;
+  return <UserRound className={cls} aria-hidden />;
+}
 
 function categoryLabel(c: string): string {
   if (c === "card") return strings.list.categoryCard;
@@ -66,9 +76,12 @@ export function ItemCard({
     >
       <span className="flex w-full items-center gap-3">
         <span
-          className={`shrink-0 border px-2 py-0.5 text-xs uppercase tracking-widest ${badge}`}
+          role="img"
+          aria-label={categoryLabel(item.category)}
+          title={categoryLabel(item.category)}
+          className={`inline-flex h-7 w-7 shrink-0 items-center justify-center border ${badge}`}
         >
-          {categoryLabel(item.category)}
+          {categoryIcon(item.category)}
         </span>
         <span className="flex-1 truncate text-sm text-cyber-neon/90 group-hover:text-glow-cyan">
           {item.title}
@@ -124,11 +137,28 @@ function RowCopyActions({
 }) {
   const controls =
     item.category === "card"
-      ? [{ field: "number" as const, aria: `Copiar número de ${item.title}`, title: undefined }]
+      ? [
+          {
+            field: "number" as const,
+            aria: `Copiar número de ${item.title}`,
+            title: undefined,
+            icon: <Hash className="h-4 w-4" />,
+          },
+        ]
       : item.category === "login"
         ? [
-            { field: "password" as const, aria: `Copiar contraseña de ${item.title}`, title: strings.copy.password },
-            { field: "url" as const, aria: `Copiar URL de ${item.title}`, title: strings.copy.url },
+            {
+              field: "password" as const,
+              aria: `Copiar contraseña de ${item.title}`,
+              title: strings.copy.password,
+              icon: <KeyRound className="h-4 w-4" />,
+            },
+            {
+              field: "url" as const,
+              aria: `Copiar URL de ${item.title}`,
+              title: strings.copy.url,
+              icon: <Link className="h-4 w-4" />,
+            },
           ]
         : [];
 
@@ -145,6 +175,7 @@ function RowCopyActions({
           key={control.field}
           ariaLabel={control.aria}
           title={control.title}
+          icon={control.icon}
           onCopy={() => onCopyField(item, control.field)}
         />
       ))}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Copy } from "lucide-react";
 
 import { onVaultClipboardCleared } from "../lib/tauri";
@@ -20,6 +20,9 @@ import { IconButton } from "./IconButton";
 
 type CopyStatus = "idle" | "copied" | "error";
 
+/** How long the visible "Copiado" tooltip stays on screen after a copy. */
+export const COPIED_TOOLTIP_MS = 2000;
+
 export interface CopyButtonProps {
   /** Async copy action. Called on every click. */
   onCopy: () => Promise<void> | void;
@@ -27,12 +30,33 @@ export interface CopyButtonProps {
   ariaLabel?: string;
   /** Optional native HTML title for tooltip disambiguation (AD-09). */
   title?: string;
+  /** Optional icon describing what is copied; defaults to the generic Copy icon. */
+  icon?: ReactNode;
 }
 
-export function CopyButton({ onCopy, ariaLabel, title }: CopyButtonProps) {
+export function CopyButton({ onCopy, ariaLabel, title, icon }: CopyButtonProps) {
   const [status, setStatus] = useState<CopyStatus>("idle");
+  const [tooltipVisible, setTooltipVisible] = useState(false);
   const clearAfterSecs = useSessionStore((s) => s.config.clipboard_clear_secs);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tooltipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function hideTooltip() {
+    if (tooltipTimerRef.current) {
+      clearTimeout(tooltipTimerRef.current);
+      tooltipTimerRef.current = null;
+    }
+    setTooltipVisible(false);
+  }
+
+  function showTooltip() {
+    hideTooltip();
+    setTooltipVisible(true);
+    tooltipTimerRef.current = setTimeout(() => {
+      tooltipTimerRef.current = null;
+      setTooltipVisible(false);
+    }, COPIED_TOOLTIP_MS);
+  }
 
   function resetTimer() {
     if (timerRef.current) {
@@ -48,10 +72,12 @@ export function CopyButton({ onCopy, ariaLabel, title }: CopyButtonProps) {
 
   async function handleClick() {
     resetTimer();
+    hideTooltip();
     setStatus("idle");
     try {
       await onCopy();
       setStatus("copied");
+      showTooltip();
       // Fallback reset: if no backend clipboard-cleared event arrives (e.g.
       // generator copy via browser clipboard), reset after the configured
       // auto-clear window so the button doesn't stay stuck on "Copiado".
@@ -79,6 +105,7 @@ export function CopyButton({ onCopy, ariaLabel, title }: CopyButtonProps) {
     return () => {
       cancelled = true;
       resetTimer();
+      if (tooltipTimerRef.current) clearTimeout(tooltipTimerRef.current);
       unlisten?.();
     };
   }, []);
@@ -98,15 +125,25 @@ export function CopyButton({ onCopy, ariaLabel, title }: CopyButtonProps) {
         : "border-cyber-neon/40 text-cyber-neon hover:shadow-neon";
 
   return (
-    <IconButton
-      icon={<Copy className="h-4 w-4" />}
-      aria-label={label}
-      title={title}
-      variant="ghost"
-      size="sm"
-      onClick={() => void handleClick()}
-      className={tone}
-    />
+    <span className="relative inline-flex shrink-0">
+      <IconButton
+        icon={icon ?? <Copy className="h-4 w-4" />}
+        aria-label={label}
+        title={title}
+        variant="ghost"
+        size="sm"
+        onClick={() => void handleClick()}
+        className={tone}
+      />
+      {tooltipVisible ? (
+        <span
+          role="status"
+          className="pointer-events-none absolute bottom-full left-1/2 z-20 mb-1 -translate-x-1/2 whitespace-nowrap border border-cyber-neon bg-cyber-panel px-2 py-0.5 text-xs text-cyber-neon shadow-neon"
+        >
+          {strings.copy.copied}
+        </span>
+      ) : null}
+    </span>
   );
 }
 
