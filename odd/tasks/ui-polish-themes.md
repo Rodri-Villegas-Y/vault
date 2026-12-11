@@ -8,7 +8,7 @@ selectable themes/fonts in Settings. Branch: `feature/ui-polish-themes` from `de
 - S3: "en /tarjetas [Image#2] dberia mostrar los ultimos 4 digitos ahora muestra **** y los caracteres 3 al 6, y los iconos de pegar igual referencia a numero y [tarjeta] lo mismo que [login]." → card row shows the real last 4 digits; copy button uses a number icon; badge is an icon (S2).
 - S4: "[Image#3] /notas el modo grilla es feo si el card va ser grande entonces que el texto ocupe todo el card." Decision: "Título grande que llene el card". Applies to the grid mode of login, card and note (L5).
 - S5: "[Image#4] que los copiados en los bts muestre un tooltip `copiado` por unos segundos"
-- S6: "agregar una funcionalidad para que en notas se puede copiar varias lineas talvez algo asi [Image#5] entonces queda como un texarea y se puede copiar todo eso ya que en linux se puede copiar varias lineas y el ejecuta secuncial todo." Decision: "Marcadores <! ... !> en el contenido" — lines between a `<!` line and a `!>` line render as one textarea-like block with a single copy button that copies all its lines. Example from Image#5:
+- S6: "agregar una funcionalidad para que en notas se puede copiar varias lineas talvez algo asi [Image#5] entonces queda como un texarea y se puede copiar todo eso ya que en linux se puede copiar varias lineas y el ejecuta secuncial todo." Decision: "Marcadores <! ... !> en el contenido" — lines between a `<!` line and a `!>` line render as one textarea-looking block with a single copy button that copies all its lines. The block must not be focusable or selectable (no caret, no focus ring) so it does not look editable (L7). Example from Image#5:
   ```
   <!
   docker compose build --build-arg NODE_OPTIONS="--max-old-space-size=8192" web
@@ -21,7 +21,7 @@ selectable themes/fonts in Settings. Branch: `feature/ui-polish-themes` from `de
 - [x] T1 S1,S2,S5 — inline — ItemCard field icons + category icon + CopyButton "Copiado" tooltip — commit: d24fc48
 - [x] T2 S3 — inline — backend `card_last4` in ItemSummary, card row shows real last 4 — commit: 1f7dd76
 - [x] T3 S4 — inline — grid card (login, card, note): large title filling the card — commit: 1f7dd76, 2195dd0
-- [x] T4 S6 — inline — NoteViewer `<!` … `!>` multi-line copy block — commit: 7dac50a
+- [x] T4 S6 — inline — NoteViewer `<!` … `!>` multi-line copy block — commit: 7dac50a, 3870c7d
 - [x] T5 S7 — inline — Settings theme (Cyberpunk/Tokyo Night) + bundled font selector, persisted locally — commit: 6e337b5
 
 ## Log
@@ -38,3 +38,5 @@ selectable themes/fonts in Settings. Branch: `feature/ui-polish-themes` from `de
 - L4 (evidence): vitest 356/356, cargo test 208 unit + 39 integration green, `npm run build` (tsc + vite) OK. Fonts offered: JetBrains Mono, Fira Code, Cascadia Code, Maple Mono, Source Code Pro, IBM Plex Mono.
 - L5 (user, verbatim): "quedo bn funciona bn, el modo grilla solo se aplico para notas pero falto en login y tarjetas"
 - L6 (evidence): grid title extended to login/card (2195dd0); vitest 360/360, tsc clean.
+- L7 (user, verbatim): "me gusta pero el copie del textarea [Image#7] que no se puede seleccionar queda marcado no puedo editarlo pero el seleccionar da la impresion q se puede editar"
+- L8 (evidence): block rendered as <pre> with select-none/cursor-default, no focus (3870c7d); vitest 361/361, tsc clean.
