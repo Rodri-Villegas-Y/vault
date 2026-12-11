@@ -154,6 +154,63 @@ describe("ItemCard", () => {
     expect(urlSvg).toHaveClass("lucide-link");
   });
 
+  it("note card in grid mode shows a large title that fills the card body (S4)", () => {
+    render(
+      <ItemCard
+        item={{ ...item, category: "note", title: "Certificado SII" }}
+        viewMode="grid"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />,
+    );
+    const title = screen.getByTestId("item-card-grid-title");
+    expect(title).toHaveTextContent("Certificado SII");
+    expect(title).toHaveClass("flex-1");
+    expect(screen.getAllByText("Certificado SII")).toHaveLength(1);
+  });
+
+  it("note card in list mode keeps the inline title", () => {
+    render(
+      <ItemCard
+        item={{ ...item, category: "note", title: "Docker" }}
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("item-card-grid-title")).not.toBeInTheDocument();
+    expect(screen.getByText("Docker")).toBeInTheDocument();
+  });
+
+  it("card row shows the real last 4 digits, not digits 3-6 of the BIN (S3)", () => {
+    render(
+      <ItemCard
+        item={{ ...item, category: "card", title: "Scotia" }}
+        cardNumberForBrand="411122"
+        cardLast4="0838"
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("•••• 0838")).toBeInTheDocument();
+    expect(screen.queryByText("•••• 1122")).not.toBeInTheDocument();
+  });
+
+  it("card row without last 4 digits shows no masked number", () => {
+    render(
+      <ItemCard
+        item={{ ...item, category: "card", title: "Scotia" }}
+        cardNumberForBrand="411122"
+        viewMode="list"
+        onSelect={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/••••/)).not.toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Visa" })).toBeInTheDocument();
+  });
+
   it("card copy button uses a number icon (S3)", () => {
     render(
       <ItemCard
@@ -213,7 +270,8 @@ describe("ItemCard", () => {
     render(
       <ItemCard
         item={cardItem}
-        cardNumberForBrand="4111111111111111"
+        cardNumberForBrand="411111"
+        cardLast4="1111"
         viewMode="list"
         onSelect={vi.fn()}
         onToggleFavorite={vi.fn()}

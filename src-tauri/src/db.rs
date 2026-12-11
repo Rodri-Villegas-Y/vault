@@ -829,17 +829,25 @@ fn decrypt_title(conn: &Connection, dek: &[u8], item_id: &str) -> Result<String,
     }
 }
 
-/// Decrypt the first 6 digits of the "number" field for a card item so the
-/// frontend can render the card-brand icon without exposing the full PAN.
+/// Card-number fragments the list view may show without exposing the PAN:
+/// the BIN (first 6 digits, brand icon) and the last 4 digits (masked label).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardListDigits {
+    pub first6: Option<String>,
+    pub last4: Option<String>,
+}
+
+/// Decrypt the card "number" field once and return only its first 6 and last
+/// 4 digits (non-digit characters such as spaces are ignored).
 ///
-/// Returns `None` when the item has no `number` field row, the field is
-/// shorter than 6 chars, or decrypt fails. The caller should only invoke
-/// this for `category = "card"` items; non-card items skip the call entirely.
-pub fn decrypt_card_first6(
+/// Each part is `None` when the item has no `number` field row, the number has
+/// fewer digits than that part needs, or decrypt fails. The caller should only
+/// invoke this for `category = "card"` items.
+pub fn decrypt_card_list_digits(
     conn: &Connection,
     dek: &[u8],
     item_id: &str,
-) -> Result<Option<String>, DbError> {
+) -> Result<CardListDigits, DbError> {
     let blob: Option<Vec<u8>> = conn
         .query_row(
             "SELECT ciphertext FROM item_fields WHERE item_id = ?1 AND name = 'number'",
@@ -853,16 +861,16 @@ pub fn decrypt_card_first6(
             match crypto::open(dek, &b, &aad) {
                 Ok(pt) => {
                     let s = String::from_utf8(pt).unwrap_or_default();
-                    if s.len() >= 6 {
-                        Ok(Some(s[..6].to_string()))
-                    } else {
-                        Ok(None)
-                    }
+                    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+                    Ok(CardListDigits {
+                        first6: (digits.len() >= 6).then(|| digits[..6].to_string()),
+                        last4: (digits.len() >= 4).then(|| digits[digits.len() - 4..].to_string()),
+                    })
                 }
-                Err(_) => Ok(None),
+                Err(_) => Ok(CardListDigits::default()),
             }
         }
-        None => Ok(None),
+        None => Ok(CardListDigits::default()),
     }
 }
 

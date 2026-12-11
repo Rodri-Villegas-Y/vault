@@ -71,6 +71,8 @@ export interface ItemSummary {
   updated_at: number;
   /** First 6 digits of the card number (BIN — non-sensitive) for brand detection. */
   card_first6?: string;
+  /** Last 4 digits of the card number for the masked list display; card items only. */
+  card_last4?: string;
 }
 
 /**

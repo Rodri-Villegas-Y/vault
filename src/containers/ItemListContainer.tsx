@@ -86,6 +86,7 @@ export function ItemListContainer({
           <ItemCard
             item={item}
             cardNumberForBrand={item.card_first6}
+            cardLast4={item.card_last4}
             viewMode={viewMode}
             onSelect={onSelect}
             onToggleFavorite={handleToggleFavorite}

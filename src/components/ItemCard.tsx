@@ -19,7 +19,10 @@ import { CopyButton } from "./CopyButton";
 
 export interface ItemCardProps {
   item: ItemSummary;
+  /** Card BIN (first 6 digits) used only to detect the brand icon. */
   cardNumberForBrand?: string;
+  /** Real last 4 digits of the card number, shown masked ("•••• 1234"). */
+  cardLast4?: string;
   viewMode: ViewMode;
   onSelect: (item: ItemSummary) => void;
   onToggleFavorite: (item: ItemSummary, favorite: boolean) => void;
@@ -48,6 +51,7 @@ function categoryLabel(c: string): string {
 export function ItemCard({
   item,
   cardNumberForBrand,
+  cardLast4,
   viewMode,
   onSelect,
   onToggleFavorite,
@@ -55,6 +59,9 @@ export function ItemCard({
 }: ItemCardProps) {
   const badge = CATEGORY_BADGE[item.category] ?? CATEGORY_BADGE.login;
   const isGrid = viewMode === "grid";
+  // Note tiles in grid mode carry no secondary data, so the title moves out
+  // of the header row and grows to fill the tile instead of leaving it empty.
+  const gridTitle = isGrid && item.category === "note";
   const rootClass = isGrid
     ? "group flex min-h-32 w-full flex-col items-start gap-3 border border-cyber-neon/20 bg-cyber-panel/60 px-4 py-4 text-left font-mono transition-all hover:border-cyber-neon hover:shadow-neon"
     : "group flex w-full items-center gap-4 border border-cyber-neon/20 bg-cyber-panel/60 px-4 py-3 text-left font-mono transition-all hover:border-cyber-neon hover:shadow-neon";
@@ -83,13 +90,17 @@ export function ItemCard({
         >
           {categoryIcon(item.category)}
         </span>
-        <span className="flex-1 truncate text-sm text-cyber-neon/90 group-hover:text-glow-cyan">
-          {item.title}
-        </span>
-        {item.category === "card" && cardNumberForBrand ? (
+        {gridTitle ? (
+          <span className="flex-1" />
+        ) : (
+          <span className="flex-1 truncate text-sm text-cyber-neon/90 group-hover:text-glow-cyan">
+            {item.title}
+          </span>
+        )}
+        {item.category === "card" && (cardNumberForBrand || cardLast4) ? (
           <span className="flex shrink-0 items-center gap-2 text-xs text-cyber-neon/70">
-            <BrandIcon digits={cardNumberForBrand} />
-            <span>{formatCardMasked(cardNumberForBrand)}</span>
+            {cardNumberForBrand ? <BrandIcon digits={cardNumberForBrand} /> : null}
+            {cardLast4 ? <span>{formatCardMasked(cardLast4)}</span> : null}
           </span>
         ) : null}
         {onCopyField ? (
@@ -124,6 +135,14 @@ export function ItemCard({
           ★
         </span>
       </span>
+      {gridTitle ? (
+        <span
+          data-testid="item-card-grid-title"
+          className="flex w-full flex-1 items-center break-words text-xl font-bold uppercase leading-tight tracking-wider text-cyber-neon/90 group-hover:text-glow-cyan"
+        >
+          {item.title}
+        </span>
+      ) : null}
     </div>
   );
 }

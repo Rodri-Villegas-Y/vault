@@ -216,6 +216,35 @@ fn setup_unlock_create_get_lock_round_trip() {
 }
 
 #[test]
+fn card_summary_exposes_real_last4_digits_in_list_and_search() {
+    let dir = TestDir::new();
+    let (mut state, _cb) = make_state(dir.path());
+    setup_vault_with_params(&mut state, MASTER, &fast_params()).unwrap();
+
+    let mut fields = HashMap::new();
+    fields.insert("title".to_string(), "Scotia".to_string());
+    fields.insert("number".to_string(), "4111 2222 3333 0838".to_string());
+    create_item_inner(&mut state, "card".to_string(), fields).unwrap();
+
+    let mut login = HashMap::new();
+    login.insert("title".to_string(), "Scotia web".to_string());
+    login.insert("username".to_string(), "alice".to_string());
+    login.insert("password".to_string(), "s3cret-pw!".to_string());
+    create_item_inner(&mut state, "login".to_string(), login).unwrap();
+
+    let list = list_items_inner(&mut state, Some("card".to_string())).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].card_last4.as_deref(), Some("0838"));
+
+    let found = search_items_inner(&mut state, None, "Scotia".to_string()).unwrap();
+    let card = found.iter().find(|s| s.category == "card").unwrap();
+    let login = found.iter().find(|s| s.category == "login").unwrap();
+    assert_eq!(card.card_last4.as_deref(), Some("0838"));
+    assert_eq!(login.card_last4, None);
+    assert_eq!(login.card_first6, None);
+}
+
+#[test]
 fn setup_vault_writes_no_mnemonic_recovery_material() {
     let dir = TestDir::new();
     let (mut state, _cb) = make_state(dir.path());

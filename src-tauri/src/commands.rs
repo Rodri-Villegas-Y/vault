@@ -72,6 +72,10 @@ pub struct ItemSummary {
     /// non-card items.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card_first6: Option<String>,
+    /// Last 4 digits of the card number for the masked list display
+    /// ("•••• 1234"). Always `None` for non-card items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_last4: Option<String>,
 }
 
 /// Full item detail with every field decrypted in session, ordered by
@@ -488,7 +492,7 @@ pub fn set_session_config_inner(
 // Item + generator commands
 // ===========================================================================
 
-fn map_summary(meta: db::ItemMeta, card_first6: Option<String>) -> ItemSummary {
+fn map_summary(meta: db::ItemMeta, card: db::CardListDigits) -> ItemSummary {
     ItemSummary {
         id: meta.id,
         category: meta.category,
@@ -496,7 +500,8 @@ fn map_summary(meta: db::ItemMeta, card_first6: Option<String>) -> ItemSummary {
         favorite: meta.favorite,
         created_at: meta.created_at,
         updated_at: meta.updated_at,
-        card_first6,
+        card_first6: card.first6,
+        card_last4: card.last4,
     }
 }
 
@@ -542,12 +547,12 @@ pub fn list_items_inner(
     Ok(out
         .into_iter()
         .map(|meta| {
-            let c6 = if meta.category == db::CATEGORY_CARD {
-                db::decrypt_card_first6(conn, dek, &meta.id).unwrap_or_default()
+            let card = if meta.category == db::CATEGORY_CARD {
+                db::decrypt_card_list_digits(conn, dek, &meta.id).unwrap_or_default()
             } else {
-                None
+                db::CardListDigits::default()
             };
-            map_summary(meta, c6)
+            map_summary(meta, card)
         })
         .collect())
 }
@@ -577,12 +582,12 @@ pub fn search_items_inner(
     Ok(out
         .into_iter()
         .map(|meta| {
-            let c6 = if meta.category == db::CATEGORY_CARD {
-                db::decrypt_card_first6(conn, &dek, &meta.id).unwrap_or_default()
+            let card = if meta.category == db::CATEGORY_CARD {
+                db::decrypt_card_list_digits(conn, &dek, &meta.id).unwrap_or_default()
             } else {
-                None
+                db::CardListDigits::default()
             };
-            map_summary(meta, c6)
+            map_summary(meta, card)
         })
         .collect())
 }
