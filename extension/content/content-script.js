@@ -162,6 +162,21 @@ function findNearestTextInput(passwordInput) {
     parent = parent.parentElement;
   }
 
+  // Strategy 4: fall back to the closest visible text-like input that comes
+  // before the password field (e.g. a RUT/document-number field whose name
+  // carries no username keyword). Search fields are still rejected.
+  parent = passwordInput.parentElement;
+  while (parent) {
+    const inputs = Array.from(parent.querySelectorAll("input:not([type='password'])"));
+    const preceding = inputs.filter(
+      (input) =>
+        isUsernameCandidate(input) &&
+        (input.compareDocumentPosition(passwordInput) & 4) !== 0, // DOCUMENT_POSITION_FOLLOWING
+    );
+    if (preceding.length > 0) return preceding[preceding.length - 1];
+    parent = parent.parentElement;
+  }
+
   return null;
 }
 
@@ -244,20 +259,33 @@ function findTextInputIn(container) {
   return null;
 }
 
-function isPlausibleUsernameInput(input) {
-  if (!input || isHidden(input)) return false;
-  const type = (input.type || "").toLowerCase();
-  if (!VAULT_CONTENT_TEXT_INPUT_TYPES.has(type)) return false;
-  const haystack = [
+function usernameHaystack(input) {
+  return [
     input.name,
     input.id,
     input.autocomplete,
     input.placeholder,
     input.getAttribute?.("aria-label"),
   ].filter(Boolean).join(" ").toLowerCase();
-  if (/search|query|filter|buscar/.test(haystack)) return false;
+}
+
+/**
+ * Visible text-like input that is not a search/filter field. Weaker than
+ * `isPlausibleUsernameInput`: it does not require a username keyword.
+ */
+function isUsernameCandidate(input) {
+  if (!input || isHidden(input)) return false;
+  const type = (input.type || "").toLowerCase();
+  if (!VAULT_CONTENT_TEXT_INPUT_TYPES.has(type)) return false;
+  return !/search|query|filter|buscar/.test(usernameHaystack(input));
+}
+
+function isPlausibleUsernameInput(input) {
+  if (!isUsernameCandidate(input)) return false;
+  const type = (input.type || "").toLowerCase();
+  const haystack = usernameHaystack(input);
   if (type === "email") return true;
-  if (/user|login|email|mail|account|identifier|username/.test(haystack)) return true;
+  if (/user|login|email|mail|account|identifier|username|usuario|correo|cuenta|\brut/.test(haystack)) return true;
   return !haystack;
 }
 

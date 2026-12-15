@@ -1251,6 +1251,66 @@ describe("Slice E: Browser Extension Scaffolding", () => {
       expect(forms.length).toBe(0);
     });
 
+    it("detects the SII RUT login form (rutcntr + clave)", () => {
+      const dom = createDom(`
+        <div class="form-group">
+          <input id="rutcntr" class="form-control" type="text" name="rutcntr" placeholder="Ej: 123456789" maxlength="12" />
+        </div>
+        <div class="form-group">
+          <input id="clave" class="form-control" type="password" name="clave" />
+        </div>
+      `);
+
+      const forms = contentModule.detectLoginForms(dom.window.document);
+
+      expect(forms.length).toBe(1);
+      expect(forms[0].textInput.id).toBe("rutcntr");
+      expect(forms[0].passwordInput.id).toBe("clave");
+    });
+
+    it("detects Spanish username fields (usuario, correo)", () => {
+      for (const name of ["usuario", "correo"]) {
+        const dom = createDom(`
+          <form>
+            <input type="text" name="${name}" />
+            <input type="password" name="clave" />
+          </form>
+        `);
+
+        const forms = contentModule.detectLoginForms(dom.window.document);
+
+        expect(forms.length).toBe(1);
+        expect(forms[0].textInput.name).toBe(name);
+      }
+    });
+
+    it("falls back to the text input preceding the password in the same form", () => {
+      const dom = createDom(`
+        <form>
+          <input type="text" name="nro_doc" />
+          <input type="password" name="pwd" />
+        </form>
+      `);
+
+      const forms = contentModule.detectLoginForms(dom.window.document);
+
+      expect(forms.length).toBe(1);
+      expect(forms[0].textInput.name).toBe("nro_doc");
+    });
+
+    it("still ignores search fields when looking for the username", () => {
+      const dom = createDom(`
+        <form>
+          <input type="text" name="buscar" />
+          <input type="password" name="pwd" />
+        </form>
+      `);
+
+      const forms = contentModule.detectLoginForms(dom.window.document);
+
+      expect(forms.length).toBe(0);
+    });
+
     it("test_content_script_sends_domain — extracts hostname from URL", () => {
       const dom = createDom(
         `<form><input type="text"><input type="password"></form>`,
