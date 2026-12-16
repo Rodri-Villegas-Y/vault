@@ -77,7 +77,7 @@ describe("NoteViewer", () => {
     expect(screen.getByRole("button", { name: "Copiar línea 5" })).toBeInTheDocument();
   });
 
-  it("block is read-only display: not editable, focusable or selectable (S6, L7)", () => {
+  it("block is read-only display: not editable but selectable (S6, L7)", () => {
     render(<NoteViewer content={blockNote} onCopyLine={vi.fn()} />);
 
     const block = screen.getByLabelText("Bloque de líneas 2-3");
@@ -85,7 +85,7 @@ describe("NoteViewer", () => {
     expect(block.tagName).toBe("PRE");
     expect(block).not.toHaveAttribute("tabindex");
     expect(block).not.toHaveAttribute("contenteditable");
-    expect(block).toHaveClass("select-none", "cursor-default");
+    expect(block).toHaveClass("select-text", "cursor-text");
   });
 
   it("copies every line of the block at once with a single button (S6)", async () => {
@@ -139,5 +139,28 @@ describe("NoteViewer", () => {
     expect(text).not.toBeNull();
     expect(text!.className).toContain("flex-1");
     expect(text!.className).toContain("min-w-0");
+  });
+});
+
+
+describe("note inline syntax", () => {
+  it.each([
+    ["<$ dmhsur.2023 $>", "dmhsur.2023", ""],
+    ["<# user: #> rvillegas", "rvillegas", "user:"],
+    ["<# pass: #> <$ hola123 $>", "hola123", "pass:"],
+  ])("renders and copies %s", async (content, payload, label) => {
+    const onCopyLine = vi.fn();
+    render(<NoteViewer content={content} onCopyLine={onCopyLine} />);
+    if (label) expect(screen.getByText(label)).toBeInTheDocument();
+    if (content.includes("<$")) {
+      expect(screen.queryByText(payload)).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Mostrar contraseña de línea 1" }));
+      expect(screen.getByText(payload)).toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Ocultar contraseña de línea 1" }));
+      expect(screen.queryByText(payload)).not.toBeInTheDocument();
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Copiar línea 1" }));
+    expect(onCopyLine).toHaveBeenCalledTimes(1);
+    expect(onCopyLine).toHaveBeenCalledWith(payload, 1);
   });
 });

@@ -47,7 +47,7 @@ The system SHALL render an "Editar" action while in READ mode and a "Guardar" ac
 
 ### Requirement: Per-Line Copy with Comment Classification
 
-The system SHALL split the note `content` by `\n` and render each line as a discrete row. The system SHALL classify each line strictly by prefix (after trimming leading whitespace): a line starting with `//` or `#` is a COMMENT and SHALL be visually marked as non-copyable with NO per-line copy control; every other non-blank line is EXECUTABLE and SHALL present a per-line copy control that copies the full line to the clipboard (with auto-clear per clipboard-security). The system MUST NOT treat `;` or `--` as comment markers. Blank lines SHALL be rendered as spacers with no copy control. The per-line classification is rule-based only — no markdown or language-server dependency.
+The system SHALL split the note `content` by `\n` and render each line as a discrete row. The system SHALL classify each line strictly by prefix (after trimming leading whitespace): a line starting with `//` or `#` is a COMMENT and SHALL be visually marked as non-copyable with NO per-line copy control; every other non-blank line is EXECUTABLE and SHALL present a per-line copy control that copies the full line (except inline comment labels and delimiters) to the clipboard (with auto-clear per clipboard-security). The system MUST NOT treat `;` or `--` as comment markers. Blank lines SHALL be rendered as spacers with no copy control. The per-line classification is rule-based only — no markdown or language-server dependency.
 
 #### Scenario: Executable line presents copy control
 
@@ -81,7 +81,7 @@ The system SHALL split the note `content` by `\n` and render each line as a disc
 
 ### Requirement: Read-Only Viewer Edit Path Consistency
 
-The READ-mode `NoteViewer` and the EDIT-mode `textarea` SHALL operate on the same underlying note `content`; switching modes MUST NOT alter or reformat the stored text. Per-line copy from READ mode SHALL copy the exact stored bytes of that line, including any leading/trailing whitespace the user authored (the classification trims only for prefix-matching, not for the copied payload).
+The READ-mode `NoteViewer` and the EDIT-mode `textarea` SHALL operate on the same underlying note `content`; switching modes MUST NOT alter or reformat the stored text. For lines without inline markers, per-line copy from READ mode SHALL copy the exact stored bytes of that line, including any leading/trailing whitespace the user authored (the classification trims only for prefix-matching, not for the copied payload).
 
 #### Scenario: Edit round-trip preserves content
 
@@ -93,3 +93,17 @@ The READ-mode `NoteViewer` and the EDIT-mode `textarea` SHALL operate on the sam
 
 - Comment classification is limited to `//` and `#` prefixes; `;`, `--`, and language-specific markers are OUT OF SCOPE.
 - No syntax highlighting, no markdown rendering, no autocomplete — the viewer is plain-text with comment marking only.
+
+### Requirement: Inline labels and secrets
+
+`<# label #>` SHALL display a non-copyable inline label. `<$ secret $>` SHALL
+mask its trimmed value with a fixed ten-character mask by default and expose an
+accessible per-line eye toggle. Copy SHALL omit labels and delimiters and trim
+marker padding, but copy the actual secret even while hidden. Inline markers
+also apply inside copy blocks; each block has one reveal toggle. Unclosed
+inline markers are literal text. Rendering MUST NOT mutate stored content.
+
+### Requirement: Selectable copy blocks
+
+`<!` and `!>` on separate lines SHALL delimit a read-only block that supports
+native text selection and a single whole-block copy button. No editing is enabled.

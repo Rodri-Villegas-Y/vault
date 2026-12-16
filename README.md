@@ -19,7 +19,7 @@ hay cuenta de terceros. Tú eres el único dueño de tus secretos.
   preferencia se guarda localmente en la app (no es un dato sensible).
 - En las notas, cada línea ejecutable tiene su botón de copiar. Para copiar
   varios comandos de una vez, encerralos entre una línea `<!` y otra `!>`: se
-  muestran como un bloque con un solo botón que copia todas sus líneas.
+  muestran como un bloque seleccionable con un solo botón que copia todas sus líneas.
 
   ```text
   <!
@@ -27,6 +27,24 @@ hay cuenta de terceros. Tú eres el único dueño de tus secretos.
   docker rm -f {container_name}
   !>
   ```
+
+### Comentarios y contraseñas en notas
+
+```text
+<# user: #> rvillegas
+<# pass: #> <$ hola123 $>
+```
+
+El primer botón copia `rvillegas` sin la etiqueta. El segundo copia `hola123`,
+aunque se muestre como `pass: **********`. El ojo permite mostrar u ocultar
+las contraseñas de esa línea. Los espacios junto a los delimitadores se ignoran;
+las líneas sin marcadores conservan sus espacios originales al copiar.
+Los mismos marcadores funcionan dentro de los bloques `<!` / `!>`.
+Los comentarios completos `#` y `//` siguen sin botón de copia por línea.
+Los delimitadores inline deben cerrarse en la misma línea; los incompletos se
+muestran literalmente. La edición conserva todo el texto original.
+Ocultar es una protección visual, no un cifrado adicional: al editar o copiar,
+el valor real está disponible.
 
 ## Stack
 
