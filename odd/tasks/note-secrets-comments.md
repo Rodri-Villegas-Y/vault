@@ -8,8 +8,8 @@ S2: "<# user: #> rvillegas" "<# pass: #> <$ hola123 $>" "que al copiar solo tome
 S3: "aprovechando el <! !> que genera un textarea para copiar todo, que si me permita seleccionar el texto del text area si quiero copiar algun texto de todo el bloque". Preserve whole-block copying and allow native text selection.
 
 ## Tasks
-T1 [S1-S3] inline: implement viewer, regression tests and syntax documentation; done; commit pending. Risk: item 2 (secret visibility) and item 3 (shared note rendering).
-T2 [S1-S3] verify: independent verification and native review assessment; pending; commit pending.
+T1 [S1-S3] inline: implement viewer, regression tests and syntax documentation; done; commit 9ced4a4. Risk: item 2 (secret visibility) and item 3 (shared note rendering).
+T2 [S1-S3] verify: independent verification and native review assessment; done; implementation commit 9ced4a4.
 
 ## Log
 L1: quiero agregar una mejora en la seccion de notas. quiero ocultar las password tengo la siguiente idea, que si el texto esta asi <$ dmhsur.2023 $>
@@ -23,3 +23,8 @@ user: rvillegas y que al copiar solo tome el rvillegas, pensaba talvez para agre
 L2: Initial dirty files appear CRLF-only for viewer, tests and README (git diff --ignore-space-at-eol --numstat empty). Preserve all pre-existing changes. Linux shell has no node; use Windows Node through cmd.exe if available. Initial broad find/diff command timed out at 30s; do not repeat it.
 
 L3: RED: 4 requested-behavior failures. GREEN: 11 focused tests; full npm test and npm run build exited 0 (job-1, ~63s total). Intermediate unsupported Vitest matcher fixed without weakening assertions. Independent verifier running.
+
+L4: Commit 9ced4a4 contains the implementation (151 authored lines including tracking). Native ASSESS over baseline 388e39c4bad05f551a821bc4d77be87e3c98dbb4: high, reviewDue=true, high_risk; security escalation item 2. Native review awaits independent verification. Full suite: 368/368, 25 files, 25.96s. Build passed. No Rust/desktop E2E executed for this frontend-only change.
+
+L5: Independent verifier PASS S1-S3: 11 focused tests, 6 isolated probes and scratch typecheck passed. Hidden DOM, hidden copy, block selection and content-change reveal reset verified. Nonblocking: empty marker-only payload has no copy button; native selection copies visible labels/masks. No desktop visual/manual check performed.
+L6: Native review review-f88dba9c4336fe77 approved, acknowledged and authority burned for implementation commit 9ced4a4 against baseline 388e39c4bad05f551a821bc4d77be87e3c98dbb4. R3-001 reset-state claim refuted (content-keyed remount already verified); no corrections. Risk: item 2 (secret visibility) and item 3 (shared viewer). No push or PR. Closing tracking-only commit follows.
