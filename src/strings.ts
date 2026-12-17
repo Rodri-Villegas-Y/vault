@@ -14,6 +14,20 @@ export const strings = {
     loading: "Cargando…",
   },
 
+  titleBar: {
+    minimize: "Minimizar",
+    maximize: "Maximizar",
+    close: "Cerrar",
+  },
+
+  find: {
+    label: "Buscar en la página",
+    placeholder: "Buscar…",
+    previous: "Anterior",
+    next: "Siguiente",
+    close: "Cerrar búsqueda",
+  },
+
   setup: {
     title: "Configurar bóveda",
     stepPassword: "Contraseña maestra",

@@ -19,6 +19,10 @@ const config: Config = {
           purple: rgb("--c-purple"), // tertiary accent
         },
       },
+      minHeight: {
+        // Full window height minus the themed title bar (src/components/TitleBar.tsx).
+        screen: "calc(100vh - var(--titlebar-h, 0px))",
+      },
       fontFamily: {
         // Selected in Settings → Apariencia (src/store/appearance.ts).
         mono: ["var(--font-mono)"],

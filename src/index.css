@@ -18,6 +18,8 @@
   --glow-strength: 0.35;
   --glow-core: 1;
   --scanline-alpha: 0.04;
+  /* Height of the themed title bar; set by src/components/TitleBar.tsx. */
+  --titlebar-h: 0px;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -67,6 +69,16 @@
     0 0 20px rgb(var(--c-purple) / var(--glow-strength));
 }
 
+/* In-app find matches (src/components/FindBar.tsx) */
+::highlight(find-match) {
+  background-color: rgb(var(--c-neon) / 0.25);
+  color: inherit;
+}
+::highlight(find-current) {
+  background-color: rgb(var(--c-neon) / 0.85);
+  color: rgb(var(--c-bg));
+}
+
 /* ===== Keyframes (top-level so utilities always resolve) ===== */
 @keyframes flicker {
   0%,
@@ -87,6 +99,7 @@
 
   body {
     margin: 0;
+    padding-top: var(--titlebar-h);
     background-color: var(--bg);
     color: rgb(var(--c-text));
     font-family: var(--font-mono);
