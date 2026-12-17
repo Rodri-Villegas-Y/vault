@@ -34,6 +34,25 @@
   --scanline-alpha: 0;
 }
 
+/* Matrix (phosphor green on black, CRT scanlines) */
+[data-theme="matrix"] {
+  --c-bg: 0 8 2; /* #000802 */
+  --c-panel: 4 22 9; /* #041609 */
+  --c-neon: 0 230 59; /* #00e63b */
+  --c-magenta: 180 255 120; /* #b4ff78 */
+  --c-purple: 0 166 40; /* #00a628 */
+  --c-text: 150 240 160; /* #96f0a0 */
+  --glow-strength: 0.38;
+  --glow-core: 0.9;
+  --scanline-alpha: 0.07;
+}
+
+/* Matrix: let the digital rain canvas (src/components/MatrixRain.tsx) show
+ * through each screen's full-page <main>; panels keep their own surface. */
+[data-theme="matrix"] main.bg-cyber-bg {
+  background-color: transparent;
+}
+
 :root {
   --bg: rgb(var(--c-bg));
   --panel: rgb(var(--c-panel));

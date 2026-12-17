@@ -9,7 +9,7 @@ import { create } from "zustand";
 // `font-mono` and the body font. Every font is bundled via @fontsource (see
 // src/fonts.ts) so the offline desktop app renders the same on every machine.
 
-export type ThemeId = "cyberpunk" | "tokyo-night";
+export type ThemeId = "cyberpunk" | "tokyo-night" | "matrix";
 export type FontId =
   | "jetbrains-mono"
   | "fira-code"
@@ -26,6 +26,7 @@ export interface Appearance {
 export const THEMES: ReadonlyArray<{ id: ThemeId; label: string }> = [
   { id: "cyberpunk", label: "Cyberpunk" },
   { id: "tokyo-night", label: "Tokyo Night" },
+  { id: "matrix", label: "Matrix" },
 ];
 
 export const FONTS: ReadonlyArray<{ id: FontId; label: string; family: string }> = [

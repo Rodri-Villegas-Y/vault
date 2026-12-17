@@ -21,8 +21,8 @@ describe("appearance store (ui-polish-themes T5, S7)", () => {
     useAppearanceStore.setState({ ...DEFAULT_APPEARANCE });
   });
 
-  it("offers Cyberpunk (default) and Tokyo Night themes", () => {
-    expect(THEMES.map((t) => t.label)).toEqual(["Cyberpunk", "Tokyo Night"]);
+  it("offers Cyberpunk (default), Tokyo Night and Matrix themes", () => {
+    expect(THEMES.map((t) => t.label)).toEqual(["Cyberpunk", "Tokyo Night", "Matrix"]);
     expect(DEFAULT_APPEARANCE.theme).toBe("cyberpunk");
   });
 
@@ -57,6 +57,12 @@ describe("appearance store (ui-polish-themes T5, S7)", () => {
       font: "jetbrains-mono",
     });
     expect(loadAppearance().theme).toBe("tokyo-night");
+  });
+
+  it("setTheme applies and persists the Matrix theme", () => {
+    useAppearanceStore.getState().setTheme("matrix");
+    expect(root()).toHaveAttribute("data-theme", "matrix");
+    expect(loadAppearance().theme).toBe("matrix");
   });
 
   it("setFont applies the --font-mono variable and persists it", () => {
