@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useAppearanceStore } from "../store/appearance";
 
@@ -18,15 +18,27 @@ function randomGlyph() {
   return GLYPHS[Math.floor(Math.random() * GLYPHS.length)];
 }
 
-function prefersReducedMotion() {
-  return typeof window.matchMedia === "function"
-    ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    : false;
+const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
+const STILL_FRAME_STEPS = 40;
+
+/** Tracks the user's reduced-motion preference, following live changes. */
+function useReducedMotion() {
+  const query = () => (typeof window.matchMedia === "function" ? window.matchMedia(REDUCED_MOTION) : null);
+  const [reduced, setReduced] = useState(() => query()?.matches ?? false);
+  useEffect(() => {
+    const mql = query();
+    if (!mql) return;
+    const onChange = () => setReduced(mql.matches);
+    mql.addEventListener?.("change", onChange);
+    return () => mql.removeEventListener?.("change", onChange);
+  }, []);
+  return reduced;
 }
 
 export function MatrixRain() {
   const theme = useAppearanceStore((s) => s.theme);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const reducedMotion = useReducedMotion();
 
   useEffect(() => {
     if (theme !== "matrix") return;
@@ -62,13 +74,20 @@ export function MatrixRain() {
       });
     };
 
+    if (reducedMotion) {
+      // One still frame, no animation. Resizing clears the canvas, so the
+      // frame is redrawn after every resize.
+      const still = () => {
+        resize();
+        for (let i = 0; i < STILL_FRAME_STEPS; i++) draw();
+      };
+      still();
+      window.addEventListener("resize", still);
+      return () => window.removeEventListener("resize", still);
+    }
+
     resize();
     window.addEventListener("resize", resize);
-
-    if (prefersReducedMotion()) {
-      for (let i = 0; i < 40; i++) draw(); // one still frame, no animation
-      return () => window.removeEventListener("resize", resize);
-    }
 
     let frame = 0;
     let last = 0;
@@ -85,7 +104,7 @@ export function MatrixRain() {
       cancelAnimationFrame(frame);
       window.removeEventListener("resize", resize);
     };
-  }, [theme]);
+  }, [theme, reducedMotion]);
 
   if (theme !== "matrix") return null;
   return (

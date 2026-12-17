@@ -1,10 +1,11 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useEffect } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { FindBar } from "../FindBar";
 import { NoteViewer } from "../NoteViewer";
+import { useSessionStore } from "../../store/session";
 
 function EscListener({ onEsc }: { onEsc: () => void }) {
   useEffect(() => {
@@ -67,8 +68,92 @@ describe("FindBar (themed in-app Ctrl+F)", () => {
     render(<Page />);
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
 
-    await user.type(screen.getByLabelText("Buscar en la página"), "Siguiente");
+    // "0/" only exists in the bar's own counter: matching it would turn the
+    // counter into "1/1".
+    await user.type(screen.getByLabelText("Buscar en la página"), "0/");
     expect(screen.getByText("0/0")).toBeInTheDocument();
+  });
+
+  it("forgets the query when closed, so a reopened bar starts empty", async () => {
+    const user = userEvent.setup();
+    render(<Page />);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    await user.type(screen.getByLabelText("Buscar en la página"), "incid");
+    await user.click(screen.getByRole("button", { name: "Cerrar búsqueda" }));
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(screen.getByLabelText("Buscar en la página")).toHaveValue("");
+  });
+
+  it("closes and forgets the query when the vault locks", async () => {
+    useSessionStore.setState({ phase: "unlocked" });
+    const user = userEvent.setup();
+    render(<Page />);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    await user.type(screen.getByLabelText("Buscar en la página"), "incid");
+
+    act(() => useSessionStore.setState({ phase: "locked" }));
+    expect(screen.queryByRole("search")).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(screen.getByLabelText("Buscar en la página")).toHaveValue("");
+  });
+
+  it("restarts at the first match when the query changes", async () => {
+    const user = userEvent.setup();
+    render(<Page />);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    await user.type(screen.getByLabelText("Buscar en la página"), "incid");
+    await user.keyboard("{Enter}");
+    expect(screen.getByText("2/2")).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Buscar en la página"), "e");
+    expect(screen.getByText("1/2")).toBeInTheDocument();
+  });
+
+  it("scrolls when the user moves, not when the page changes underneath", async () => {
+    const scroll = vi.fn();
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scroll;
+    try {
+      const user = userEvent.setup();
+      render(<Page />);
+      fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+      await user.type(screen.getByLabelText("Buscar en la página"), "incid");
+      await user.keyboard("{Enter}");
+      const calls = scroll.mock.calls.length;
+      expect(calls).toBeGreaterThan(0);
+
+      // A live update elsewhere on the page recomputes matches without scrolling.
+      await act(async () => {
+        screen.getByText("clave: **********").textContent = "clave: ********** (actualizado)";
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(screen.getByText("2/2")).toBeInTheDocument();
+      expect(scroll).toHaveBeenCalledTimes(calls);
+    } finally {
+      Element.prototype.scrollIntoView = original;
+    }
+  });
+
+  it("Escape closes the bar after clicking its buttons, and focus returns", async () => {
+    const onEsc = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <>
+        <EscListener onEsc={onEsc} />
+        <button type="button">antes</button>
+        <Page />
+      </>,
+    );
+    screen.getByRole("button", { name: "antes" }).focus();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    await user.type(screen.getByLabelText("Buscar en la página"), "incid");
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("search")).not.toBeInTheDocument();
+    expect(onEsc).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "antes" })).toHaveFocus();
   });
 
   it("ignores Ctrl+Alt+F and plain F", () => {

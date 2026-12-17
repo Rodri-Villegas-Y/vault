@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useSessionStore } from "../store/session";
 import { strings } from "../strings";
 
 // Themed in-app "find in page" (Ctrl+F / Cmd+F). It replaces WebView2's native
@@ -62,17 +63,41 @@ export function FindBar() {
   const [current, setCurrent] = useState(0);
   const barRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  // Scroll only when the user moves (new query, next/previous), never when
+  // matches are recomputed because the page changed underneath.
+  const scrollPending = useRef(false);
+  // Element focused before the bar opened; focus returns there on close.
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const phase = useSessionStore((s) => s.phase);
+  const prevPhase = useRef(phase);
 
+  // Closing forgets the query and its matches: a query may hold a revealed
+  // secret, so it must not be pre-filled on the next Ctrl+F.
   const close = useCallback(() => {
     setOpen(false);
+    setQuery("");
+    setRanges([]);
+    setCurrent(0);
     clearHighlights();
+    const back = returnFocus.current;
+    returnFocus.current = null;
+    if (back?.isConnected) back.focus();
   }, []);
+
+  // Locking the vault closes the bar and drops its query.
+  useEffect(() => {
+    if (prevPhase.current === "unlocked" && phase !== "unlocked") close();
+    prevPhase.current = phase;
+  }, [phase, close]);
 
   // Ctrl+F / Cmd+F opens (or refocuses) the bar and suppresses the native one.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
+        if (!barRef.current && document.activeElement instanceof HTMLElement) {
+          returnFocus.current = document.activeElement;
+        }
         setOpen(true);
         requestAnimationFrame(() => inputRef.current?.select());
       }
@@ -85,18 +110,33 @@ export function FindBar() {
     if (open) inputRef.current?.focus();
   }, [open]);
 
+  // While open, Escape closes the bar wherever focus is (input, its buttons or
+  // the page) and never reaches the screen underneath.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, close]);
+
   // Recompute matches when the query changes and while the page content
   // changes underneath (navigation, revealing a secret, …).
   useEffect(() => {
     if (!open) return;
-    const recompute = () => {
+    // A new query starts again at its first match.
+    setRanges(findRanges(query, barRef.current));
+    setCurrent(0);
+    scrollPending.current = true;
+    const observer = new MutationObserver((mutations) => {
+      if (!mutations.some((m) => !barRef.current?.contains(m.target))) return;
       const next = findRanges(query, barRef.current);
       setRanges(next);
       setCurrent((i) => (i < next.length ? i : 0));
-    };
-    recompute();
-    const observer = new MutationObserver((mutations) => {
-      if (mutations.some((m) => !barRef.current?.contains(m.target))) recompute();
     });
     observer.observe(document.body, { subtree: true, childList: true, characterData: true });
     return () => observer.disconnect();
@@ -110,6 +150,8 @@ export function FindBar() {
       api.registry.set("find-match", new api.Highlight(...ranges));
       api.registry.set("find-current", new api.Highlight(...(ranges[current] ? [ranges[current]] : [])));
     }
+    if (!scrollPending.current) return;
+    scrollPending.current = false;
     ranges[current]?.startContainer.parentElement?.scrollIntoView?.({ block: "center" });
   }, [open, ranges, current]);
 
@@ -117,6 +159,7 @@ export function FindBar() {
 
   const step = (delta: number) => {
     if (ranges.length === 0) return;
+    scrollPending.current = true;
     setCurrent((i) => (i + delta + ranges.length) % ranges.length);
   };
 
@@ -144,11 +187,6 @@ export function FindBar() {
           if (e.key === "Enter") {
             e.preventDefault();
             step(e.shiftKey ? -1 : 1);
-          } else if (e.key === "Escape") {
-            // Close only the bar, not whatever screen sits underneath.
-            e.preventDefault();
-            e.stopPropagation();
-            close();
           }
         }}
         className="w-56 bg-transparent px-1 py-1 text-cyber-neon placeholder:text-cyber-neon/40 focus:outline-none"
