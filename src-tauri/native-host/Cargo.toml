@@ -2,6 +2,7 @@
 name = "vault-nm-host"
 version = "0.1.0"
 description = "Native Messaging host for Vault browser extension — zero-crypto bridge"
+license = "MIT"
 edition = "2021"
 
 # Zero-crypto bridge: NO aes-gcm, argon2, chacha20poly1305

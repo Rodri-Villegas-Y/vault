@@ -5,6 +5,7 @@ members = ["native-host"]
 name = "vault"
 version = "0.1.0"
 description = "Local-first encrypted password vault"
+license = "MIT"
 authors = ["Vault"]
 edition = "2021"
 

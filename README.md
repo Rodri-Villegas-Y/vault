@@ -13,10 +13,13 @@ hay cuenta de terceros. Tú eres el único dueño de tus secretos.
 - La DEK se envuelve dos veces: con la **contraseña maestra** (uso diario) y
   con la **frase de recuperación BIP39** (respaldo).
 - La interfaz es de escritorio: ventana única, idioma español. Temas
-  **Cyberpunk** (default) y **Tokyo Night**, y fuente monoespaciada a elección
-  (JetBrains Mono, Fira Code, Cascadia Code, Maple Mono, Source Code Pro, IBM
-  Plex Mono; empaquetadas, sin red) en *Configuración → Apariencia*. La
-  preferencia se guarda localmente en la app (no es un dato sensible).
+  **Cyberpunk** (default), **Tokyo Night** y **Matrix**, y fuente monoespaciada a
+  elección (JetBrains Mono, Fira Code, Cascadia Code, Maple Mono, Source Code
+  Pro, IBM Plex Mono; empaquetadas, sin red) en *Configuración → Apariencia*.
+  La preferencia se guarda localmente en la app (no es un dato sensible).
+- La barra de título de la ventana y el buscador (`Ctrl+F`) siguen el theme
+  activo. El theme Matrix suma un fondo animado de caracteres que cae, que
+  respeta la preferencia del sistema de reducir movimiento.
 - En las notas, cada línea ejecutable tiene su botón de copiar. Para copiar
   varios comandos de una vez, encerralos entre una línea `<!` y otra `!>`: se
   muestran como un bloque seleccionable con un solo botón que copia todas sus líneas.
@@ -81,7 +84,41 @@ regenera automáticamente.
 
 Esto levanta Vite en modo desarrollo, compila el backend Rust y abre la ventana
 de la aplicación. Los cambios en frontend se recargan en caliente; los cambios
-en Rust requieren reiniciar el proceso.
+en Rust requieren reiniciar el proceso. Para ver solo la interfaz en el
+navegador, sin backend, alcanza con `npm run dev`.
+
+## Tests
+
+```bash
+npm test                      # Vitest (frontend)
+npm run test:e2e              # e2e en Node
+npm run test:playwright       # e2e de navegador (extensión)
+npx tsc --noEmit -p .         # chequeo de tipos
+```
+
+Los tests de Rust corren aparte:
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml -p vault-nm-host
+```
+
+CI (`.github/workflows/ci.yml`) corre, en cada push a `main` y en cada pull
+request: `npm test`, `npm run build`, `cargo fmt --check`, `cargo clippy -- -D
+warnings`, `cargo check` y los tests de Rust.
+
+## Estructura del repositorio
+
+| Ruta | Contenido |
+|------|-----------|
+| `src/` | Interfaz React: pantallas, componentes, stores (zustand) y textos de UI en `src/strings.ts` |
+| `src-tauri/` | Backend Rust: comandos, cifrado, base SQLite y el sidecar `native-host/` |
+| `extension/` | Extensión de navegador para autocompletar logins |
+| `scripts/` | Registro del host nativo y build del sidecar |
+| `docs/` | Modelo de amenazas |
+| `openspec/`, `odd/`, `sdd/` | Especificaciones y notas de cambios anteriores |
+
+Para agentes de código, ver [`AGENTS.md`](AGENTS.md).
 
 ## Cómo compilar
 
@@ -110,7 +147,8 @@ se divide en dos partes:
 
 2. **La extensión del navegador** se instala aparte.
    - En desarrollo: cargarla como extensión descomprimida desde
-     `chrome://extensions` apuntando a `C:\projectjs\vault\extension`.
+     `chrome://extensions` apuntando a la carpeta `extension/` de tu copia del
+     repositorio.
    - En producción: publicar la extensión en la tienda del navegador
      (Chrome Web Store / Firefox Add-ons).
 
@@ -155,22 +193,22 @@ chrome://extensions
 
 - Activa **Modo desarrollador**.
 - Pulsa **Cargar descomprimida**.
-- Selecciona `C:\projectjs\vault\extension`.
+- Selecciona la carpeta `extension/` de tu copia del repositorio.
 - Después de recompilar o modificar la extensión, pulsa **Recargar** en la tarjeta
   de la extensión.
 
 **Paso 4**: registra el host nativo.
 
-Desde la raíz del repo:
+Desde la raíz del repo (reemplazá `<repo>` por la ruta de tu copia):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "C:\projectjs\vault\src-tauri\target\debug\vault-nm-host.exe"
+powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "<repo>\src-tauri\target\debug\vault-nm-host.exe"
 ```
 
 Para confirmar qué binario está usando Chrome, revisa el manifiesto:
 
 ```text
-C:\Users\Rodrigo\AppData\Roaming\com.vault.app\com.vault.app.json
+%APPDATA%\com.vault.app\com.vault.app.json
 ```
 
 El campo `path` debe apuntar al `vault-nm-host.exe` que acabas de compilar.
@@ -201,7 +239,7 @@ Para pruebas manuales fuera del instalador, puedes registrar explícitamente el
 host nativo de release:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "C:\projectjs\vault\src-tauri\target\release\vault-nm-host.exe"
+powershell -ExecutionPolicy Bypass -File .\scripts\register-nm-host.ps1 -ExtensionId "cajbgaibhnmfmifefnjnomogogkodmok" -Browser chrome -NmHostPath "<repo>\src-tauri\target\release\vault-nm-host.exe"
 ```
 
 ### Fallback desde Settings
@@ -263,6 +301,5 @@ existente en respaldo y deja activo el importado. Solo se conserva un respaldo.
 
 ## Licencia
 
-Proyecto personal — todo el código se entrega "tal cual" sin garantías. Puedes
-usarlo y modificarlo bajo los términos de la licencia MIT si se incluye una
-copia en el repositorio.
+Vault se distribuye bajo la licencia MIT. Consulta [`LICENSE`](LICENSE) para
+el texto completo.
